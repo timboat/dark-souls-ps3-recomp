@@ -1,0 +1,82 @@
+#!/bin/sh
+# Run Dark Souls (BLUS-30782, ps3recomp) natively on macOS: the arm64 build in port/build_mac, drawn by the
+# toolkit's Metal backend inside DarkSoulsRecomp_window (it owns the window; the game renders into shared
+# IOSurfaces). Build it first with mac/setup.sh.
+#
+# Input: a controller through SDL, and keyboard + mouse (mac/input.toml; PS3_INPUT_MAP picks another file).
+#
+# Settings (environment):
+#   DSR_SIZE=<w>x<h>    window size (default 1280x720)
+#   DSR_DEV_FLASH=<dir> a PS3 dev_flash tree for firmware files the game loads (FMOD's MP3 codec:
+#                       sys/external/flashMP3.pic). Default: dev_flash/ in this folder if it exists.
+#                       Without it the game still runs; its FMOD BGM thread hits a null call
+#   DSR_MOVIES=0|1      movies through FFmpeg (default on when Homebrew's libavcodec is found)
+#   DSR_DIAG=1          bring-up diagnostics: SPU_DUMP_UNLIFTED=logs/lsdump (dumps for tools/lift_ls_overlays.py),
+#                       SPU_INTERP_COUNT=1, AUDIO_RATE=1 (silent-block %, underruns, every 5 s)
+#   DSR_SECONDS=<n>     stop the game after n seconds (test runs)
+#   DSR_LOG_DIR=<dir>   where last_run_out.txt / last_run_err.txt go (default logs/)
+#   anything else the runtime reads (PAD_SCRIPT, PS3_AUDIO_STEREO, SPU_LSOVL, ...) passes straight through
+set -e
+D=$(cd "$(dirname "$0")/.." && pwd)
+cd "$D"
+die() { echo "error: $*" >&2; exit 1; }
+
+BUILD="$D/port/build_mac"
+BIN="$BUILD/DarkSoulsRecomp"
+WIN="$BUILD/DarkSoulsRecomp_window"
+[ -x "$BIN" ] && [ -x "$WIN" ] || die "not built yet ($BUILD): run mac/setup.sh"
+EBOOT="$D/game/PS3_GAME/USRDIR/EBOOT.elf"
+[ -f "$EBOOT" ] || die "no game/PS3_GAME/USRDIR/EBOOT.elf: run mac/setup.sh"
+SIZE=${DSR_SIZE:-1280x720}
+case "$SIZE" in *[0-9]x[0-9]*) ;; *) die "DSR_SIZE=$SIZE: use <width>x<height>, e.g. 1920x1080" ;; esac
+
+LOGS=${DSR_LOG_DIR:-$D/logs}
+export PS3_TITLE="Dark Souls (ps3recomp)"
+export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$D/hdd0}" PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$D/hdd1}"
+# The game copies disc files into its HDD1 cache and trusts them next time: a killed run can leave them
+# truncated. Start each run without it (Demon's Souls does the same).
+rm -rf "${PS3_HDD1_ROOT:?}/cache"
+FLASH=${DSR_DEV_FLASH:-$D/dev_flash}
+if [ -d "$FLASH" ]; then export PS3_DEV_FLASH="$FLASH"
+else mkdir -p "$D/no_flash"; export PS3_DEV_FLASH="$D/no_flash"
+     echo "No dev_flash/ (firmware files): FMOD's MP3 codec is missing, music may not play. See docs/MACOS.md."; fi
+mkdir -p "$PS3_HDD0_ROOT" "$PS3_HDD1_ROOT" "$LOGS"
+
+export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPURS_JC_EVENTS=0 PS3_PRIO_START=1
+export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
+export PS3_INPUT_MAP="${PS3_INPUT_MAP:-$D/mac/input.toml}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
+export PS3RECOMP_MSL_CACHE="${PS3RECOMP_MSL_CACHE:-$D/cache/msl}"
+mkdir -p "$PS3RECOMP_MSL_CACHE"
+export PS3_VERBOSE="${PS3_VERBOSE:-0}"
+
+if [ -z "${PS3RECOMP_FFMPEG_AVCODEC:-}" ]; then
+  for P in /opt/homebrew/lib /usr/local/lib; do
+    C=$(ls "$P"/libavcodec.[0-9]*.dylib 2>/dev/null | grep -E 'libavcodec\.[0-9]+\.dylib$' | head -n 1)
+    U=$(ls "$P"/libavutil.[0-9]*.dylib 2>/dev/null | grep -E 'libavutil\.[0-9]+\.dylib$' | head -n 1)
+    if [ -n "$C" ] && [ -n "$U" ]; then export PS3RECOMP_FFMPEG_AVCODEC="$C" PS3RECOMP_FFMPEG_AVUTIL="$U"; break; fi
+  done
+fi
+MOVIES=${DSR_MOVIES:-}
+[ -z "$MOVIES" ] && { [ -n "${PS3RECOMP_FFMPEG_AVCODEC:-}" ] && MOVIES=1 || MOVIES=0; }
+if [ "$MOVIES" = 1 ]; then unset PS3_NO_SAIL; else export PS3_NO_SAIL=1; echo "Movies off (no FFmpeg: brew install ffmpeg)."; fi
+
+if [ "${DSR_DIAG:-0}" = 1 ]; then
+  mkdir -p "$D/logs/lsdump"
+  export SPU_DUMP_UNLIFTED="$D/logs/lsdump" SPU_INTERP_COUNT=1 AUDIO_RATE=1
+fi
+
+for f in out err; do [ -f "$LOGS/last_run_$f.txt" ] && mv -f "$LOGS/last_run_$f.txt" "$LOGS/last_run_${f}_prev.txt"; done
+echo "Dark Souls: game log in $LOGS/last_run_err.txt"
+set +e
+"$WIN" --title "$PS3_TITLE" --size "$SIZE" -- "$BIN" "$EBOOT" > "$LOGS/last_run_out.txt" 2> "$LOGS/last_run_err.txt" &
+PID=$!
+if [ -n "${DSR_SECONDS:-}" ]; then
+  ( sleep "$DSR_SECONDS"; kill "$PID" 2>/dev/null ) &
+fi
+wait "$PID"; CODE=$?
+[ $CODE -eq 0 ] || echo "Dark Souls exited with code $CODE. Logs: $LOGS/last_run_*.txt"
+if [ "${DSR_DIAG:-0}" = 1 ]; then
+  grep -a -h "audio-rate\|unlifted-code entries\|dumped LS" "$LOGS/last_run_err.txt" | tail -n 6
+  ls "$D"/logs/lsdump/*.bin >/dev/null 2>&1 && echo "LS dumps in logs/lsdump: run mac/setup.sh lift build to lift them."
+fi
+exit $CODE

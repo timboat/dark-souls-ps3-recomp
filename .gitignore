@@ -41,3 +41,7 @@ self_keys.txt
 *.PAM
 /gamedata/
 *.PFD
+/dev_flash/
+/no_flash/
+/cache/
+/.venv/
