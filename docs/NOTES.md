@@ -53,3 +53,15 @@ Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target any
     the 60 s. Open: null calls on MOMainThread (tid 11) and the FMOD BGM thread (tid 12, likely the missing
     /dev_flash/sys/external/flashMP3.pic), the title movie stopping right away, the job-queue stub.
   - The picture needs a GPU backend: next is the Mac (Metal).
+  - runs 3-6 (same guard):
+    - `PS3_DEV_FLASH` -> a real dev_flash tree (run_null.sh uses `../deps/rpcs3/dev_flash` when present): FMOD
+      opens flashMP3.pic, and the null calls on tid 11 and tid 12 are gone. Shipping: extract dev_flash from the
+      disc's own PS3_UPDATE/PS3UPDAT.PUP (fw 3.70), as Demon's Souls setup does for its firmware.
+    - `cellGcmGetTileInfo` takes no argument and returns the guest EA of the packed tile table. The runtime's
+      `(u8 index)` form read a junk r3 (192) and logged thousands of "out of range" lines; it now writes a BE
+      table at HLE base + 0x7000 (RPCS3 GcmTileInfo::pack layout).
+    - The title movie is fine: with `PS3_SAIL_LOG=1` it plays all 335 frames (~11 s, 30 fps) to end of stream.
+      Boot timeline on the null backend: movie starts ~30 s in, ends ~41 s, then the title screen loop.
+    - `PAD_SCRIPT=<s>:<mask>,...` (START 0x8, CROSS 0x4000) presses reach the pad; whether START opens the main menu
+      can't be read from the log (same 13,254 reads / 837 MB with and without presses, one 1280x720 target per
+      frame). Needs the picture.

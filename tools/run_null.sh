@@ -24,6 +24,10 @@ export SPU_INTERP_UNLIFTED=1
 export SPU_DUMP_MISS="$(W "$ROOT/port/spu_miss")"
 export PS3_PRIO_START=1
 export SPURS_JC_EVENTS=0
+# Firmware files the game loads (FMOD's MP3 codec: /dev_flash/sys/external/flashMP3.pic). Local dev tree only.
+if [ -z "${PS3_DEV_FLASH:-}" ] && [ -d "$ROOT/../deps/rpcs3/dev_flash" ]; then
+  export PS3_DEV_FLASH="$(W "$(cd "$ROOT/../deps/rpcs3/dev_flash" && pwd)")"
+fi
 for kv in "$@"; do export "$kv"; done
 cd "$ROOT"
 "$EXE" "$(W "$ROOT/game/PS3_GAME/USRDIR/EBOOT.elf")" > logs/run_out.txt 2> logs/run_err.txt &
