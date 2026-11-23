@@ -126,7 +126,17 @@ Metal) or the 3070 PC.
       LEFT 0x80 then CROSS), the opening movie (frpg_opening.pam; START skips it), the loading screen with item
       tips. Path as PAD_CMD_FILE lines: W 2400, X, W 150, X, W 150, START, W 300, X, W 240, X, W 240, X, W 900,
       18 x (X, W 150), W 120, X, W 300, `0x80 30`, W 60, X, W 900, `0x8 30` (X = 0x4000, START = 0x8).
-    - **Next blocker: the first area load (m18_01, Undead Asylum) stalls.** No more file reads; the main
+    - **PLAYABLE (2026-11-23):** the Undead Asylum loads, the HUD is up, and the player walks, opens the
+      item menu etc. with a controller / keyboard in the window. The load stall (below) was Havok's master SPU
+      task (image 8) failing every SPU-side cellSpursCreateTask2 with CELL_SPURS_TASK_ERROR_FAULT (0x80410909)
+      and then looping over TryJoin of all 128 ids: the SPU task library checks the taskset's two lv2 event-flag
+      ids (CellSpursTaskset +0x1898/+0x189C, the line at +0x1880 also holds the size 0x2900) and both were 0.
+      cellSpurs.c's taskset creation now makes two real lv2 event flags and stores their ids. Also kept:
+      SPU-created tasks are started when their taskset's first line is committed
+      (spu_taskset_line_pending_check; spu_taskset_start_pending was never called). Debug aids:
+      PS3_MEMWATCH=<ea>:<len>,... [PS3_MEMWATCH_SECS] (periodic guest-memory + taskset-bitset dumps),
+      PS3_STDOUT_LINEBUF=1, TS_SLOT_DBG names the creating thread.
+    - Was the blocker: the first area load (m18_01, Undead Asylum) stalled. No more file reads; the main
       thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)
       under func_01264C50 (the job queue's wait for outstanding work). Only Havok's dynamics task image ever
       runs (spu_0007 = image 8; the collide/query images 6/7 never start). Early in the load image 8 releases the

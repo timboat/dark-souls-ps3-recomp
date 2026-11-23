@@ -1,7 +1,10 @@
 # Dark Souls on macOS (Apple silicon)
 
-Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status: early
-bring-up. On Windows the game boots to the title screen and menus; the Mac build is untested so far.
+Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status:
+**playable into the Undead Asylum** on an M2 Pro (character creation, opening movie, first area, HUD,
+movement and menus). Early: about 24 fps in the Asylum, choppy audio, the first boot to the title takes
+~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
+on-screen keyboard is answered automatically).
 
 ## What you need
 

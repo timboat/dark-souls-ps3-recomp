@@ -113,10 +113,31 @@ index 2ab88b8e..8b25b29e 100644
      info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
      info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index 59ebed19..58724db2 100644
+index 59ebed19..fcd5b650 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -948,7 +948,10 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
+@@ -923,6 +923,20 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
+      * little-endian = garbage to the SPU). Overwrites 0x00-0x80 with BE fields. */
+     spurs_taskset_init(taskset_ea, spurs_ea, args, /*wid*/0,
+                        taskset_size, /*evf1*/0, /*evf2*/0);
++    /* The taskset's two lv2 event flags (CellSpursTaskset +0x1898 / +0x189C). libsre creates them with the
++     * taskset; the SPU task library's own cellSpursCreateTask2 refuses with CELL_SPURS_TASK_ERROR_FAULT while
++     * both ids are 0, and it signals task exits through them (interrupt-mailbox codes 128/192). Havok's
++     * master SPU task creates its workers that way, so without them Dark Souls' first area load spun in
++     * the master's create/reap loop forever. */
++    if (taskset_size >= CSTS_EVENT_FLAG_ID2 + 4) {
++        extern int64_t sys_event_flag_create(ppu_context*);
++        for (int k = 0; k < 2; k++) {
++            ppu_context c; memset(&c, 0, sizeof c);
++            c.gpr[3] = taskset_ea + (k ? CSTS_EVENT_FLAG_ID2 : CSTS_EVENT_FLAG_ID1);
++            c.gpr[4] = 0; c.gpr[5] = 0;
++            sys_event_flag_create(&c);
++        }
++    }
+     g_ydkj_real_taskset_ea = taskset_ea;
+ 
+     g_ydkj_real_spurs_ea = spurs_ea;   /* capture for the taskset-policy handoff (LS[0x1C0]) */
+@@ -948,7 +962,10 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
      const CellSpursTasksetAttribute* attr_h = GUEST_PTR(attr, const CellSpursTasksetAttribute*);
      u32 size = attr_h->tasksetSize;
      if (size != 0x1900u && size != 0x2900u) return (s32)0x80410902u;
@@ -128,7 +149,7 @@ index 59ebed19..58724db2 100644
  }
  
  s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
-@@ -1337,11 +1340,12 @@ s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
+@@ -1337,11 +1354,12 @@ s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
                                           u32 revision, u32 sdkVersion, u64 argTaskset,
                                           u64 priority, u32 maxContention)
  {
@@ -142,7 +163,7 @@ index 59ebed19..58724db2 100644
      attr->tasksetSize = CSTS_STRUCT_END;
      printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
      return CELL_OK;
-@@ -3795,3 +3799,92 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
+@@ -3795,3 +3813,92 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
          printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
      return CELL_OK;
  }
@@ -255,10 +276,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..1c80ce39 100644
+index ffb6e54e..f0764d68 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,124 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,160 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -383,6 +404,61 @@ index ffb6e54e..1c80ce39 100644
 +    ctx->gpr[3]._u32[0] = 0;    /* every pushed job has already run */
 +    SPU_RET(ctx);
 +}
++
++/* PS3_MEMWATCH=<ea>:<len>[,<ea>:<len>...]: a host thread dumps those guest ranges (non-zero rows) every
++ * PS3_MEMWATCH_SECS (20) seconds -- what a stalled title's shared state looks like, without stopping it. */
++#include <pthread.h>
++#include <unistd.h>
++static void* memwatch_thread(void* arg)
++{
++    (void)arg;
++    const char* e = getenv("PS3_MEMWATCH");
++    const char* s = getenv("PS3_MEMWATCH_SECS");
++    unsigned secs = s ? (unsigned)atoi(s) : 20u; if (!secs) secs = 20;
++    for (unsigned pass = 1;; pass++) {
++        sleep(secs);
++        { extern void spu_taskset_debug_dump(void); spu_taskset_debug_dump(); }
++        const char* p = e;
++        while (p && *p) {
++            char* end; u32 ea = (u32)strtoul(p, &end, 16); u32 len = 0x100;
++            if (*end == ':') len = (u32)strtoul(end + 1, &end, 16);
++            fprintf(stderr, "[memwatch] pass %u %08X+%X:\n", pass, ea, len);
++            for (u32 r = 0; r < len; r += 32) {
++                int nz = 0; for (u32 k = 0; k < 32; k += 4) nz |= vm_read32(ea + r + k) != 0;
++                if (!nz) continue;
++                fprintf(stderr, "[memwatch]  %08X:", ea + r);
++                for (u32 k = 0; k < 32; k += 4) fprintf(stderr, " %08X", vm_read32(ea + r + k));
++                fprintf(stderr, "\n");
++            }
++            p = (*end == ',') ? end + 1 : NULL;
++        }
++    }
++    return NULL;
++}
++__attribute__((constructor)) static void memwatch_start(void)
++{
++    if (!getenv("PS3_MEMWATCH")) return;
++    pthread_t t; pthread_create(&t, NULL, memwatch_thread, NULL); pthread_detach(t);
++}
+diff --git a/libs/spurs/spurs_taskset.c b/libs/spurs/spurs_taskset.c
+index d626d4aa..a23d44ff 100644
+--- a/libs/spurs/spurs_taskset.c
++++ b/libs/spurs/spurs_taskset.c
+@@ -1,3 +1,4 @@
++#include <pthread.h>
+ /* spurs_taskset.c -- build the real CellSpursTaskset shared-memory layout (Option B,
+  * phase B2). These functions write the BE structures that the reimplemented PM (B3)
+  * and the real lifted leaf task read. ALL writes go through the byte-swapping
+@@ -72,7 +73,8 @@ uint32_t spurs_taskset_take_slot(uint32_t taskset_ea, uint32_t max_tasks)
+     { static uint32_t dbg = 1; if (dbg == 1) { const char* e = getenv("TS_SLOT_DBG");
+           dbg = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
+       if (dbg && dbg == taskset_ea) {
+-          fprintf(stderr, "[ts-slot] take slot=%u enabled=", slot);
++          { char tn[64] = ""; pthread_getname_np(pthread_self(), tn, sizeof tn);
++            fprintf(stderr, "[ts-slot] (%s) take slot=%u enabled=", tn, slot); }
+           for (int b = 0; b < 16; b++) fprintf(stderr, "%02X", en[b]);
+           fprintf(stderr, "\n"); } }
+     spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 index 99f5da2d..c257a677 100644
 --- a/libs/video/cellGcmSys.c
@@ -558,7 +634,7 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index e8928cd7..d91fc9aa 100644
+index e8928cd7..33adf889 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
@@ -585,11 +661,29 @@ index e8928cd7..d91fc9aa 100644
  #elif defined(__APPLE__)
  extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" void rsx_metal_backend_present(void);
+@@ -1410,6 +1421,9 @@ static void pgo_dump_start(void)
+ 
+ int main(int argc, char** argv)
+ {
++    /* PS3_STDOUT_LINEBUF=1: stdout to a file is block-buffered, so HLE printf lines arrive late or not at all
++     * before a hang is killed; line-buffer it for a diagnostic run. */
++    if (getenv("PS3_STDOUT_LINEBUF")) setvbuf(stdout, NULL, _IOLBF, 0);
+ #if defined(__linux__)
+     pgo_dump_start();
+ #endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..1db279ba 100644
+index b2cb61eb..5d13ea88 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -1139,6 +1139,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -933,6 +933,7 @@ static int spu_mfc_light_on(void)
+ static inline void spu_line_commit_consumers(uint32_t line)
+ {
+     if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
++    { extern void spu_taskset_line_pending_check(uint32_t); spu_taskset_line_pending_check(line); }
+     if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
+         spu_taskset_line_committed(line);
+     if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
+@@ -1139,6 +1140,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -598,7 +692,7 @@ index b2cb61eb..1db279ba 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1193,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1194,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -607,7 +701,7 @@ index b2cb61eb..1db279ba 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -2642,6 +2646,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2647,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -652,7 +746,7 @@ index b2cb61eb..1db279ba 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3664,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3665,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -664,7 +758,7 @@ index b2cb61eb..1db279ba 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3772,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3773,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -728,6 +822,71 @@ index 3b291330..bbc469d8 100644
      /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
      if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
      /* Validate size */
+diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
+index 38f2b29f..2d620709 100644
+--- a/runtime/spu/spu_workload.c
++++ b/runtime/spu/spu_workload.c
+@@ -551,6 +551,7 @@ static void ts_run_release(uint32_t ea)
+ static uint8_t* ts_running(uint32_t taskset_ea)
+ {
+     for (size_t i = 0; i < s_ts_run_cap; i++) if (s_ts_run[i].ea == taskset_ea) return s_ts_run[i].running;
++    spu_commit_interest_add(taskset_ea);   /* SPU-side task creation commits this line: see spu_taskset_line_pending_check */
+     for (size_t i = 0; i < s_ts_run_cap; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
+     const size_t slot = s_ts_run_cap;
+     s_ts_run = (spu_ts_running*)ts_grow_table(s_ts_run, &s_ts_run_cap, sizeof(*s_ts_run));
+@@ -698,6 +699,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
+     if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
+ }
+ 
++/* A committed lock line that is a tracked taskset's first line (ready +0x10, pending +0x20, enabled +0x30):
++ * an SPU may just have created a task there (SPU-side cellSpursCreateTask: claim an enabled bit, PUT the
++ * TaskInfo, set pending). Nothing started such a task until another task of the taskset exited -- Havok's
++ * master SPU task creates its workers this way and then waits for them, so Dark Souls' first area load spun
++ * forever with the workers pending and never run. Called after the lock-line lock is released. */
++void spu_taskset_line_pending_check(uint32_t line)
++{
++    if (s_ts_held || !vm_base) return;
++    uint32_t ts_ea = 0;
++    for (size_t i = 0; i < s_ts_run_cap; i++)
++        if (s_ts_run[i].ea && s_ts_run[i].ea == line) { ts_ea = line; break; }
++    if (!ts_ea) return;
++    const uint8_t* ts = vm_base + ts_ea;
++    const uint8_t* run = NULL;
++    for (size_t i = 0; i < s_ts_run_cap; i++) if (s_ts_run[i].ea == ts_ea) { run = s_ts_run[i].running; break; }
++    if (!run) return;
++    int any = 0;
++    for (int b = 0; b < 16 && !any; b++)
++        any = (ts[0x30 + b] & (ts[0x10 + b] | ts[0x20 + b]) & (uint8_t)~run[b]) != 0;
++    if (!any) return;
++    { static int n; if (n < 8) { n++; fprintf(stderr, "[taskset] 0x%08X: SPU-created task pending -> start\n", ts_ea); } }
++    spu_taskset_task_exited(ts_ea, 0xFFFFFFFFu);
++}
++
+ /* ---- Taskset shutdown ------------------------------------------------------
+  * cellSpursShutdownTaskset used to be a no-op, so a taskset's tasks outlived it:
+  * each one keeps a host thread running its lifted loop, and when the title frees
+@@ -2285,3 +2310,21 @@ static void spu_async_task_tls_reset(void)
+     s_ts_held = 0;
+     spu_channels_task_tls_reset();
+ }
++
++
++/* Debug: every tracked taskset's bitsets (ready +0x10, pending +0x20, enabled +0x30) and our running set. */
++void spu_taskset_debug_dump(void)
++{
++    for (size_t i = 0; i < s_ts_run_cap; i++) {
++        const uint32_t ea = s_ts_run[i].ea; if (!ea || !vm_base) continue;
++        const uint8_t* ts = vm_base + ea;
++        fprintf(stderr, "[tsdump] 0x%08X ready=", ea);
++        for (int b = 0; b < 4; b++) fprintf(stderr, "%02X", ts[0x10 + b]);
++        fprintf(stderr, " pend="); for (int b = 0; b < 4; b++) fprintf(stderr, "%02X", ts[0x20 + b]);
++        fprintf(stderr, " enab="); for (int b = 0; b < 4; b++) fprintf(stderr, "%02X", ts[0x30 + b]);
++        fprintf(stderr, " run="); for (int b = 0; b < 4; b++) fprintf(stderr, "%02X", s_ts_run[i].running[b]);
++        fprintf(stderr, " elf0=%08X elf1=%08X\n",
++                (uint32_t)(ts[0x80+0x14]<<24|ts[0x80+0x15]<<16|ts[0x80+0x16]<<8|ts[0x80+0x17]),
++                (uint32_t)(ts[0xB0+0x14]<<24|ts[0xB0+0x15]<<16|ts[0xB0+0x16]<<8|ts[0xB0+0x17]));
++    }
++}
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index bb4c6d3d..bbd52d52 100644
 --- a/runtime/syscalls/lv2_register.c
