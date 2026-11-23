@@ -6,9 +6,15 @@ movement and menus). 30 fps (the game's cap) in the Asylum; early: choppy audio,
 ~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
 on-screen keyboard is answered automatically).
 
-60 fps: `DSR_60FPS=1 mac/play.sh` (the RPCS3 unlock patch, in the lifted code, with 5 Edge geometry threads).
-It holds 60 through the Undead Asylum on an M2 Pro; the default stays 30. It keeps about 8 cores busy, so other
-heavy apps will cost frames. docs/NOTES.md has the details.
+60 fps by default (the RPCS3 unlock patch, in the lifted code, with 5 Edge geometry threads): it holds 60 through
+the Undead Asylum on an M2 Pro and keeps about 8 cores busy. `DSR_60FPS=0 mac/play.sh` runs the game's own 30 fps
+cap, lighter on the CPU. docs/NOTES.md has the details.
+
+Controllers: any pad SDL knows, wired or Bluetooth (pair it in System Settings first) -- Xbox, DualShock 4 and
+DualSense included, checked with an Xbox Series X pad. It works while the game window is in the background, can be
+plugged in or reconnected mid-game, and up to four are read (the game uses the first). Buttons map to their PS3
+namesakes (A = cross, B = circle, X = square, Y = triangle, Menu = start, View = select, triggers = L2/R2);
+a `[controller]` section in mac/input.toml remaps them. Keyboard and mouse keep working alongside.
 
 ## What you need
 

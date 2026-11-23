@@ -147,7 +147,7 @@ Metal) or the 3070 PC.
       numbers 1-3 deadlocked once (jobs polling, DMA GET loop at job func 0x51C/0x644, what looks like an
       Edge output-ring position in RSX memory, e.g. 0xC0123390) -- untested on 0-2, not needed for 30 fps.
       -O3 -mcpu=apple-m1 for the SPU code (DS_SPU_OPT cache var) changed nothing (0.13-0.14 ms/job).
-    - **60 fps (DSR_60FPS=1, off by default; play.sh then runs 5 Edge workers): holds 60 on the scripted Asylum
+    - **60 fps (DSR_60FPS, play.sh default 1 since 2026-11-23; 5 Edge workers, DSR_60FPS=0 = 30): holds 60 on the scripted Asylum
       walk** (M2 Pro, 6 P + 4 E cores): corridor 60.0, middle 59.3, late/heaviest 60.0 fps averaged, three runs,
       no freezes or resyncs. Default 30 fps unchanged (29-30, 2 workers). tools/patch_lifted_fps.py (run by
       setup's lift step) wires Whatcookie's RPCS3 unlock for BLUS30782 into the lifted PPU code behind
@@ -212,7 +212,12 @@ Metal) or the 3070 PC.
       RSX_ENGINE_PASS_DUMP now also starts on demand: `touch <dir>/go` (set _AFTER high).
       Confirmed in game by the user (2026-11-23). Unverified: the stray coloured streaks seen once in the
       bottom right of the same view.
-    - PAD_CMD_FILE `L`/`R` stick lines do not move the character in game (digital buttons do).
+    - Controllers (SDL, libs/input/cellPad.c): an Xbox Series X pad over Bluetooth reaches the game on port 0 with
+      the window in another process (SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS, MFi off so Xbox pads read through
+      IOKit); A/B/Menu/d-pad -> cross/circle/start/d-pad seen with PS3_PAD_LOG=1, stick and ladder climbing in
+      game. Test hook PS3_PAD_SDL_VIRTUAL=<file>: an SDL virtual gamepad driven by "B <button> <ms>",
+      "X <axis> <value> <ms>", "T <ms>" lines (it takes the next free port, after any real pad).
+    - PAD_CMD_FILE `L`/`R` stick lines move the character (they did not in an older build).
     - Was the blocker: the first area load (m18_01, Undead Asylum) stalled. No more file reads; the main
       thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)
       under func_01264C50 (the job queue's wait for outstanding work). Only Havok's dynamics task image ever

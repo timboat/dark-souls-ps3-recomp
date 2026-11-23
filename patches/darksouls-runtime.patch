@@ -1,5 +1,5 @@
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..ed5e6156 100644
+index 9c9182cd..05d2bda4 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -48,6 +48,7 @@
@@ -10,7 +10,83 @@ index 9c9182cd..ed5e6156 100644
  static double pad_clock(unsigned long long t0_ms)
  {
      static int flips = -1;
-@@ -2643,6 +2644,62 @@ skip_inject: ;
+@@ -1701,6 +1702,67 @@ static void pad_poll_sdl2(void)
+     }
+ }
+ 
++/* PS3_PAD_SDL_VIRTUAL=<file>: a test controller. An SDL virtual gamepad is attached at init and driven by
++ * lines appended to <file> (read like PAD_CMD_FILE): "B <sdl button> <ms>" holds a button (0 A, 1 B, 2 X,
++ * 3 Y, 4 back, 6 start, 9 L shoulder, 10 R shoulder, 11-14 d-pad up/down/left/right), "X <axis> <value>
++ * <ms>" holds an axis (0/1 left x/y, 2/3 right x/y, 4/5 triggers; -32768..32767), "T <ms>" waits. Its
++ * input then takes the same path as a physical controller's (hotplug, open, the [controller] map). */
++#include <pthread.h>
++static void* pad_sdl_virtual_thread(void* arg)
++{
++    const char* path = (const char*)arg;
++    SDL_Joystick* js = NULL;
++    for (int tries = 0; tries < 200 && !js; tries++) {
++        for (int i = 0; i < SDL_NumJoysticks(); i++)
++            if (SDL_JoystickIsVirtual(i)) { js = SDL_JoystickOpen(i); break; }
++        if (!js) SDL_Delay(50);
++    }
++    if (!js) { fprintf(stderr, "[cellPad] virtual controller: not found\n"); return NULL; }
++    long off = 0;
++    for (;;) {
++        FILE* f = fopen(path, "r");
++        char line[128];
++        int did = 0;
++        if (f) {
++            fseek(f, off, SEEK_SET);
++            while (fgets(line, sizeof line, f)) {
++                const size_t L = strlen(line);
++                if (!L || line[L - 1] != '\n') break;
++                off += (long)L; did = 1;
++                int a = 0, b = 0, ms = 0;
++                if (line[0] == 'B' && sscanf(line + 1, "%d %d", &a, &ms) == 2) {
++                    SDL_JoystickSetVirtualButton(js, a, 1); SDL_Delay((Uint32)ms); SDL_JoystickSetVirtualButton(js, a, 0); SDL_Delay(60);
++                } else if (line[0] == 'X' && sscanf(line + 1, "%d %d %d", &a, &b, &ms) == 3) {
++                    SDL_JoystickSetVirtualAxis(js, a, (Sint16)b); SDL_Delay((Uint32)ms);
++                    SDL_JoystickSetVirtualAxis(js, a, (a >= 4) ? -32768 : 0); SDL_Delay(60);
++                } else if (line[0] == 'T' && sscanf(line + 1, "%d", &ms) == 1) {
++                    SDL_Delay((Uint32)ms);
++                }
++                fprintf(stderr, "[cellPad] virtual controller: %s", line);
++            }
++            fclose(f);
++        }
++        if (!did) SDL_Delay(50);
++    }
++    return NULL;
++}
++static void pad_sdl_virtual_attach(void)
++{
++    const char* path = getenv("PS3_PAD_SDL_VIRTUAL");
++    if (!path || !*path) return;
++    SDL_VirtualJoystickDesc d;
++    SDL_zero(d);
++    d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
++    d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
++    d.naxes = SDL_CONTROLLER_AXIS_MAX;
++    d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
++    d.name = "ps3recomp virtual controller";
++    const int idx = SDL_JoystickAttachVirtualEx(&d);
++    fprintf(stderr, "[cellPad] virtual controller attached (index %d)%s%s\n", idx, idx < 0 ? ": " : "", idx < 0 ? SDL_GetError() : "");
++    if (idx < 0) return;
++    pthread_t t; pthread_create(&t, NULL, pad_sdl_virtual_thread, (void*)path); pthread_detach(t);
++}
++
+ static void pad_init_backend(void)
+ {
+     if (pad_sdl_off()) return;
+@@ -1732,6 +1794,7 @@ static void pad_init_backend(void)
+             SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
+         }
+         s_sdl_inited = 1;
++        pad_sdl_virtual_attach();
+     }
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+@@ -2643,6 +2706,62 @@ skip_inject: ;
            }
        } }
  
@@ -73,7 +149,7 @@ index 9c9182cd..ed5e6156 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
-@@ -2791,6 +2848,14 @@ skip_inject: ;
+@@ -2791,6 +2910,14 @@ skip_inject: ;
      }
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;

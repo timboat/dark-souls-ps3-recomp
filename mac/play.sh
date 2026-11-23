@@ -13,8 +13,8 @@
 #   DSR_MOVIES=0|1      movies through FFmpeg (default on when Homebrew's libavcodec is found)
 #   DSR_DIAG=1          bring-up diagnostics: SPU_DUMP_UNLIFTED=logs/lsdump (dumps for tools/lift_ls_overlays.py),
 #                       SPU_INTERP_COUNT=1, AUDIO_RATE=1 (silent-block %, underruns, every 5 s)
-#   DSR_60FPS=1         60 fps (the frame-rate unlock, 5 Edge workers): holds 60 through the Undead Asylum walk
-#                       on an M2 Pro (docs/MACOS.md)
+#   DSR_60FPS=0|1       frame rate: 1 (default) = 60 fps (the frame-rate unlock, 5 Edge workers; holds 60 through
+#                       the Undead Asylum on an M2 Pro), 0 = the game's own 30 fps cap (2 workers, lighter on the CPU)
 #   DSR_SECONDS=<n>     stop the game after n seconds (test runs)
 #   DSR_LOG_DIR=<dir>   where last_run_out.txt / last_run_err.txt go (default logs/)
 #   anything else the runtime reads (PAD_SCRIPT, PS3_AUDIO_STEREO, SPU_LSOVL, ...) passes straight through
@@ -45,9 +45,10 @@ else mkdir -p "$D/no_flash"; export PS3_DEV_FLASH="$D/no_flash"
 mkdir -p "$PS3_HDD0_ROOT" "$PS3_HDD1_ROOT" "$LOGS"
 
 export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPURS_JC_EVENTS=0 PS3_PRIO_START=1
-# Edge Geometry jobs run on worker threads (DSR_EDGE_WORKERS, default 2, or 5 with DSR_60FPS; 0 = inline): a
+# Edge Geometry jobs run on worker threads (DSR_EDGE_WORKERS, default 5 at 60 fps, 2 at 30; 0 = inline): a
 # command-buffer hole the GPU reaches before its job is done is waited for instead of skipped. 60 fps needs more of them.
-if [ "${DSR_60FPS:-0}" != 0 ]; then EDGE_DEFAULT=5; else EDGE_DEFAULT=2; fi
+export DSR_60FPS="${DSR_60FPS:-1}"   # 60 fps by default; DSR_60FPS=0 = the game's own 30 fps cap
+if [ "$DSR_60FPS" != 0 ]; then EDGE_DEFAULT=5; else EDGE_DEFAULT=2; fi
 export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-$EDGE_DEFAULT}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
 # SPU single-precision math with the host FPU in the SPU's own mode (round toward zero, flush to zero): one native
