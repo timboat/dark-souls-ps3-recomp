@@ -41,4 +41,4 @@ Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target any
 
 ## Log
 - 2026-11-22: scoped, extracted (multi-extent fix), lifted PPU (81,594 funcs, 0 unhandled) and 30 SPU ELFs,
-  first Windows build. Added Taskset2/Task2 handlers (`patches/darksouls-runtime.patch`).
+  first Windows build. Added Taskset2/Task2 handlers and a Windows `PS3_RSX_NULL=1` switch (`patches/darksouls-runtime.patch`). The Win32 null backend only clears to the RSX clear colour, so a null run shows boot progress in the log, not the picture; the menu needs a GPU backend (Metal on the Mac). `tools/run_null.sh` runs it with a kill guard on NVIDIA driver DLLs.

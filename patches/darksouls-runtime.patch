@@ -110,3 +110,29 @@
  #ifdef __cplusplus
  }
  #endif
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -407,9 +407,20 @@
+ extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_d3d12_backend_present(void);
+ extern "C" int  rsx_d3d12_backend_pump_messages(void);
+-#  define rsx_backend_init    rsx_d3d12_backend_init
+-#  define rsx_backend_present rsx_d3d12_backend_present
+-#  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
++/* PS3_RSX_NULL=1 (without RSX_LIVE_DRAW): the Win32 null backend -- a GDI window cleared to the RSX clear
++ * colour, no D3D12 device at all (its end_frame presents; there is no separate present call). For boot
++ * bring-up on a PC whose PSU trips on GPU load steps; it shows boot progress in the log, not the picture. */
++extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
++static void rsx_null_backend_present(void) {}
++extern "C" int  rsx_null_backend_pump_messages(void);
++static int rsx_use_null(void)
++{ static int v = -1; if (v < 0) { const char* e = getenv("PS3_RSX_NULL"); v = e && e[0] == '1'; } return v; }
++static int  rsx_backend_init(uint32_t w, uint32_t h, const char* t)
++{ return rsx_use_null() ? rsx_null_backend_init(w, h, t) : rsx_d3d12_backend_init(w, h, t); }
++static void rsx_backend_present(void)
++{ if (rsx_use_null()) rsx_null_backend_present(); else rsx_d3d12_backend_present(); }
++static int  rsx_backend_pump(void)
++{ return rsx_use_null() ? rsx_null_backend_pump_messages() : rsx_d3d12_backend_pump_messages(); }
+ #elif defined(__APPLE__)
+ extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_metal_backend_present(void);
