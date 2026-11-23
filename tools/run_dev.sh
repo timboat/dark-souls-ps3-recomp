@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Developer test run of port/build/DarkSoulsRecomp.exe (boot harness build).
+# usage: tools/run_dev.sh [seconds=60] [extra VAR=value ...]
+# Logs: logs/run_out.txt, logs/run_err.txt. SPU images/jobs the build has no lift for are dumped to port/spu_miss.
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+SECS="${1:-60}"; shift || true
+EXE="$ROOT/port/build/DarkSoulsRecomp.exe"
+[ -f "$EXE" ] || { echo "not built: $EXE"; exit 2; }
+mkdir -p "$ROOT/logs" "$ROOT/hdd0" "$ROOT/hdd1" "$ROOT/port/spu_miss"
+W() { cygpath -w "$1"; }
+export PS3_TITLE="Dark Souls (ps3recomp dev)"
+export PS3_HDD0_ROOT="$(W "$ROOT/hdd0")"
+export PS3_HDD1_ROOT="$(W "$ROOT/hdd1")"
+export RSX_LIVE_DRAW=1
+export GCM_NO_TITLE_RECYCLE=1
+export PS3_NP_STRICT_OFFLINE=1
+export SPU_INTERP_UNLIFTED=1
+export SPU_DUMP_MISS="$(W "$ROOT/port/spu_miss")"
+export PS3_PRIO_START=1
+export LD_GPU_WARM=2            # REQUIRED on this PC: fills GPU idle gaps; without it the 4090 power steps trip the PSU (DS fix 203/207)
+export LD_GPU_TS=1              # once-a-second "[live-draw] gpu busy idle maxidle gaps>2ms submits chunks warm_ms" line (guard below)
+export SPURS_JC_EVENTS=0          # chain-done events went to every attached queue (StreamManager's too); DS does the same
+for kv in "$@"; do export "$kv"; done
+cd "$ROOT"
+"$EXE" "$(W "$ROOT/game/PS3_GAME/USRDIR/EBOOT.elf")" > logs/run_out.txt 2> logs/run_err.txt &
+PID=$!
+kill_run() { taskkill //F //IM DarkSoulsRecomp.exe > /dev/null 2>&1; echo "$1"; exit 3; }
+# Power guard: the PC hard-shuts on GPU burst/idle cycling (2 cuts on 2026-11-15). Within 4 s the first gpu line
+# must show the warmer filling the GPU (warm ms >= 500 of the second); otherwise stop before it can trip the PSU.
+GUARD_OK=0
+for ((t = 0; t < 40; t++)); do
+  kill -0 $PID 2>/dev/null || break
+  L=$(grep -a -m1 -E '^\[live-draw\] gpu [0-9]' logs/run_err.txt 2>/dev/null)
+  if [ -n "$L" ]; then
+    WMS=$(echo "$L" | awk '{print int($NF)}')
+    [ "$WMS" -ge 500 ] || kill_run "POWER GUARD: warm only ${WMS} ms in the first second -- run stopped ($L)"
+    echo "power guard OK: $L"; GUARD_OK=1; break
+  fi
+  sleep 0.1
+done
+kill -0 $PID 2>/dev/null && [ $GUARD_OK = 0 ] && kill_run "POWER GUARD: no gpu line within 4 s -- run stopped"
+for ((i = 0; i < SECS; i++)); do
+  kill -0 $PID 2>/dev/null || break
+  # keep watching: any later second with warm under 500 ms also stops the run
+  if grep -a -E '^\[live-draw\] gpu [0-9]' logs/run_err.txt | awk '{ if (int($NF) < 500) bad=1 } END { exit !bad }'; then
+    kill_run "POWER GUARD: a later second had warm < 500 ms -- run stopped"
+  fi
+  sleep 1
+done
+if kill -0 $PID 2>/dev/null; then
+  taskkill //F //IM DarkSoulsRecomp.exe > /dev/null 2>&1
+  echo "stopped after ${SECS}s"
+else
+  wait $PID; echo "exited rc=$?"
+fi

@@ -1,0 +1,112 @@
+--- a/libs/spurs/cellSpurs.c
++++ b/libs/spurs/cellSpurs.c
+@@ -3795,3 +3795,92 @@
+         printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
+     return CELL_OK;
+ }
++
++/* =========================================================================
++ * Taskset2 / Task2 (Dark Souls: FMOD + engine tasks). Thin wrappers over the
++ * taskset/task paths above, following RPCS3's cellSpurs.cpp semantics.
++ * CellSpursTasksetAttribute2 (0x80, BE): +0x00 revision, +0x04 name EA,
++ * +0x08 args (u64), +0x10 priority[8], +0x18 max_contention, +0x1C enable_clear_ls,
++ * +0x20 task_name_buffer EA. CellSpursTaskset2 is 0x2900 bytes.
++ * =====================================================================*/
++
++s32 _cellSpursTasksetAttribute2Initialize(void* attr, u32 revision)
++{
++    u32 ea = (u32)(uintptr_t)attr;
++    if (!ea) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    if (!spurs_guest_range_valid(ea, 0x80)) return (s32)0x8041090Du;
++    memset(GUEST_PTR(attr, void*), 0, 0x80);
++    vm_write32(ea + 0x00, revision);
++    for (int i = 0; i < 8; i++) vm_write8(ea + 0x10 + i, 1);
++    vm_write32(ea + 0x18, 8);
++    return CELL_OK;
++}
++
++s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, void* attr)
++{
++    u32 aea = (u32)(uintptr_t)attr;
++    u64 args = 0;
++    if (aea) args = ((u64)vm_read32(aea + 0x08) << 32) | vm_read32(aea + 0x0C);
++    printf("[cellSpurs] CreateTaskset2(spurs=0x%08X taskset=0x%08X attr=0x%08X)\n",
++           (u32)(uintptr_t)spurs, (u32)(uintptr_t)taskset, aea);
++    return spurs_create_taskset(spurs, taskset, args, NULL, 8, 0x2900u);
++}
++
++s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset)
++{
++    if (!(u32)(uintptr_t)taskset) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    cellSpursShutdownTaskset(taskset);
++    cellSpursJoinTaskset(taskset);
++    return cellSpursDestroyTaskset(taskset);
++}
++
++/* Task2 tasks have no context save area and no LS pattern; the argument is a
++ * 16-byte CellSpursTaskArgument EA. The SDK starts the task on creation. */
++s32 cellSpursCreateTask2(CellSpursTaskset* taskset, CellSpursTaskId* taskId,
++                         void* elf, u32 argument_ea, u32 name_ea)
++{
++    (void)name_ea;
++    return cellSpursCreateTask(taskset, taskId, elf, NULL, 0, 0, argument_ea);
++}
++
++/* Enabled bitset at taskset+0x30 (128 bits, task 0 = MSB): a task's bit is set
++ * while it exists and cleared by spu_taskset_task_exited. */
++static int spurs_task2_alive(u32 taskset_ea, u32 id)
++{
++    if (id >= 128) return 0;
++    u32 w = vm_read32(taskset_ea + 0x30 + 4 * (id / 32));
++    return (w >> (31 - (id % 32))) & 1;
++}
++
++s32 cellSpursTryJoinTask2(CellSpursTaskset* taskset, CellSpursTaskId taskId, s32* exitCode)
++{
++    u32 ts = (u32)(uintptr_t)taskset;
++    if (!ts) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    if (taskId >= 128) return (s32)CELL_SPURS_TASK_ERROR_SRCH;
++    if (spurs_task2_alive(ts, taskId)) return (s32)CELL_SPURS_TASK_ERROR_BUSY;
++    if ((u32)(uintptr_t)exitCode) vm_write32((u32)(uintptr_t)exitCode, 0);
++    return CELL_OK;
++}
++
++s32 cellSpursJoinTask2(CellSpursTaskset* taskset, CellSpursTaskId taskId, s32* exitCode)
++{
++    u32 ts = (u32)(uintptr_t)taskset;
++    if (!ts) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
++    if (taskId >= 128) return (s32)CELL_SPURS_TASK_ERROR_SRCH;
++    for (int spins = 0; spurs_task2_alive(ts, taskId); spins++) {
++        if (spins == 20000) printf("[cellSpurs] JoinTask2(taskset=0x%08X id=%u) still waiting after ~20 s\n", ts, taskId);
++#ifdef _WIN32
++        Sleep(1);
++#else
++        usleep(1000);
++#endif
++    }
++    if ((u32)(uintptr_t)exitCode) vm_write32((u32)(uintptr_t)exitCode, 0);
++    return CELL_OK;
++}
++
++s32 cellSpursTaskAttributeSetExitCodeContainer(void* attr, void* exitCode)
++{
++    (void)exitCode;
++    return (u32)(uintptr_t)attr ? CELL_OK : CELL_SPURS_TASK_ERROR_NULL_POINTER;
++}
+--- a/libs/spurs/cellSpurs.h
++++ b/libs/spurs/cellSpurs.h
+@@ -319,6 +319,14 @@
+ s32 cellSpursEventFlagGetDirection(CellSpursEventFlag* eventFlag,
+                                    u32* direction);
+ 
++s32 _cellSpursTasksetAttribute2Initialize(void* attr, u32 revision);
++s32 cellSpursCreateTaskset2(CellSpurs* spurs, CellSpursTaskset* taskset, void* attr);
++s32 cellSpursDestroyTaskset2(CellSpursTaskset* taskset);
++s32 cellSpursCreateTask2(CellSpursTaskset* taskset, CellSpursTaskId* taskId, void* elf, u32 argument_ea, u32 name_ea);
++s32 cellSpursTryJoinTask2(CellSpursTaskset* taskset, CellSpursTaskId taskId, s32* exitCode);
++s32 cellSpursJoinTask2(CellSpursTaskset* taskset, CellSpursTaskId taskId, s32* exitCode);
++s32 cellSpursTaskAttributeSetExitCodeContainer(void* attr, void* exitCode);
++
+ #ifdef __cplusplus
+ }
+ #endif

@@ -1,0 +1,44 @@
+# Dark Souls PS3 recomp — notes
+
+## Build recipe (Windows dev box; git-bash)
+
+You need your own Redump ISO (CRC32 `928348b2`) and its disc key (32 hex digits: your `.dkey`, or the
+"Disc Key" on the Redump page for your disc), Python 3 with `cryptography`, Visual Studio 2022 C++ tools,
+LLVM (clang-cl / lld-link), CMake and Ninja. The key and everything extracted stay local; `.gitignore` covers them.
+
+```bash
+# 0. runtime: ps3recomp at the Demon's Souls base + DS's patch + this port's patch
+git clone https://github.com/sp00nznet/ps3recomp deps/ps3recomp
+git -C deps/ps3recomp checkout 4e8f3ca87a3e1d87bb83b8b7e9348fe2685cd514
+git -C deps/ps3recomp apply --whitespace=nowarn ../../patches/ps3recomp-local.patch
+git -C deps/ps3recomp apply --whitespace=nowarn ../../patches/darksouls-runtime.patch
+# 1. game files (multi-extent aware), then the real UDF names (lower-case, full .sdat extensions)
+python -P tools/iso_extract.py "<your>.iso" get game --key <32 hex digits> --all
+python -P tools/udf_rename.py "<your>.iso" game
+# 2. EBOOT: SELF -> ELF (key rev 0x16)
+python -P tools/fetch_keys.py
+python -P tools/decrypt_self.py game/PS3_GAME/USRDIR/EBOOT.BIN -o port/EBOOT.elf --keys "$LOCALAPPDATA/demons-souls-recomp/keys/self_keys.txt"
+cp port/EBOOT.elf game/PS3_GAME/USRDIR/EBOOT.elf      # sha256 4dced0c3...
+# 3. lift (run from port/; ps3recomp tools must NOT get -P/-I: they import siblings)
+R=../deps/ps3recomp/tools
+python $R/ppu_loader.py EBOOT.elf -o out/
+python $R/gen_imports.py EBOOT.elf -o out/imports_named.json
+python $R/ppu_lifter.py EBOOT.elf --functions out/EBOOT.functions.json --hle-stubs out/EBOOT.imports.json \
+       --output recompiled/ --code-end 0x15704dc --chunks 64 --jobs 8          # ~70 s, 607 MB
+python $R/extract_spu_images.py EBOOT.elf --output spu/images
+python $R/build_spu_workloads.py --images spu/images --lifted spu --out spu/spu_workloads.c --constructor
+# 4. build (port/build)
+cmd /c build.bat -j12
+# 5. run: see "Power" below first. tools/run_dev.sh has a GPU power guard for the 4090 PC.
+```
+
+Git-bash rewrites arguments that start with `/` into Windows paths: pass disc paths as `PS3_GAME/...`.
+
+## Power (7950X3D + 4090 PC)
+That PC hard-shuts on GPU burst/idle cycling; Spider-Man cut it three times at launch on 2026-11-15, the last
+within the first second even with `LD_GPU_WARM=2`. **No Dark Souls run on that PC** until the user says so.
+Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target anyway).
+
+## Log
+- 2026-11-22: scoped, extracted (multi-extent fix), lifted PPU (81,594 funcs, 0 unhandled) and 30 SPU ELFs,
+  first Windows build. Added Taskset2/Task2 handlers (`patches/darksouls-runtime.patch`).
