@@ -13,6 +13,8 @@
 #   DSR_MOVIES=0|1      movies through FFmpeg (default on when Homebrew's libavcodec is found)
 #   DSR_DIAG=1          bring-up diagnostics: SPU_DUMP_UNLIFTED=logs/lsdump (dumps for tools/lift_ls_overlays.py),
 #                       SPU_INTERP_COUNT=1, AUDIO_RATE=1 (silent-block %, underruns, every 5 s)
+#   DSR_60FPS=1         experimental 60 fps (the frame-rate unlock; busy views stay ~27 fps and it can freeze,
+#                       docs/MACOS.md)
 #   DSR_SECONDS=<n>     stop the game after n seconds (test runs)
 #   DSR_LOG_DIR=<dir>   where last_run_out.txt / last_run_err.txt go (default logs/)
 #   anything else the runtime reads (PAD_SCRIPT, PS3_AUDIO_STEREO, SPU_LSOVL, ...) passes straight through

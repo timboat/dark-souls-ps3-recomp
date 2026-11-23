@@ -301,10 +301,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..3e72abb2 100644
+index ffb6e54e..10765a55 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,230 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,264 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -398,7 +398,7 @@ index ffb6e54e..3e72abb2 100644
 +extern uint8_t* vm_base;
 +static u32 s_dsjq_scratch_ea;    /* fallback descriptor slot if no buffer was given */
 +
-+/* Edge jobs run on a small host worker pool (DSR_EDGE_WORKERS, default 3; 0 = on the dispatcher's own
++/* Edge jobs run on a small host worker pool (DSR_EDGE_WORKERS, default 2; 0 = on the dispatcher's own
 + * thread). The dispatcher is also what feeds the RSX, and running every job inline made it the frame-rate
 + * limit (100% busy at ~24 fps in the Undead Asylum). A push copies the descriptor into the port's ring slot
 + * and queues it; at most nslots-2 jobs are in flight, so a slot is never rewritten under a running job.
@@ -417,6 +417,8 @@ index ffb6e54e..3e72abb2 100644
 +     * state, and workers that all claimed the same SPU spun on each other's (three of them deadlocked). */
 +    extern void spurs_job_set_spu_num(uint32_t);
 +    spurs_job_set_spu_num((uint32_t)(uintptr_t)arg);
++    extern void spurs_job_set_keep_ls(int);
++    spurs_job_set_keep_ls(0);   /* nobody reads an Edge job's store back: skip the 256 KB copy */
 +#if defined(__APPLE__)
 +    pthread_setname_np("spu edge job");
 +#elif defined(__linux__)
@@ -428,6 +430,9 @@ index ffb6e54e..3e72abb2 100644
 +        dsjq_job j = s_jq_q[s_jq_head % 64]; s_jq_head++;
 +        pthread_mutex_unlock(&s_jq_mu);
 +        spu_workload_dispatch_job(vm_base + j.ea_bin, j.size_bin, j.slot_ea, j.size);
++        /* The job filled a command-buffer hole the RSX may be parked on: wake the walker now rather
++         * than at its next 4 ms look (once per hole, on the frame's critical path). */
++        { extern void cellGcm_fifo_kick(void); cellGcm_fifo_kick(); }
 +        pthread_mutex_lock(&s_jq_mu);
 +        s_jq_outstanding--;
 +        pthread_cond_broadcast(&s_jq_cv_done);
@@ -439,7 +444,9 @@ index ffb6e54e..3e72abb2 100644
 +{
 +    if (s_jq_workers >= 0) return;
 +    const char* e = getenv("DSR_EDGE_WORKERS");
-+    s_jq_workers = e ? atoi(e) : 2;   /* 2 holds 30 fps in the Asylum; 3 deadlocked once (NOTES); 0 = inline */
++    /* 2 holds 30 fps in the Asylum. 3 deadlocks within seconds of gameplay (every worker polling its
++     * ring label at 0x20000860 + 0x10 * SPU while the RSX is parked on a hole no queued job fills); 4 too. */
++    s_jq_workers = e ? atoi(e) : 2;
 +    if (s_jq_workers < 0) s_jq_workers = 0;
 +    if (s_jq_workers > 6) s_jq_workers = 6;   /* SPU numbers 0..5 (the PS3 gives games six SPUs) */
 +    for (int i = 0; i < s_jq_workers; i++) { pthread_t t; pthread_create(&t, NULL, dsjq_worker, (void*)(uintptr_t)i); pthread_detach(t); }
@@ -535,6 +542,33 @@ index ffb6e54e..3e72abb2 100644
 +    if (!getenv("PS3_MEMWATCH")) return;
 +    pthread_t t; pthread_create(&t, NULL, memwatch_thread, NULL); pthread_detach(t);
 +}
++
++/* ---------------------------------------------------------------------------
++ * Dark Souls frame-rate unlock (DSR_60FPS=1), the same changes as Whatcookie's RPCS3 "Unlock FPS"
++ * patch for BLUS30782 v1.00, applied by tools/patch_lifted_fps.py to the lifted code:
++ *   0x00146E40: the two frame-pacing bytes (+0x70C, +0x70D) of the frame object get 2 ("60 FPS no skip");
++ *   0x001423E8: the fixed per-frame step (lfs f31,-0x7F54(r30) = 1/30 s) becomes the measured frame time,
++ *               capped at 0.05 s, so game logic runs at the right speed at any frame rate.
++ * ---------------------------------------------------------------------------*/
++#include <time.h>
++int ds_fps_unlock(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("DSR_60FPS"); on = (e && *e && *e != '0') ? 1 : 0;
++                  if (on) fprintf(stderr, "[dsr] frame rate unlocked (DSR_60FPS): measured frame step\n"); }
++    return on;
++}
++double ds_frame_dt(void)
++{
++    static double prev = 0.0;
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++    double dt = prev > 0.0 ? now - prev : 1.0 / 60.0;
++    prev = now;
++    if (dt > 0.05) dt = 0.05;           /* the patch's maximum step (20 fps) */
++    if (dt < 0.001) dt = 0.001;
++    return (double)(float)dt;           /* frsp: the game reads a single */
++}
 diff --git a/libs/spurs/spurs_taskset.c b/libs/spurs/spurs_taskset.c
 index d626d4aa..a23d44ff 100644
 --- a/libs/spurs/spurs_taskset.c
@@ -555,7 +589,7 @@ index d626d4aa..a23d44ff 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..c257a677 100644
+index 99f5da2d..52bed71d 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1010,6 +1010,66 @@ static u32 gcm_io2ea(u32 io)
@@ -635,7 +669,23 @@ index 99f5da2d..c257a677 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -2518,8 +2579,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -1888,6 +1949,15 @@ void* cellGcm_fifo_kick_event(void)
+     return (void*)s_gcm_kick_ev;
+ }
+ 
++/* Wake the walker from a host thread that just made new work visible without storing `put` -- an Edge
++ * Geometry job filling a command-buffer hole the walker is parked on. Without it the walker looked again
++ * only at its next 4 ms wake, once per hole, and the frame's holes are on its critical path. */
++void cellGcm_fifo_kick(void)
++{
++    HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
++    if (ev) SetEvent(ev);
++}
++
+ /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
+  * the kick above was created, signalled -- and waited on by nobody, so a
+  * starved guest still paid the full tick. Waiting here instead costs nothing
+@@ -2518,8 +2588,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -648,7 +698,7 @@ index 99f5da2d..c257a677 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,6 +2759,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2696,6 +2768,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -663,7 +713,7 @@ index 99f5da2d..c257a677 100644
                            gcm_fifo_dump_around(s_fifo_getoff);
                            gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                        }
-@@ -4569,14 +4640,29 @@ u32 cellGcmGetVBlankCount(void)
+@@ -4569,14 +4649,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -922,10 +972,21 @@ index e8928cd7..33adf889 100644
      pgo_dump_start();
  #endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..5d13ea88 100644
+index b2cb61eb..a9b4868a 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -933,6 +933,7 @@ static int spu_mfc_light_on(void)
+@@ -22,6 +22,10 @@
+ #include <stdint.h>
+ #include <stdatomic.h>
+ #include <stdio.h>
++#ifndef _WIN32
++#include <sched.h>
++#include <time.h>
++#endif
+ #include <stdlib.h>
+ #include <setjmp.h>
+ /* setjmp/longjmp also save and restore the signal mask on POSIX: one
+@@ -933,6 +937,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -933,7 +994,7 @@ index b2cb61eb..5d13ea88 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1140,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1144,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -942,7 +1003,7 @@ index b2cb61eb..5d13ea88 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1194,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1198,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -951,7 +1012,52 @@ index b2cb61eb..5d13ea88 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -2642,6 +2647,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -1495,6 +1504,44 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+     const int light = t_mfc_light;
+     t_mfc_light = 0;
+     (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
++    /* A wait loop of GETLLAR + a read of the event status, for a line another agent will write. The SPU
++     * blocks there on hardware until its reservation is lost; here the event read does not block, so the
++     * loop spun a host core flat out -- Dark Souls' command dispatcher re-read its command line ~25 million
++     * times a second, a whole core taken from the Edge workers and the PPU. Once one line has come back
++     * unchanged for a while, yield, then sleep briefly between reads: a write is seen within ~50 us.
++     * SPU_LLAR_BACKOFF=0 = spin as before. */
++    { static int bo = -1; static SPU_THREAD_LOCAL uint32_t b_ea, b_rep; static SPU_THREAD_LOCAL uint64_t b_sum;
++      if (bo < 0) { const char* e = getenv("SPU_LLAR_BACKOFF"); bo = !(e && *e == '0'); }
++      if (bo) {
++          extern uint8_t* vm_base;
++          const uint32_t ea = ctx->mfc_eal & ~127u;
++          const uint64_t* q = (const uint64_t*)(vm_base + ea);
++          uint64_t sum = 0;
++          for (int i = 0; i < 16; i++) sum = (sum ^ q[i]) * 0x100000001B3ull;
++          if (ea != b_ea || sum != b_sum) { b_ea = ea; b_sum = sum; b_rep = 0; }
++          else if (++b_rep >= 4096u) {
++#ifdef _WIN32
++              if (b_rep < 8192u) SwitchToThread(); else Sleep(0);
++#else
++              if (b_rep < 8192u) sched_yield();
++              else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
++#endif
++          }
++      } }
++    /* SPU_LLAR_SPIN=<n>: after n GETLLARs of one line in a row on this thread, print the line, the pc and
++     * its bytes (once per n) -- which word a spinning SPU is waiting on. */
++    { static int lim = -1; static SPU_THREAD_LOCAL uint32_t last, rep;
++      if (lim < 0) { const char* e = getenv("SPU_LLAR_SPIN"); lim = e ? atoi(e) : 0; }
++      if (lim) {
++          const uint32_t ea = ctx->mfc_eal & ~127u;
++          if (ea != last) { last = ea; rep = 0; }
++          else if (++rep % (uint32_t)lim == 0) {
++              fprintf(stderr, "[llar-spin] img=%d pc=0x%05X line=0x%08X x%u:", ctx->image_id,
++                      (uint32_t)ctx->pc & SPU_LS_MASK, ea, rep);
++              for (int o = 0; o < 128; o += 4) { extern uint8_t* vm_base; const uint8_t* q = vm_base + ea + o; fprintf(stderr, "%s%02X%02X%02X%02X", (o & 31) ? " " : "\n    ", q[0], q[1], q[2], q[3]); }
++              fprintf(stderr, "\n");
++          }
++      } }
+ }
+ void spu_wrch_mfc_putllc(spu_context* ctx)
+ {
+@@ -2642,6 +2689,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -996,7 +1102,7 @@ index b2cb61eb..5d13ea88 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3665,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3707,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -1008,7 +1114,7 @@ index b2cb61eb..5d13ea88 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3773,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3815,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -1045,7 +1151,7 @@ index b2cb61eb..5d13ea88 100644
                return;
            } }
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 3b291330..bbc469d8 100644
+index 3b291330..78d14995 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -721,14 +721,21 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
@@ -1072,6 +1178,17 @@ index 3b291330..bbc469d8 100644
      /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
      if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
      /* Validate size */
+@@ -1706,6 +1713,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
+                   s_since = now;
+                   if (s_log) spu_dma_repeat_log_start(spu);
+               }
++              /* What it polls is often an RSX label (Edge's ring space): only the FIFO walker writes
++               * those, so wake it rather than leave the poll to its next 4 ms look. */
++              { extern void cellGcm_fifo_kick(void) __attribute__((weak));
++                if (cellGcm_fifo_kick && (s_rep & 63u) == 0) cellGcm_fifo_kick(); }
+               if (now - s_since >= s_secs * 1000u) {
+                   s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
+                   extern void spu_halt(spu_context*);
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index 38f2b29f..2d620709 100644
 --- a/runtime/spu/spu_workload.c
@@ -1137,6 +1254,161 @@ index 38f2b29f..2d620709 100644
 +                (uint32_t)(ts[0xB0+0x14]<<24|ts[0xB0+0x15]<<16|ts[0xB0+0x16]<<8|ts[0xB0+0x17]));
 +    }
 +}
+diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
+index 60a452cf..d0a7a757 100644
+--- a/runtime/spu/spurs_job.c
++++ b/runtime/spu/spurs_job.c
+@@ -161,6 +161,19 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+  * two jobs that both think they are SPU 0 corrupt each other's ring. */
+ SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
+ void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
++/* Copy each finished job's store into s_job_ls for sys_spu_thread_read_LS on a
++ * chain handle. A full 256 KB copy per job; worker threads that run thousands
++ * of jobs a second (Edge Geometry) and are never polled that way turn it off. */
++static SPURS_JOB_TLS int g_spurs_job_no_keep_ls;
++void spurs_job_set_keep_ls(int keep) { g_spurs_job_no_keep_ls = !keep; }
++
++/* One job context per host thread, reused across jobs. spu_context holds its
++ * 256 KB local store inline: as a stack local plus a calloc'd staging store,
++ * every job paid a calloc/free of 256 KB (mmap + madvise on macOS), a memset
++ * and two full-store copies -- more host time than many Edge jobs' own work.
++ * A nested run (a job that re-enters this path) falls back to a heap context. */
++static SPURS_JOB_TLS spu_context* t_job_ctx;
++static SPURS_JOB_TLS int t_job_depth;
+ 
+ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+                       uint32_t job_ea, uint32_t job_desc_size)
+@@ -223,8 +236,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+         input_used += (size + 15u) & ~15u;
+     }
+ 
+-    uint8_t* ls = (uint8_t*)calloc(1, SPU_LS_SIZE);
+-    if (!ls) return -1;
++    spu_context* ctxp;
++    int own_ctx = 0;
++    if (t_job_depth == 0) {
++        if (!t_job_ctx) t_job_ctx = (spu_context*)malloc(sizeof(spu_context));
++        ctxp = t_job_ctx;
++    } else {
++        ctxp = (spu_context*)malloc(sizeof(spu_context));
++        own_ctx = 1;
++    }
++    if (!ctxp) return -1;
++    spu_context_init(ctxp, 0);
++    uint8_t* ls = ctxp->ls;
+ 
+     /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
+     memcpy(ls, vm_base + ea_bin, size_bin);
+@@ -400,10 +423,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     }
+ 
+     /* ---- enter the job -------------------------------------------------- */
+-    spu_context ctx;
+-    spu_context_init(&ctx, 0);
+-    ctx.image_id = image_id;
+-    memcpy(ctx.ls, ls, SPU_LS_SIZE);
++    spu_context* const c = ctxp;
++    c->image_id = image_id;
+     /* SPU stack grows down. A function saves its link register in its
+      * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
+      * above $sp. The cache buffers start right at stack_top: with $sp at
+@@ -411,18 +432,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
+      * got width = height = 0). Leave the caller's 32-byte frame inside the
+      * stack. */
+-    ctx.gpr[1]._u32[0] = (stack_top - 32u) & ~15u;
++    c->gpr[1]._u32[0] = (stack_top - 32u) & ~15u;
+     /* Link register: where the job returns when it is done. The job manager
+      * would pass an address inside itself; 0 makes the job re-enter its own
+      * entry at LS 0 and run a bogus second lap. */
+-    ctx.gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
+-    ctx.gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
+-    ctx.gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
++    c->gpr[0]._u32[0] = 0x3FF00u;                   /* SPU_JOB_RETURN_LS */
++    c->gpr[3]._u32[0] = ctx_ls;                     /* CellSpursJobContext2* */
++    c->gpr[4]._u32[0] = desc_ls;                    /* CellSpursJob256*      */
+ 
+     { static int _n = 0;
+       if (PS3_LOG_FIRST(_n, 4))
+           fprintf(stderr, "[spurs-job] ENTER r3=%08X r4=%08X r1=%08X entry-fn image=%d\n",
+-                  ctx.gpr[3]._u32[0], ctx.gpr[4]._u32[0], ctx.gpr[1]._u32[0],
++                  c->gpr[3]._u32[0], c->gpr[4]._u32[0], c->gpr[1]._u32[0],
+                   image_id); }
+     /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
+      * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
+@@ -430,7 +451,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * and trips its parameter guard, which HALTS -- ending the run. So the
+      * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
+      * noise, not a failure: the job's real work finished before the jump. */
+-    spu_run_with_halt(entry, &ctx);
++    t_job_depth++;
++    spu_run_with_halt(entry, c);
++    t_job_depth--;
+ 
+     /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
+      * the SPU printf service, NOT query results -- value 0x83C0 from the sound
+@@ -438,29 +461,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * comment here claimed they carried the title's bus counts; they do not,
+      * and feeding them into the completion event turned 0x40000000 into a 1 GB
+      * allocation request. Kept because the printf service needs them. */
+-    memcpy(s_job_ls, ctx.ls, SPU_LS_SIZE);   /* keep the store readable */
++    if (!g_spurs_job_no_keep_ls) {
++        memcpy(s_job_ls, c->ls, SPU_LS_SIZE);   /* keep the store readable */
++        s_job_ls_valid = 1;
++    }
+     /* TEMP SPURS_JOB_LSWORD=<img>:<lsa>: after a job of that image, print the
+      * LS word at lsa and every other LS offset holding the same value. */
+     { static int img = -2; static uint32_t lsa; static int n = 0;
+       if (img == -2) { const char* e = getenv("SPURS_JOB_LSWORD"); img = -1;
+           if (e) { img = atoi(e); const char* c = strchr(e, ':'); lsa = c ? (uint32_t)strtoul(c + 1, 0, 16) : 0; } }
+       if (img == image_id && n++ < 3) {
+-          const uint8_t* q = ctx.ls + (lsa & 0x3FFFC);
++          const uint8_t* q = c->ls + (lsa & 0x3FFFC);
+           uint32_t v = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16) | ((uint32_t)q[2] << 8) | q[3];
+           fprintf(stderr, "[lsword] img=%d job=0x%08X LS[0x%05X]=0x%08X io=0x%05X also at:", image_id, job_ea, lsa, v, io_ls);
+           for (uint32_t o = 0; o + 4 <= SPU_LS_SIZE; o += 4) {
+-              const uint8_t* p = ctx.ls + o;
++              const uint8_t* p = c->ls + o;
+               if (o != (lsa & 0x3FFFC) && ((uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]) == v)
+                   fprintf(stderr, " 0x%05X", o);
+           }
+           fprintf(stderr, "\n");
+       } }
+-    s_job_ls_valid = 1;
+ 
+-    g_spurs_job_mbox      = spu_channel_has_data(&ctx.ch_out_mbox)
+-                          ? ctx.ch_out_mbox.value : 0;
+-    g_spurs_job_mbox_intr = spu_channel_has_data(&ctx.ch_out_intr_mbox)
+-                          ? ctx.ch_out_intr_mbox.value : 0;
++    g_spurs_job_mbox      = spu_channel_has_data(&c->ch_out_mbox)
++                          ? c->ch_out_mbox.value : 0;
++    g_spurs_job_mbox_intr = spu_channel_has_data(&c->ch_out_intr_mbox)
++                          ? c->ch_out_intr_mbox.value : 0;
+     g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
+     if (dsz >= 0x50) {
+         const uint32_t cb = g32(job_ea + 0x4C);
+@@ -474,7 +499,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+ 
+     if (getenv("SPURS_JOB_DUMP")) {
+         fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
+-                job_ea, ctx.status, ctx.stop_code, ctx.pc);
++                job_ea, c->status, c->stop_code, c->pc);
+         /* Post-run view of the same command block: the game polls result/status
+          * fields the job writes back -- a before/after diff shows whether the
+          * handler delivered its completion or the PPU waits on stale state. */
+@@ -489,9 +514,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+         fflush(stderr);
+     }
+ 
+-    spu_mfc_release(&ctx);
+-    spu_coh_unregister(&ctx);   /* stack local: out of the reserver set */
+-    { extern void spu_mfc_release(spu_context*); spu_mfc_release(&ctx); }
+-    free(ls);
++    spu_mfc_release(c);
++    spu_coh_unregister(c);   /* reused next job: out of the reserver set */
++    if (own_ctx) free(ctxp);
+     return 0;
+ }
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index bb4c6d3d..bbd52d52 100644
 --- a/runtime/syscalls/lv2_register.c
