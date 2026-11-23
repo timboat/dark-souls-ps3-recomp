@@ -147,8 +147,14 @@ Metal) or the 3070 PC.
       numbers 1-3 deadlocked once (jobs polling, DMA GET loop at job func 0x51C/0x644, what looks like an
       Edge output-ring position in RSX memory, e.g. 0xC0123390) -- untested on 0-2, not needed for 30 fps.
       -O3 -mcpu=apple-m1 for the SPU code (DS_SPU_OPT cache var) changed nothing (0.13-0.14 ms/job).
-    - Not ours: the water in the Asylum courtyard renders wrong (a second copy of the character as the
-      reflection, stray blue lines) -- to look at in the renderer.
+    - Fixed: a ghost copy of the character beside it (looked like a water reflection). The scene is drawn
+      with 2x horizontal AA into 0x016E0000 (2048x720, pitch 8192); the post-process chain then writes and
+      reads the same address as a plain 1024x720 surface at pitch 8192 -- in memory the left 1024 columns.
+      Writes already landed there, but sampling bound the whole 2048-wide host surface, squeezing composite
+      and AA scene together (pass dump: passes 017/020). Textures at a target's address and pitch but smaller
+      now sample a copy of just that rectangle (backend color_subrect_snapshot, one per surface per frame).
+      RSX_ENGINE_PASS_DUMP now also starts on demand: `touch <dir>/go` (set _AFTER high).
+      Unverified: the stray coloured streaks seen once in the bottom right of the same view.
     - PAD_CMD_FILE `L`/`R` stick lines do not move the character in game (digital buttons do).
     - Was the blocker: the first area load (m18_01, Undead Asylum) stalled. No more file reads; the main
       thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)

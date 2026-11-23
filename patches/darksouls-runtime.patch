@@ -1,8 +1,16 @@
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..b183bc37 100644
+index 9c9182cd..ed5e6156 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -2643,6 +2643,64 @@ skip_inject: ;
+@@ -48,6 +48,7 @@
+  * frame rate, and a wall-clock schedule then presses START on the logos; a
+  * flip schedule replays the same screens however slow the run is. */
+ extern u32 cellGcm_flip_request_count(void);
++static int g_padcmd_stick[6];   /* PAD_CMD_FILE: L active,x,y, R active,x,y for the current read */
+ static double pad_clock(unsigned long long t0_ms)
+ {
+     static int flips = -1;
+@@ -2643,6 +2644,62 @@ skip_inject: ;
            }
        } }
  
@@ -53,12 +61,10 @@ index 9c9182cd..b183bc37 100644
 +              if (q[cur].kind == 'B') {
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(q[cur].mask & 0xFF);
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((q[cur].mask >> 8) & 0xFF);
-+              } else if (q[cur].kind == 'L') {
-+                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = (u16)q[cur].x;
-+                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = (u16)q[cur].y;
++              } else if (q[cur].kind == 'L') {   /* applied after the host sticks below overwrite them */
++                  g_padcmd_stick[0] = 1; g_padcmd_stick[1] = q[cur].x; g_padcmd_stick[2] = q[cur].y;
 +              } else if (q[cur].kind == 'R') {
-+                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = (u16)q[cur].x;
-+                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = (u16)q[cur].y;
++                  g_padcmd_stick[3] = 1; g_padcmd_stick[4] = q[cur].x; g_padcmd_stick[5] = q[cur].y;
 +              }
 +              if (--cur_left <= 0) cur = -1;
 +          }
@@ -67,6 +73,21 @@ index 9c9182cd..b183bc37 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
+@@ -2791,6 +2848,14 @@ skip_inject: ;
+     }
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
++    /* PAD_CMD_FILE stick commands win over the host sticks for this read */
++    if (port_no == 0 && g_padcmd_stick[0]) {
++        data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = (u16)g_padcmd_stick[1];
++        data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = (u16)g_padcmd_stick[2]; }
++    if (port_no == 0 && g_padcmd_stick[3]) {
++        data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = (u16)g_padcmd_stick[4];
++        data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = (u16)g_padcmd_stick[5]; }
++    if (port_no == 0) g_padcmd_stick[0] = g_padcmd_stick[3] = 0;
+ 
+     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
+     if (setting & CELL_PAD_SETTING_PRESS_ON) {
 diff --git a/libs/misc/cellAvconfExt.c b/libs/misc/cellAvconfExt.c
 index 2ab88b8e..8b25b29e 100644
 --- a/libs/misc/cellAvconfExt.c
@@ -691,6 +712,161 @@ index eab83e18..2b6cf449 100644
  CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
  
  /* Display info by index */
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index f4fe14d0..b01f0fb5 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -122,6 +122,9 @@ typedef struct {
+      * latest one before that (0 = none): only kept with a backend's
+      * pipeline_ready (eng_draw_must_draw). */
+     u32 drawn_frame, drawn_before;
++    /* color_subrect_snapshot: the copy a smaller same-pitch texture view sampled, and what it was of */
++    u32 sub_tex, sub_w, sub_h, sub_frame;
++    u64 sub_serial;
+ } eng_surface;
+ 
+ typedef struct {
+@@ -4105,6 +4108,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                                        (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
+             continue;
+         }
++        /* A texture at a render target's address and pitch but smaller than it sees only its top-left
++         * part (in memory, a narrower view of the same rows). Copy that rectangle; one copy per surface
++         * per frame, reused by the frame's later draws. */
++        if (sampled >= 0 && g.be->color_subrect_snapshot) {
++            eng_surface* s = &g.surfaces[sampled];
++            const u32 sw = s->w, sh = s->h;
++            if (t.pitch && t.pitch == s->pitch && !t.cubemap && t.dimension != 3 &&
++                ((t.width && t.width < sw) || (t.height && t.height < sh)) && t.width <= sw && t.height <= sh) {
++                if (s->sub_frame != g.frames + 1u || s->sub_w != t.width || s->sub_h != t.height ||
++                    s->sub_serial != s->color_serial || !s->sub_tex) {
++                    if (s->sub_tex) g.be->texture_release(g.be->user, s->sub_tex);
++                    s->sub_tex = g.be->color_subrect_snapshot(g.be->user, s->handle, 0, 0, t.width, t.height);
++                    s->sub_frame = g.frames + 1u; s->sub_w = t.width; s->sub_h = t.height;
++                    s->sub_serial = s->color_serial;
++                }
++                if (s->sub_tex) {
++                    const u32 view = g.be->surface_view
++                        ? g.be->surface_view(g.be->user, s->sub_tex, t.remap & 0xFFFFu, t.format) : 0;
++                    textures[u] = view ? view : s->sub_tex;
++                    continue;
++                }
++            }
++        }
+         if (sampled >= 0) {
+             const u32 view = g.be->surface_view
+                 ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
+@@ -4472,6 +4498,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+ static void pd_present(u32 presented)
+ {
+     if (s_pd.state == 0) pd_capturing();
++    /* On demand: a file named "go" in the dump folder (re)starts a capture from the next frame, whether the
++     * dump is waiting (set RSX_ENGINE_PASS_DUMP_AFTER high so it never starts by itself) or already done.
++     * Checked every 15 presents. */
++    if ((s_pd.state == 1 || s_pd.state == 3) && s_pd.dir && *s_pd.dir && (g.frames % 15u) == 0u) {
++        char gp[1024]; snprintf(gp, sizeof gp, "%s/go", s_pd.dir);
++        FILE* f = fopen(gp, "r");
++        if (f) {
++            fclose(f); remove(gp);
++            s_pd.pass = 0; s_pd.open = 0;
++            if (pd_open_index()) {
++                fprintf(s_pd.index, "on demand: frame %u\n", g.frames + 1);
++                fprintf(stderr, "[rsx engine] pass dump: capture started on demand (frame %u)\n", g.frames + 1);
++            }
++            return;
++        }
++    }
+     if (s_pd.state == 1 && !s_pd.after_s && g.guest_draws >= s_pd.min_draws) {
+         if (pd_open_index())
+             fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
+diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
+index 675adacd..3a9fc67b 100644
+--- a/libs/video/rsx_draw_engine.h
++++ b/libs/video/rsx_draw_engine.h
+@@ -253,6 +253,12 @@ typedef struct rsx_draw_backend {
+      * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
+     u32 (*color_snapshot)(void* user, u32 surface);
+ 
++    /* Optional. The same immutable copy, of only the guest rectangle x,y,w,h (in the surface's guest pixels):
++     * a texture that names a render target's address and pitch but a smaller width/height sees just that
++     * part of it (Dark Souls reads the left 1024 columns of its 2048-wide 2x-AA scene buffer as a 1024x720
++     * texture; binding the whole surface squeezed both halves together). Engine-owned; 0 = not supported. */
++    u32 (*color_subrect_snapshot)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h);
++
+     /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
+      * a volume of `depth` slices per level, each slice one upload of decoded
+      * rows. A backend that leaves these NULL gets the first slice as a 2D
+diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
+index fda600ed..55db5fa2 100644
+--- a/libs/video/rsx_metal_backend.m
++++ b/libs/video/rsx_metal_backend.m
+@@ -4144,6 +4144,34 @@ static u32 eng_color_snapshot(void* user, u32 surface)
+     return copy;
+ }
+ 
++static u32 eng_color_subrect_snapshot(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h)
++{
++    (void)user;
++    id<MTLTexture> src = eng_obj(surface);
++    if (!src || [src textureType] != MTLTextureType2D || [src sampleCount] != 1 || !w || !h ||
++        s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return 0; }
++    const float rs = eng_rs_of(surface);
++    u32 px = eng_px(rs, x), py = eng_px(rs, y), pw = eng_px(rs, w), ph = eng_px(rs, h);
++    if (px >= [src width] || py >= [src height]) { s_eng_dropped++; return 0; }
++    if (px + pw > [src width])  pw = (u32)[src width] - px;
++    if (py + ph > [src height]) ph = (u32)[src height] - py;
++    MTLTextureDescriptor* td =
++        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:[src pixelFormat]
++                         width:pw height:ph mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
++    const u32 copy = eng_obj_add([s_dev newTextureWithDescriptor:td]);
++    if (!copy) { s_eng_dropped++; return 0; }
++    s_eng_obj_rs[copy - 1u] = rs;
++    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++    memset(r, 0, sizeof *r);
++    r->kind = ENG_REC_COLOR_SNAPSHOT;
++    r->rt[0] = surface;
++    r->resolve_dst = copy;
++    r->sc[0] = px; r->sc[1] = py; r->sc[2] = pw; r->sc[3] = ph;   /* source rectangle (0 size = whole) */
++    return copy;
++}
++
+ static u32 eng_depth_target_create(void* user, u32 w, u32 h)
+ {
+     (void)user;
+@@ -5040,16 +5068,19 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+             const EngRecord* r = &s_eng_rec[i++];
+             id<MTLTexture> src = eng_obj(r->rt[0]);
+             id<MTLTexture> dst = eng_obj(r->resolve_dst);
+-            if (!src || !dst || [src width] != [dst width] ||
+-                [src height] != [dst height] || [src pixelFormat] != [dst pixelFormat]) {
++            const int sub = r->sc[2] && r->sc[3];
++            if (!src || !dst || [src pixelFormat] != [dst pixelFormat] ||
++                (!sub && ([src width] != [dst width] || [src height] != [dst height])) ||
++                (sub && (r->sc[0] + r->sc[2] > [src width] || r->sc[1] + r->sc[3] > [src height] ||
++                         r->sc[2] != [dst width] || r->sc[3] != [dst height]))) {
+                 s_eng_dropped++; continue;
+             }
+             id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
+             if (!copy) { s_eng_dropped++; continue; }
+             s_ft_copies++;
+             [copy copyFromTexture:src sourceSlice:0 sourceLevel:0
+-                   sourceOrigin:MTLOriginMake(0, 0, 0)
+-                     sourceSize:MTLSizeMake([src width], [src height], 1)
++                   sourceOrigin:MTLOriginMake(sub ? r->sc[0] : 0, sub ? r->sc[1] : 0, 0)
++                     sourceSize:MTLSizeMake(sub ? r->sc[2] : [src width], sub ? r->sc[3] : [src height], 1)
+                       toTexture:dst destinationSlice:0 destinationLevel:0
+               destinationOrigin:MTLOriginMake(0, 0, 0)];
+             [copy endEncoding];
+@@ -6156,6 +6187,7 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+     .depth_snapshot       = eng_depth_snapshot,
+     .depth_readback       = eng_depth_readback,
+     .color_snapshot       = eng_color_snapshot,
++    .color_subrect_snapshot = eng_color_subrect_snapshot,
+     .depth_as_color       = eng_depth_as_color,
+     .pipeline_create      = eng_pipeline_create,
+     .pipeline_release     = eng_pipeline_release,
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index c78fbe52..f787cf55 100644
 --- a/runtime/ppu/ppu_hle.cpp
