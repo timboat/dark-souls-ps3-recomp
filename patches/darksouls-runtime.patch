@@ -1,8 +1,8 @@
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..fd08690b 100644
+index 9c9182cd..b183bc37 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -2643,6 +2643,60 @@ skip_inject: ;
+@@ -2643,6 +2643,64 @@ skip_inject: ;
            }
        } }
  
@@ -11,12 +11,13 @@ index 9c9182cd..fd08690b 100644
 +     *     <mask> [polls]          hold buttons (PAD_SCRIPT encoding) for <polls> pad reads (default 40)
 +     *     L <x> <y> [polls]       hold the left stick at x,y (0..255, 128 = centre)
 +     *     R <x> <y> [polls]       the same for the right stick
-+     *     W <polls>               wait (nothing held)
++     *     W <polls>               wait (nothing held), counted in pad reads
++     *     T <ms>                  wait <ms> milliseconds of wall time (the title polls slower on some screens)
 +     * The file is re-read at most every 100 ms and only from the offset already consumed. */
 +    { static int s_cf = -1; static char s_cf_path[512]; static long s_cf_off;
 +      static unsigned long long s_cf_last;
 +      static struct { char kind; unsigned mask; int x, y, polls; } q[256];
-+      static int q_head, q_tail, cur = -1, cur_left;
++      static int q_head, q_tail, cur = -1, cur_left; static unsigned long long cur_until;
 +      if (s_cf < 0) { const char* e = getenv("PAD_CMD_FILE"); s_cf = (e && *e) ? 1 : 0;
 +                      if (s_cf) snprintf(s_cf_path, sizeof s_cf_path, "%s", e); }
 +      if (s_cf && port_no == 0) {
@@ -35,6 +36,7 @@ index 9c9182cd..fd08690b 100644
 +                      char k = line[0]; int a = 0, b = 0, p = 40; unsigned m = 0;
 +                      if (k == 'L' || k == 'R') { if (sscanf(line + 1, "%d %d %d", &a, &b, &p) < 2) continue; }
 +                      else if (k == 'W') { k = 'W'; if (sscanf(line + 1, "%d", &p) < 1) continue; }
++                      else if (k == 'T') { if (sscanf(line + 1, "%d", &p) < 1) continue; }
 +                      else { k = 'B'; char* end; m = (unsigned)strtoul(line, &end, 0); if (end == line) continue;
 +                             sscanf(end, "%d", &p); }
 +                      q[q_tail].kind = k; q[q_tail].mask = m; q[q_tail].x = a; q[q_tail].y = b;
@@ -44,8 +46,10 @@ index 9c9182cd..fd08690b 100644
 +                  fclose(f);
 +              }
 +          }
-+          if (cur < 0 && q_head != q_tail) { cur = q_head; q_head = (q_head + 1) % 256; cur_left = q[cur].polls; }
-+          if (cur >= 0) {
++          if (cur < 0 && q_head != q_tail) { cur = q_head; q_head = (q_head + 1) % 256; cur_left = q[cur].polls;
++                                             if (q[cur].kind == 'T') cur_until = GetTickCount64() + (unsigned long long)q[cur].polls; }
++          if (cur >= 0 && q[cur].kind == 'T') { if (GetTickCount64() >= cur_until) cur = -1; }
++          else if (cur >= 0) {
 +              if (q[cur].kind == 'B') {
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(q[cur].mask & 0xFF);
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((q[cur].mask >> 8) & 0xFF);
@@ -276,10 +280,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..f0764d68 100644
+index ffb6e54e..b4e79266 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,160 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,230 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -373,35 +377,105 @@ index ffb6e54e..f0764d68 100644
 +extern uint8_t* vm_base;
 +static u32 s_dsjq_scratch_ea;    /* fallback descriptor slot if no buffer was given */
 +
++/* Edge jobs run on a small host worker pool (DSR_EDGE_WORKERS, default 3; 0 = on the dispatcher's own
++ * thread). The dispatcher is also what feeds the RSX, and running every job inline made it the frame-rate
++ * limit (100% busy at ~24 fps in the Undead Asylum). A push copies the descriptor into the port's ring slot
++ * and queues it; at most nslots-2 jobs are in flight, so a slot is never rewritten under a running job.
++ * The port sync waits for every queued job. */
++#include <pthread.h>
++typedef struct { u32 slot_ea, ea_bin, size_bin, size; } dsjq_job;
++static dsjq_job s_jq_q[64];
++static unsigned s_jq_head, s_jq_tail, s_jq_outstanding;
++static pthread_mutex_t s_jq_mu = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t s_jq_cv_work = PTHREAD_COND_INITIALIZER, s_jq_cv_done = PTHREAD_COND_INITIALIZER;
++static int s_jq_workers = -1;
++static unsigned long long s_jq_pushes, s_jq_syncs;
++static void* dsjq_worker(void* arg)
++{
++    /* Each worker is its own SPU to the job (cellSpursGetCurrentSpuId, LS 0x1C8): Edge keeps per-SPU
++     * state, and workers that all claimed the same SPU spun on each other's (three of them deadlocked). */
++    extern void spurs_job_set_spu_num(uint32_t);
++    spurs_job_set_spu_num((uint32_t)(uintptr_t)arg);
++#if defined(__APPLE__)
++    pthread_setname_np("spu edge job");
++#elif defined(__linux__)
++    pthread_setname_np(pthread_self(), "spu edge job");
++#endif
++    for (;;) {
++        pthread_mutex_lock(&s_jq_mu);
++        while (s_jq_head == s_jq_tail) pthread_cond_wait(&s_jq_cv_work, &s_jq_mu);
++        dsjq_job j = s_jq_q[s_jq_head % 64]; s_jq_head++;
++        pthread_mutex_unlock(&s_jq_mu);
++        spu_workload_dispatch_job(vm_base + j.ea_bin, j.size_bin, j.slot_ea, j.size);
++        pthread_mutex_lock(&s_jq_mu);
++        s_jq_outstanding--;
++        pthread_cond_broadcast(&s_jq_cv_done);
++        pthread_mutex_unlock(&s_jq_mu);
++    }
++    return NULL;
++}
++static void dsjq_workers_init(void)
++{
++    if (s_jq_workers >= 0) return;
++    const char* e = getenv("DSR_EDGE_WORKERS");
++    s_jq_workers = e ? atoi(e) : 0;   /* experimental: 1 is no faster than inline; >1 deadlocks (NOTES) */
++    if (s_jq_workers < 0) s_jq_workers = 0;
++    if (s_jq_workers > 6) s_jq_workers = 6;   /* SPU numbers 0..5 (the PS3 gives games six SPUs) */
++    for (int i = 0; i < s_jq_workers; i++) { pthread_t t; pthread_create(&t, NULL, dsjq_worker, (void*)(uintptr_t)i); pthread_detach(t); }
++    fprintf(stderr, "[dsjq] Edge jobs on %d worker thread(s)%s\n", s_jq_workers, s_jq_workers ? "" : " (inline)");
++}
++
 +void ds_jq_spu_push(spu_context* ctx)
 +{
 +    const u32 port = ctx->gpr[3]._u32[0];
 +    const u32 lsa  = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
 +    u32 size = ctx->gpr[5]._u32[0];
 +    if (size < 64 || size > 1024) size = 256;
++    dsjq_workers_init();
 +    static u32 n;
 +    u32 buf = g_dsjq_args[2][2], nslots = g_dsjq_args[2][4], slotsz = g_dsjq_args[2][3];
-+    u32 slot_ea;
-+    if (buf && nslots && slotsz >= size) slot_ea = buf + (n % nslots) * slotsz;
-+    else slot_ea = s_dsjq_scratch_ea;   /* no descriptor buffer: nothing safe to write to */
++    if (!(buf && nslots && slotsz >= size)) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }
++    /* bound the in-flight jobs before the slot they would reuse is written */
++    const unsigned cap = nslots > 2 ? (nslots - 2 < 64 ? nslots - 2 : 64) : 1;
++    if (s_jq_workers) {
++        pthread_mutex_lock(&s_jq_mu);
++        while (s_jq_outstanding >= cap) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        pthread_mutex_unlock(&s_jq_mu);
++    }
++    const u32 slot_ea = buf + (n % nslots) * slotsz;
 +    n++;
-+    if (!slot_ea) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }
 +    memcpy(vm_base + slot_ea, ctx->ls + lsa, size);
 +    const u64 ea_bin_raw = vm_read64(slot_ea + 0x00);
 +    const u32 ea_bin = (u32)(ea_bin_raw & ~7ull);
 +    const u32 size_bin = ((vm_read32(slot_ea + 0x08) >> 16) & 0xFFFFu) << 4;
-+    if (n <= 8 || (n % 10000) == 0)
-+        fprintf(stderr, "[dsjq] SPU push #%u port=%08X job@LS%05X -> %08X bin=%08X size=%u\n",
-+                n, port, lsa, slot_ea, ea_bin, size_bin);
-+    if (ea_bin && size_bin && ea_bin < 0x10000000u)
-+        spu_workload_dispatch_job(vm_base + ea_bin, size_bin, slot_ea, size);
++    s_jq_pushes++;
++    if (n <= 4 || (n % 20000) == 0)
++        fprintf(stderr, "[dsjq] SPU push #%u port=%08X job@LS%05X -> %08X bin=%08X size=%u (syncs %llu)\n",
++                n, port, lsa, slot_ea, ea_bin, size_bin, s_jq_syncs);
++    if (ea_bin && size_bin && ea_bin < 0x10000000u) {
++        if (s_jq_workers) {
++            pthread_mutex_lock(&s_jq_mu);
++            s_jq_q[s_jq_tail % 64] = (dsjq_job){ slot_ea, ea_bin, size_bin, size }; s_jq_tail++;
++            s_jq_outstanding++;
++            pthread_cond_signal(&s_jq_cv_work);
++            pthread_mutex_unlock(&s_jq_mu);
++        } else {
++            spu_workload_dispatch_job(vm_base + ea_bin, size_bin, slot_ea, size);
++        }
++    }
 +    ctx->gpr[3]._u32[0] = 0;    /* CELL_OK */
 +    SPU_RET(ctx);
 +}
 +
 +void ds_jq_spu_sync(spu_context* ctx)
 +{
-+    ctx->gpr[3]._u32[0] = 0;    /* every pushed job has already run */
++    s_jq_syncs++;
++    if (s_jq_workers > 0) {
++        pthread_mutex_lock(&s_jq_mu);
++        while (s_jq_outstanding) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        pthread_mutex_unlock(&s_jq_mu);
++    }
++    ctx->gpr[3]._u32[0] = 0;
 +    SPU_RET(ctx);
 +}
 +

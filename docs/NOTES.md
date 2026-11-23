@@ -136,6 +136,16 @@ Metal) or the 3070 PC.
       (spu_taskset_line_pending_check; spu_taskset_start_pending was never called). Debug aids:
       PS3_MEMWATCH=<ea>:<len>,... [PS3_MEMWATCH_SECS] (periodic guest-memory + taskset-bitset dumps),
       PS3_STDOUT_LINEBUF=1, TS_SLOT_DBG names the creating thread.
+    - Saves work: LOAD GAME lists "Chosen, Level 4, Northern Undead Asylum" and loads back in. Load path as
+      PAD_CMD_FILE lines (T = wall-clock ms, new): `0x4000 20` (the "closed without quitting" notice),
+      T 45000, `0x4000 20`, T 2500, `0x4000 20`, T 2500, `0x8 20`, T 4000, `0x4000 20` (LOAD GAME),
+      T 4000, `0x4000 20`.
+    - Frame rate in the Asylum: 24-26 fps. The limit is Edge Geometry: the dispatcher's thread runs every
+      Edge job inline (100% busy). DSR_EDGE_WORKERS=<n> runs them on n host workers (each its own SPU
+      number): 1 frees the dispatcher but the worker is then 91% busy and the frame rate is the same; 2-3
+      deadlock -- the Edge job polls (DMA GET loop, job func 0x51C/0x644) a value an earlier job writes, so
+      jobs must not overtake each other. Default 0 (inline). Next: find what the job polls and order
+      workers by it, or make the Edge job itself cheaper (it is lifted at -O2 already).
     - Was the blocker: the first area load (m18_01, Undead Asylum) stalled. No more file reads; the main
       thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)
       under func_01264C50 (the job queue's wait for outstanding work). Only Havok's dynamics task image ever
