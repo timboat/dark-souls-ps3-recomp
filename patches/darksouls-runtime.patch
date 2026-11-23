@@ -1,3 +1,68 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 9c9182cd..fd08690b 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -2643,6 +2643,60 @@ skip_inject: ;
+           }
+       } }
+ 
++    /* PAD_CMD_FILE=<path>: live input for a driven (headless) test run. Lines appended to the
++     * file while the title runs are executed in order, one at a time:
++     *     <mask> [polls]          hold buttons (PAD_SCRIPT encoding) for <polls> pad reads (default 40)
++     *     L <x> <y> [polls]       hold the left stick at x,y (0..255, 128 = centre)
++     *     R <x> <y> [polls]       the same for the right stick
++     *     W <polls>               wait (nothing held)
++     * The file is re-read at most every 100 ms and only from the offset already consumed. */
++    { static int s_cf = -1; static char s_cf_path[512]; static long s_cf_off;
++      static unsigned long long s_cf_last;
++      static struct { char kind; unsigned mask; int x, y, polls; } q[256];
++      static int q_head, q_tail, cur = -1, cur_left;
++      if (s_cf < 0) { const char* e = getenv("PAD_CMD_FILE"); s_cf = (e && *e) ? 1 : 0;
++                      if (s_cf) snprintf(s_cf_path, sizeof s_cf_path, "%s", e); }
++      if (s_cf && port_no == 0) {
++          unsigned long long now = GetTickCount64();
++          if (now - s_cf_last >= 100) {
++              s_cf_last = now;
++              FILE* f = fopen(s_cf_path, "r");
++              if (f) {
++                  char line[128];
++                  fseek(f, s_cf_off, SEEK_SET);
++                  while (fgets(line, sizeof line, f)) {
++                      size_t L = strlen(line);
++                      if (!L || line[L - 1] != '\n') break;          /* partial line: next time */
++                      s_cf_off += (long)L;
++                      int n = (q_tail + 1) % 256; if (n == q_head) break;
++                      char k = line[0]; int a = 0, b = 0, p = 40; unsigned m = 0;
++                      if (k == 'L' || k == 'R') { if (sscanf(line + 1, "%d %d %d", &a, &b, &p) < 2) continue; }
++                      else if (k == 'W') { k = 'W'; if (sscanf(line + 1, "%d", &p) < 1) continue; }
++                      else { k = 'B'; char* end; m = (unsigned)strtoul(line, &end, 0); if (end == line) continue;
++                             sscanf(end, "%d", &p); }
++                      q[q_tail].kind = k; q[q_tail].mask = m; q[q_tail].x = a; q[q_tail].y = b;
++                      q[q_tail].polls = p > 0 ? p : 1; q_tail = n;
++                      fprintf(stderr, "[padcmd] queued %c mask=0x%04X x=%d y=%d polls=%d\n", k, m, a, b, p);
++                  }
++                  fclose(f);
++              }
++          }
++          if (cur < 0 && q_head != q_tail) { cur = q_head; q_head = (q_head + 1) % 256; cur_left = q[cur].polls; }
++          if (cur >= 0) {
++              if (q[cur].kind == 'B') {
++                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(q[cur].mask & 0xFF);
++                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((q[cur].mask >> 8) & 0xFF);
++              } else if (q[cur].kind == 'L') {
++                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = (u16)q[cur].x;
++                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y] = (u16)q[cur].y;
++              } else if (q[cur].kind == 'R') {
++                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X] = (u16)q[cur].x;
++                  data->button[CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y] = (u16)q[cur].y;
++              }
++              if (--cur_left <= 0) cur = -1;
++          }
++      } }
++
+     /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
+      * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
+      * the opening movie (NOTES fix 96). 0 = nothing. */
 diff --git a/libs/misc/cellAvconfExt.c b/libs/misc/cellAvconfExt.c
 index 2ab88b8e..8b25b29e 100644
 --- a/libs/misc/cellAvconfExt.c
@@ -190,10 +255,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..6c07db55 100644
+index ffb6e54e..1c80ce39 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,69 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,124 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -262,6 +327,61 @@ index ffb6e54e..6c07db55 100644
 +                fprintf(stderr, "\n");
 +            }
 +        }
++}
++
++/* ---------------------------------------------------------------------------
++ * Dark Souls: SPU-side job queue push, HLE'd at the call.
++ *
++ * FromSoft's SpursTaskCommandDispatcher (SPU image 2) hands every Edge Geometry
++ * job to libspurs_jq's SPU push (lifted 0x122B0: r3 = CellSpursJobQueuePort EA,
++ * r4 = the CellSpursJob256 in its local store, r5 = 256, r8 = isSync; retried
++ * while it returns CELL_SPURS_JOB_ERROR_AGAIN) and then syncs the port (0x12500).
++ * The job queue itself is firmware (libspurs_jq) that nothing here implements,
++ * so the queue was never created, the push dropped every job, and the command
++ * buffer holes those jobs fill stayed parked forever.
++ *
++ * tools/patch_lifted_jq.py points those two lifted functions here. The push
++ * copies the descriptor into the port's own descriptor buffer (from
++ * cellSpursJobQueuePortInitializeWithDescriptorBuffer) and runs the job to
++ * completion on the jm2 staging path job chains use. Synchronous: the
++ * dispatcher's following sync is then trivially satisfied.
++ * -------------------------------------------------------------------------*/
++#include "../../runtime/spu/spu_context.h"
++extern int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
++                                     uint32_t job_ea, uint32_t job_desc_size);
++extern uint8_t* vm_base;
++static u32 s_dsjq_scratch_ea;    /* fallback descriptor slot if no buffer was given */
++
++void ds_jq_spu_push(spu_context* ctx)
++{
++    const u32 port = ctx->gpr[3]._u32[0];
++    const u32 lsa  = ctx->gpr[4]._u32[0] & SPU_LS_MASK;
++    u32 size = ctx->gpr[5]._u32[0];
++    if (size < 64 || size > 1024) size = 256;
++    static u32 n;
++    u32 buf = g_dsjq_args[2][2], nslots = g_dsjq_args[2][4], slotsz = g_dsjq_args[2][3];
++    u32 slot_ea;
++    if (buf && nslots && slotsz >= size) slot_ea = buf + (n % nslots) * slotsz;
++    else slot_ea = s_dsjq_scratch_ea;   /* no descriptor buffer: nothing safe to write to */
++    n++;
++    if (!slot_ea) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }
++    memcpy(vm_base + slot_ea, ctx->ls + lsa, size);
++    const u64 ea_bin_raw = vm_read64(slot_ea + 0x00);
++    const u32 ea_bin = (u32)(ea_bin_raw & ~7ull);
++    const u32 size_bin = ((vm_read32(slot_ea + 0x08) >> 16) & 0xFFFFu) << 4;
++    if (n <= 8 || (n % 10000) == 0)
++        fprintf(stderr, "[dsjq] SPU push #%u port=%08X job@LS%05X -> %08X bin=%08X size=%u\n",
++                n, port, lsa, slot_ea, ea_bin, size_bin);
++    if (ea_bin && size_bin && ea_bin < 0x10000000u)
++        spu_workload_dispatch_job(vm_base + ea_bin, size_bin, slot_ea, size);
++    ctx->gpr[3]._u32[0] = 0;    /* CELL_OK */
++    SPU_RET(ctx);
++}
++
++void ds_jq_spu_sync(spu_context* ctx)
++{
++    ctx->gpr[3]._u32[0] = 0;    /* every pushed job has already run */
++    SPU_RET(ctx);
 +}
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
 index 99f5da2d..c257a677 100644

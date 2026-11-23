@@ -114,6 +114,16 @@ Metal) or the 3070 PC.
       out and a consumer must run each pushed descriptor through spu_workload_dispatch_job (jm2 staging, as job
       chains do). The Edge job binary is likely not an ELF (SPU_DUMP_MISS + tools/lift_spurs_jobs.py, or the SPU
       interpreter).
+    - **Fixed (same night):** the push is reached through two lifted SPU functions of the dispatcher,
+      0x122B0 (libspurs_jq SPU port push: r3 = port, r4 = CellSpursJob256 in LS, r5 = 256, r8 = isSync; the caller
+      retries on 0x80410A01) and 0x12500 (port sync). tools/patch_lifted_jq.py (setup's lift step) points them at
+      ds_jq_spu_push / ds_jq_spu_sync (cellSpursJq.c): the descriptor is copied into the port's descriptor buffer
+      and run at once through spu_workload_dispatch_job (jm2 staging). The Edge job binary sits in the EBOOT at
+      0x01675500 (44,064 B, fp F78892CDA94E44F0); tools/extract_spurs_jobs.py copies it out and
+      tools/lift_spurs_jobs.py lifts it (615 functions). Character creation now renders the 3D character, and
+      the name entry answers from OSK_TEXT (play.sh: DSR_NAME, default "Chosen").
+    - PAD_CMD_FILE=<file> (cellPad.c): live input for driven runs; lines appended while the game runs are
+      executed in order: `<mask> [polls]`, `L <x> <y> [polls]`, `R <x> <y> [polls]`, `W <polls>`.
     - Debug aids added (darksouls-runtime.patch): GCM_PARK_DBG=1 (history of SPU PUTs and atomic line writes,
       dumped with the walker's last 128 branches, the words before the jump into the park, every JUMP word from the
       park to put, and the job queue buffers, when a park is given up); size-0 MFC rejects no longer use up the

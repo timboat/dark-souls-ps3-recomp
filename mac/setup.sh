@@ -161,6 +161,12 @@ for s in $steps; do
             ) || fail "the lift failed (port/lift*.log)"
             touch port/.lifted
         fi
+        # SPURS job binaries kept in the EBOOT (Edge Geometry), lifted and registered by fingerprint;
+        # then the dispatcher's job queue push/sync are pointed at the runtime (docs/NOTES.md)
+        "$VPY" tools/extract_spurs_jobs.py port/EBOOT.elf port/spu_miss || fail "extract_spurs_jobs.py failed"
+        "$VPY" tools/lift_spurs_jobs.py deps/ps3recomp port/spu_miss port/spu >port/lift_jobs.log 2>&1 ||
+            fail "lift_spurs_jobs.py failed (port/lift_jobs.log)"
+        "$VPY" tools/patch_lifted_jq.py port/spu || fail "patch_lifted_jq.py failed"
         ovl_in=(port/spu_lsovl_db/*.json(N) logs/lsdump/*.bin(N))   # (N): an empty match is not an error
         if (( ${#ovl_in} )); then
             mkdir -p logs/lsdump

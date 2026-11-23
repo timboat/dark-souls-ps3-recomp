@@ -46,6 +46,8 @@ export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPUR
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
 export PS3_INPUT_MAP="${PS3_INPUT_MAP:-$D/mac/input.toml}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
 export PS3RECOMP_MSL_CACHE="${PS3RECOMP_MSL_CACHE:-$D/cache/msl}"
+# The name the on-screen keyboard answers at character creation (there is no OSK window yet)
+export OSK_TEXT="${OSK_TEXT:-${DSR_NAME:-Chosen}}"
 mkdir -p "$PS3RECOMP_MSL_CACHE"
 export PS3_VERBOSE="${PS3_VERBOSE:-0}"
 
