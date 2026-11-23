@@ -1,6 +1,32 @@
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -3795,3 +3795,92 @@
+@@ -948,7 +948,10 @@
+     const CellSpursTasksetAttribute* attr_h = GUEST_PTR(attr, const CellSpursTasksetAttribute*);
+     u32 size = attr_h->tasksetSize;
+     if (size != 0x1900u && size != 0x2900u) return (s32)0x80410902u;
+-    return spurs_create_taskset(spurs, taskset, 0, NULL, 0, size);
++    /* The taskset argument from _cellSpursTasksetAttributeInitialize: the SPU task library reads it back.
++     * Dark Souls' DMA-copy task takes its event flag EA from it; with 0 the copy ran but the flag bit never
++     * reached the main thread waiting for it. */
++    return spurs_create_taskset(spurs, taskset, attr_h->args, NULL, 0, size);
+ }
+ 
+ s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
+@@ -1337,11 +1340,12 @@
+                                          u32 revision, u32 sdkVersion, u64 argTaskset,
+                                          u64 priority, u32 maxContention)
+ {
+-    (void)sdkVersion; (void)argTaskset; (void)priority; (void)maxContention;
++    (void)sdkVersion; (void)priority; (void)maxContention;
+     if (!attr) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
+     attr = GUEST_PTR(attr, CellSpursTasksetAttribute*);
+     memset(attr, 0, sizeof(CellSpursTasksetAttribute));
+     attr->revision = revision ? revision : 1;
++    attr->args = argTaskset;
+     attr->tasksetSize = CSTS_STRUCT_END;
+     printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
+     return CELL_OK;
+@@ -3795,3 +3799,92 @@
          printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
      return CELL_OK;
  }

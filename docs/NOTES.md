@@ -42,3 +42,14 @@ Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target any
 ## Log
 - 2026-11-22: scoped, extracted (multi-extent fix), lifted PPU (81,594 funcs, 0 unhandled) and 30 SPU ELFs,
   first Windows build. Added Taskset2/Task2 handlers and a Windows `PS3_RSX_NULL=1` switch (`patches/darksouls-runtime.patch`). The Win32 null backend only clears to the RSX clear colour, so a null run shows boot progress in the log, not the picture; the menu needs a GPU backend (Metal on the Mac). `tools/run_null.sh` runs it with a kill guard on NVIDIA driver DLLs.
+- 2026-11-22, GPU-free runs (tools/run_null.sh, 60 s each, guard never tripped):
+  - run 1: boots (archives, ~18 engine threads, Havok via Taskset2, first RSX draws), then the main thread waits
+    forever in cellSpursEventFlagWait(0x01B20800, bit 0x4). Cause: Dantelion's SPU memcpy (func_00C7135C) sends
+    each 16 KB-multiple body to the SpursTaskDmaCopy task (spu_0002) and waits for the flag; the task gets the flag
+    EA from the **taskset argument**, which `_cellSpursTasksetAttributeInitialize` / `CreateTasksetWithAttribute`
+    dropped (passed 0). Fixed in darksouls-runtime.patch (attr->args carried through).
+  - run 2: no stall. Reaches the **title screen stage**: opens script/title.menuesdbnd.dcx.sdat, starts cellSail on
+    movna/frpg_title.pam (PlayerStart, then PlayerFinalize), polls the pad, renders 1280x720 frames for the rest of
+    the 60 s. Open: null calls on MOMainThread (tid 11) and the FMOD BGM thread (tid 12, likely the missing
+    /dev_flash/sys/external/flashMP3.pic), the title movie stopping right away, the job-queue stub.
+  - The picture needs a GPU backend: next is the Mac (Metal).
