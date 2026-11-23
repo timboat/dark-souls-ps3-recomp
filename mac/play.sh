@@ -43,6 +43,9 @@ else mkdir -p "$D/no_flash"; export PS3_DEV_FLASH="$D/no_flash"
 mkdir -p "$PS3_HDD0_ROOT" "$PS3_HDD1_ROOT" "$LOGS"
 
 export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPURS_JC_EVENTS=0 PS3_PRIO_START=1
+# Edge Geometry jobs run on worker threads (DSR_EDGE_WORKERS, default 2; 0 = inline): a command-buffer hole the
+# GPU reaches before its job is done is waited for instead of skipped
+export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-2}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
 export PS3_INPUT_MAP="${PS3_INPUT_MAP:-$D/mac/input.toml}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
 export PS3RECOMP_MSL_CACHE="${PS3RECOMP_MSL_CACHE:-$D/cache/msl}"

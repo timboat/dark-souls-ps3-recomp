@@ -241,7 +241,10 @@ if(SPU_SOURCES)
         if(MSVC)
             set(DS_SPU_OPTS "-O2;/GS-;-msse4.1")
         else()
-            set(DS_SPU_OPTS "-O2;-fno-stack-protector")
+            # DS_SPU_OPT: the optimisation flags for the lifted SPU code (Edge Geometry jobs bound the frame
+            # rate on the Mac), e.g. -DDS_SPU_OPT="-O3;-mcpu=apple-m1".
+            set(DS_SPU_OPT "-O2" CACHE STRING "Optimisation flags for the lifted SPU sources (non-MSVC)")
+            set(DS_SPU_OPTS "${DS_SPU_OPT};-fno-stack-protector")
         endif()
         set(DS_SPU_X86 OFF)
         if(MSVC OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")

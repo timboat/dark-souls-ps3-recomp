@@ -280,7 +280,7 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..b4e79266 100644
+index ffb6e54e..3e72abb2 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
 @@ -271,3 +271,230 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
@@ -418,7 +418,7 @@ index ffb6e54e..b4e79266 100644
 +{
 +    if (s_jq_workers >= 0) return;
 +    const char* e = getenv("DSR_EDGE_WORKERS");
-+    s_jq_workers = e ? atoi(e) : 0;   /* experimental: 1 is no faster than inline; >1 deadlocks (NOTES) */
++    s_jq_workers = e ? atoi(e) : 2;   /* 2 holds 30 fps in the Asylum; 3 deadlocked once (NOTES); 0 = inline */
 +    if (s_jq_workers < 0) s_jq_workers = 0;
 +    if (s_jq_workers > 6) s_jq_workers = 6;   /* SPU numbers 0..5 (the PS3 gives games six SPUs) */
 +    for (int i = 0; i < s_jq_workers; i++) { pthread_t t; pthread_create(&t, NULL, dsjq_worker, (void*)(uintptr_t)i); pthread_detach(t); }
