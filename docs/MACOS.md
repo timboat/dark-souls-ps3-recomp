@@ -7,8 +7,8 @@ movement and menus). 30 fps (the game's cap) in the Asylum; early: choppy audio,
 on-screen keyboard is answered automatically).
 
 60 fps: `DSR_60FPS=1 mac/play.sh` (the RPCS3 unlock patch, in the lifted code, with 5 Edge geometry threads).
-60 in light views, 50-58 in the busier ones (the cell corridor), 39-40 in the heaviest; the default stays 30.
-It uses more CPU (about 8 cores busy on an M2 Pro). docs/NOTES.md has the details.
+It holds 60 through the Undead Asylum on an M2 Pro; the default stays 30. It keeps about 8 cores busy, so other
+heavy apps will cost frames. docs/NOTES.md has the details.
 
 ## What you need
 

@@ -722,7 +722,7 @@ index d626d4aa..a23d44ff 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..1b7aade1 100644
+index 99f5da2d..d8a827c5 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1010,6 +1010,66 @@ static u32 gcm_io2ea(u32 io)
@@ -792,7 +792,30 @@ index 99f5da2d..1b7aade1 100644
  /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
   * recycle path teleports these when it resets a ring without a JUMP command. */
  /* Milliseconds on a monotonic clock, for the runtime's own timeouts and rate
-@@ -1585,7 +1645,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+@@ -1345,6 +1405,22 @@ static void nv3089_blit(void)
+     u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
+              : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
+     u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
++    /* An unscaled, unclipped copy out of a surface the engine drew: done on the GPU (rsx_draw_engine.c,
++     * blit alias), not through a flush, a readback and a CPU copy. */
++    { static int n = 0; if (bpp == 4 && n < 6 && getenv("DSR_BLIT_ALIAS_DBG")) { n++;
++        fprintf(stderr, "[blit-alias-dbg] eng=%d ds=%X dt=%X out=%u,%u %ux%u uv=%08X clip_pt=%08X clip_sz=%08X src_off=%08X pitch=%u dst_off=%08X pitch=%u\n",
++                rsx_draw_engine_enabled(), s_nv3089.ds_dx, s_nv3089.dt_dy, out_x, out_y, out_w, out_h, s_nv3089.in_uv,
++                s_nv3089.clip_pt, s_nv3089.clip_sz, s_nv3089.in_off, in_pitch, s_gcm2d.dst_offset, dst_pitch); } }
++    if (bpp == 4 && rsx_draw_engine_enabled() && s_nv3089.ds_dx == 0x100000u && s_nv3089.dt_dy == 0x100000u &&
++        !out_x && !out_y && (s_nv3089.in_uv & 0x000F000Fu) == 0 && !s_nv3089.clip_pt &&
++        (!s_nv3089.clip_sz || ((s_nv3089.clip_sz & 0xFFFF) >= out_w && (s_nv3089.clip_sz >> 16) >= out_h))) {
++        const u32 sx0 = (s_nv3089.in_uv & 0xFFFF) >> 4, sy0 = (s_nv3089.in_uv >> 16) >> 4;
++        if (rsx_draw_engine_blit_alias(src_local ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN,
++                                       s_nv3089.in_off + sy0 * in_pitch + sx0 * 4u, in_pitch,
++                                       dst_local ? RSX_LOCATION_LOCAL : RSX_LOCATION_MAIN,
++                                       s_gcm2d.dst_offset, dst_pitch, out_w, out_h))
++            return;
++    }
+     if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
+     /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
+      * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
+@@ -1585,7 +1661,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
   * chain that led there rather than raw memory around it. */
  #define GCM_TRACE_N 64
  static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
@@ -802,7 +825,7 @@ index 99f5da2d..1b7aade1 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -1888,6 +1949,39 @@ void* cellGcm_fifo_kick_event(void)
+@@ -1888,6 +1965,39 @@ void* cellGcm_fifo_kick_event(void)
      return (void*)s_gcm_kick_ev;
  }
  
@@ -842,7 +865,7 @@ index 99f5da2d..1b7aade1 100644
  /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
   * the kick above was created, signalled -- and waited on by nobody, so a
   * starved guest still paid the full tick. Waiting here instead costs nothing
-@@ -2518,8 +2612,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2518,8 +2628,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -855,7 +878,7 @@ index 99f5da2d..1b7aade1 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,6 +2792,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2696,6 +2808,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -870,7 +893,7 @@ index 99f5da2d..1b7aade1 100644
                            gcm_fifo_dump_around(s_fifo_getoff);
                            gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                        }
-@@ -4569,14 +4673,29 @@ u32 cellGcmGetVBlankCount(void)
+@@ -4569,14 +4689,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -920,7 +943,7 @@ index eab83e18..2b6cf449 100644
  
  /* Display info by index */
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index f4fe14d0..b01f0fb5 100644
+index f4fe14d0..d19a6eaf 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -122,6 +122,9 @@ typedef struct {
@@ -933,7 +956,111 @@ index f4fe14d0..b01f0fb5 100644
  } eng_surface;
  
  typedef struct {
-@@ -4105,6 +4108,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -873,6 +876,88 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+     }
+ }
+ 
++/* GPU-side NV3089 copies (DSR_BLIT_ALIAS, on by default). Dark Souls copies its 1024x720 scene surface
++ * 1:1 into a local-memory texture every frame (the scene its water and effects sample). Through guest
++ * memory that was a full GPU flush, a readback and a CPU copy each frame, with the FIFO walker blocked
++ * in waitUntilCompleted for ~4 ms -- on the frame's critical path. Instead the copy is a GPU snapshot of
++ * the source rectangle, made in command order (no wait), and a texture at the destination's address and
++ * pitch that fits inside it samples that snapshot. Guest memory at the destination is NOT written. */
++static void eng_surfaces_wrote(const u32* targets, u32 n_targets);
++typedef struct { u32 location, offset, pitch, w, h, tex, frame; } eng_blit_alias;
++static eng_blit_alias s_alias[4];
++/* DSR_BLIT_ALIAS: 0 = off (every NV3089 copy through guest memory); 1 (default) = a copy into another
++ * engine surface is a GPU copy; 2 = also a copy into plain memory becomes a GPU snapshot that textures
++ * at that address sample (guest memory there is then not written -- untested in a title so far). */
++static int eng_blit_alias_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("DSR_BLIT_ALIAS"); on = e ? atoi(e) : 1; }
++    return on;
++}
++int rsx_draw_engine_blit_alias(u32 sloc, u32 soff, u32 spitch, u32 dloc, u32 doff, u32 dpitch, u32 w, u32 h)
++{
++    static int dbg = -1; if (dbg < 0) dbg = getenv("DSR_BLIT_ALIAS_DBG") ? 6 : 0;
++#define BA_NO(why) do { if (dbg > 0) { dbg--; fprintf(stderr, "[blit-alias-dbg] no: %s\n", why); } return 0; } while (0)
++    if (!eng_blit_alias_on() || !g.ready || !g.be->color_subrect_snapshot || !w || !h || !dpitch) BA_NO("off/not ready/no snapshot");
++    /* Local memory (VRAM) both ends only: the guest bytes are not written, and a copy into main memory is
++     * typically there for the PPU or an SPU to read (SPU lighting / post-processing) -- keep those exact. */
++    if (sloc != RSX_LOCATION_LOCAL || dloc != RSX_LOCATION_LOCAL) BA_NO("not local -> local");
++    u32 xb = 0, y = 0;
++    const u32 slot = eng_surface_at(sloc, soff, spitch, &xb, &y);
++    if (slot == ENG_INVALID) BA_NO("no source surface");
++    const eng_surface* s = &g.surfaces[slot];
++    if (s->fmt != RSX_BE_FMT_R8G8B8A8 || (xb & 3u)) BA_NO("source not RGBA8 / misaligned");
++    const u32 x = xb / 4u;
++    if (x + w > s->w || y + h > s->h) BA_NO("outside the source surface");
++    /* Into another surface the engine draws: a GPU copy straight into it. (Through guest memory the copy
++     * never reached that surface at all: a backend without color_target_write drops guest writes there,
++     * and draws sampling the address sample the surface.) */
++    { u32 dxb = 0, dy = 0;
++      const u32 dslot = eng_surface_at(dloc, doff, dpitch, &dxb, &dy);
++      if (dslot != ENG_INVALID) {
++          eng_surface* d = &g.surfaces[dslot];
++          if (!g.be->color_surface_copy || d->fmt != s->fmt || (dxb & 3u) || dslot == slot) BA_NO("destination surface: no GPU copy");
++          const u32 dx = dxb / 4u;
++          if (dx + w > d->w || dy + h > d->h) BA_NO("outside the destination surface");
++          if (!g.be->color_surface_copy(g.be->user, s->handle, x, y, d->handle, dx, dy, w, h)) BA_NO("GPU copy refused");
++          eng_surfaces_wrote(&dslot, 1);
++          { static int n = 0; if (n++ < 2)
++              fprintf(stderr, "[rsx engine] NV3089 copy on the GPU: surface 0x%08X (%u,%u %ux%u) -> surface 0x%08X at %u,%u\n",
++                      s->offset, x, y, w, h, d->offset, dx, dy); }
++          return 1;
++      } }
++    if (eng_blit_alias_on() < 2) BA_NO("destination is plain memory (DSR_BLIT_ALIAS=2 snapshots it)");
++    const u32 tex = g.be->color_subrect_snapshot(g.be->user, s->handle, x, y, w, h);
++    if (!tex) BA_NO("snapshot failed");
++#undef BA_NO
++    int k = -1;
++    for (int i = 0; i < 4; i++) if (s_alias[i].tex && s_alias[i].location == dloc && s_alias[i].offset == doff) { k = i; break; }
++    if (k < 0) for (int i = 0; i < 4; i++) if (!s_alias[i].tex) { k = i; break; }
++    if (k < 0) { k = 0; for (int i = 1; i < 4; i++) if (s_alias[i].frame < s_alias[k].frame) k = i; }
++    if (s_alias[k].tex) g.be->texture_release(g.be->user, s_alias[k].tex);
++    s_alias[k] = (eng_blit_alias){ dloc, doff, dpitch, w, h, tex, g.frames };
++    { static int n = 0; if (n++ < 2)
++        fprintf(stderr, "[rsx engine] blit alias: surface 0x%08X (%u,%u %ux%u) -> %u:0x%08X pitch %u on the GPU\n",
++                s->offset, x, y, w, h, dloc, doff, dpitch); }
++    return 1;
++}
++/* The alias a texture at (location, offset) samples, or 0. */
++static u32 eng_blit_alias_for(u32 location, u32 offset, u32 pitch, u32 w, u32 h, int plain2d)
++{
++    for (int i = 0; i < 4; i++) {
++        const eng_blit_alias* a = &s_alias[i];
++        if (!a->tex || a->location != location || a->offset != offset) continue;
++        if (plain2d && pitch == a->pitch && w && h && w <= a->w && h <= a->h) return a->tex;
++        static int n = 0;
++        if (n++ < 8)
++            fprintf(stderr, "[rsx engine] blit alias at %u:0x%08X not usable for a %ux%u pitch %u texture"
++                            " (alias %ux%u pitch %u): sampling guest memory, which the alias did not write\n",
++                    location, offset, w, h, pitch, a->w, a->h, a->pitch);
++        return 0;
++    }
++    return 0;
++}
++
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
+ {
+     if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
+@@ -4069,6 +4154,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+                 continue;
+             }
+         }
++        { static int dbg = -1; if (dbg < 0) dbg = getenv("DSR_BLIT_ALIAS_DBG") ? 12 : 0;
++          if (dbg > 0 && t.location == 0 && t.offset >= 0x00B20000u && t.offset < 0x00B20000u + 5120u * 720u) {
++              dbg--;
++              const eng_surface* ss = sampled >= 0 ? &g.surfaces[sampled] : NULL;
++              fprintf(stderr, "[blit-alias-dbg] texture %u:0x%08X %ux%u pitch %u fmt 0x%X -> sampled=%d own=%d zsrc=%d%s surface@0x%08X %ux%u pitch %u fmt %u\n",
++                      t.location, t.offset, t.width, t.height, t.pitch, t.format, sampled, own, zsrc,
++                      ss ? "" : " (guest)", ss ? ss->offset : 0, ss ? ss->w : 0, ss ? ss->h : 0, ss ? ss->pitch : 0, ss ? (u32)ss->fmt : 0);
++          } }
+         if (own && zsrc < 0 && g.be->color_snapshot) {
+             eng_surface* s = &g.surfaces[surface_at];
+             rsx_dsp_surface sf;
+@@ -4105,6 +4198,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                         (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
              continue;
          }
@@ -963,7 +1090,21 @@ index f4fe14d0..b01f0fb5 100644
          if (sampled >= 0) {
              const u32 view = g.be->surface_view
                  ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
-@@ -4472,6 +4498,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+@@ -4113,6 +4229,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+             textures[u] = view ? view : g.surfaces[sampled].handle;
+             continue;
+         }
++        { const u32 at = eng_blit_alias_for(t.location, t.offset, t.pitch, t.width, t.height,
++                                            !t.cubemap && t.dimension != 3 && eng_format_reinterprets_rgba8(base_fmt));
++          if (at) {
++              const u32 view = g.be->surface_view ? g.be->surface_view(g.be->user, at, t.remap & 0xFFFFu, t.format) : 0;
++              textures[u] = view ? view : at;
++              continue;
++          } }
+         if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
+             for (u32 i = 0; i < g.n_zdepths; i++)
+                 if (g.zdepths[i].location == t.location &&
+@@ -4472,6 +4595,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
  static void pd_present(u32 presented)
  {
      if (s_pd.state == 0) pd_capturing();
@@ -987,10 +1128,10 @@ index f4fe14d0..b01f0fb5 100644
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
 diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
-index 675adacd..3a9fc67b 100644
+index 675adacd..e1a9bab2 100644
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
-@@ -253,6 +253,12 @@ typedef struct rsx_draw_backend {
+@@ -253,6 +253,18 @@ typedef struct rsx_draw_backend {
       * 0 rejects the consuming draw; NULL retains the legacy guest-upload route. */
      u32 (*color_snapshot)(void* user, u32 surface);
  
@@ -1000,14 +1141,37 @@ index 675adacd..3a9fc67b 100644
 +     * texture; binding the whole surface squeezed both halves together). Engine-owned; 0 = not supported. */
 +    u32 (*color_subrect_snapshot)(void* user, u32 surface, u32 x, u32 y, u32 w, u32 h);
 +
++    /* Optional. Copy the rectangle x,y,w,h of colour surface `src` into colour surface `dst` at dx,dy (guest
++     * pixels, same storage format), in command order like the snapshots: after every draw handed over so
++     * far, before the next. An NV3089 copy between two surfaces the engine draws (Dark Souls copies its
++     * scene into a 1280x720 surface every frame) then stays on the GPU. Returns 1 if recorded. */
++    int (*color_surface_copy)(void* user, u32 src, u32 x, u32 y, u32 dst, u32 dx, u32 dy, u32 w, u32 h);
++
      /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
       * a volume of `depth` slices per level, each slice one upload of decoded
       * rows. A backend that leaves these NULL gets the first slice as a 2D
+@@ -410,6 +422,8 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+  * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
+  * out with the same pitch take part; anything else is left alone. */
+ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
++/* An NV3089 1:1 copy of an engine surface made on the GPU instead of through guest memory: 1 = done. */
++int rsx_draw_engine_blit_alias(u32 sloc, u32 soff, u32 spitch, u32 dloc, u32 doff, u32 dpitch, u32 w, u32 h);
+ void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
+ 
+ /* --- test hooks ---------------------------------------------------------- */
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
-index fda600ed..55db5fa2 100644
+index fda600ed..b59eb2b8 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
-@@ -4144,6 +4144,34 @@ static u32 eng_color_snapshot(void* user, u32 surface)
+@@ -2970,6 +2970,7 @@ static void release_surfaces(void)
+     float clear_depth;
+     u8    clear_stencil;
+     u32   resolve_dst;          /* snapshot/resolve destination texture */
++    u32   copy_into, copy_dx, copy_dy;   /* color_surface_copy: into resolve_dst at copy_dx, copy_dy */
+     /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
+      * dynamic encoder state like the stencil reference. */
+     float depth_bias, depth_slope;
+@@ -4144,6 +4145,56 @@ static u32 eng_color_snapshot(void* user, u32 surface)
      return copy;
  }
  
@@ -1039,20 +1203,44 @@ index fda600ed..55db5fa2 100644
 +    return copy;
 +}
 +
++static int eng_color_surface_copy(void* user, u32 surface, u32 x, u32 y, u32 dst_surface, u32 dx, u32 dy, u32 w, u32 h)
++{
++    (void)user;
++    id<MTLTexture> src = eng_obj(surface), dst = eng_obj(dst_surface);
++    if (!src || !dst || src == dst || [src textureType] != MTLTextureType2D || [dst textureType] != MTLTextureType2D ||
++        [src sampleCount] != 1 || [dst sampleCount] != 1 || [src pixelFormat] != [dst pixelFormat] || !w || !h ||
++        s_eng_rec_count >= ENG_MAX_RECORDS) return 0;
++    const float rs = eng_rs_of(surface), rd = eng_rs_of(dst_surface);
++    if (rs != rd) return 0;                                    /* a scaled copy is not a texture copy */
++    u32 px = eng_px(rs, x), py = eng_px(rs, y), pw = eng_px(rs, w), ph = eng_px(rs, h);
++    const u32 qx = eng_px(rd, dx), qy = eng_px(rd, dy);
++    if (px + pw > [src width] || py + ph > [src height] || qx + pw > [dst width] || qy + ph > [dst height]) return 0;
++    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++    memset(r, 0, sizeof *r);
++    r->kind = ENG_REC_COLOR_SNAPSHOT;
++    r->rt[0] = surface;
++    r->resolve_dst = dst_surface;
++    r->sc[0] = px; r->sc[1] = py; r->sc[2] = pw; r->sc[3] = ph;
++    r->copy_into = 1; r->copy_dx = qx; r->copy_dy = qy;
++    return 1;
++}
++
  static u32 eng_depth_target_create(void* user, u32 w, u32 h)
  {
      (void)user;
-@@ -5040,16 +5068,19 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5040,18 +5091,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              const EngRecord* r = &s_eng_rec[i++];
              id<MTLTexture> src = eng_obj(r->rt[0]);
              id<MTLTexture> dst = eng_obj(r->resolve_dst);
 -            if (!src || !dst || [src width] != [dst width] ||
 -                [src height] != [dst height] || [src pixelFormat] != [dst pixelFormat]) {
 +            const int sub = r->sc[2] && r->sc[3];
++            const u32 ox = r->copy_into ? r->copy_dx : 0, oy = r->copy_into ? r->copy_dy : 0;
 +            if (!src || !dst || [src pixelFormat] != [dst pixelFormat] ||
 +                (!sub && ([src width] != [dst width] || [src height] != [dst height])) ||
 +                (sub && (r->sc[0] + r->sc[2] > [src width] || r->sc[1] + r->sc[3] > [src height] ||
-+                         r->sc[2] != [dst width] || r->sc[3] != [dst height]))) {
++                         (r->copy_into ? (ox + r->sc[2] > [dst width] || oy + r->sc[3] > [dst height])
++                                       : (r->sc[2] != [dst width] || r->sc[3] != [dst height]))))) {
                  s_eng_dropped++; continue;
              }
              id<MTLBlitCommandEncoder> copy = [cb blitCommandEncoder];
@@ -1064,16 +1252,152 @@ index fda600ed..55db5fa2 100644
 +                   sourceOrigin:MTLOriginMake(sub ? r->sc[0] : 0, sub ? r->sc[1] : 0, 0)
 +                     sourceSize:MTLSizeMake(sub ? r->sc[2] : [src width], sub ? r->sc[3] : [src height], 1)
                        toTexture:dst destinationSlice:0 destinationLevel:0
-               destinationOrigin:MTLOriginMake(0, 0, 0)];
+-              destinationOrigin:MTLOriginMake(0, 0, 0)];
++              destinationOrigin:MTLOriginMake(ox, oy, 0)];
              [copy endEncoding];
-@@ -6156,6 +6187,7 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+             continue;
+         }
+@@ -6156,6 +6212,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
 +    .color_subrect_snapshot = eng_color_subrect_snapshot,
++    .color_surface_copy   = eng_color_surface_copy,
      .depth_as_color       = eng_depth_as_color,
      .pipeline_create      = eng_pipeline_create,
      .pipeline_release     = eng_pipeline_release,
+diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
+index c1ef1854..6ddab3fc 100644
+--- a/libs/video/tests/test_gcm_fifo_user_command.c
++++ b/libs/video/tests/test_gcm_fifo_user_command.c
+@@ -43,6 +43,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_flip_stream.c b/libs/video/tests/test_gcm_flip_stream.c
+index 0db6ccff..b23c9659 100644
+--- a/libs/video/tests/test_gcm_flip_stream.c
++++ b/libs/video/tests/test_gcm_flip_stream.c
+@@ -72,6 +72,7 @@ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_flip_wrap.c b/libs/video/tests/test_gcm_flip_wrap.c
+index b4667524..bfc0473b 100644
+--- a/libs/video/tests/test_gcm_flip_wrap.c
++++ b/libs/video/tests/test_gcm_flip_wrap.c
+@@ -46,6 +46,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_get_on_jump.c b/libs/video/tests/test_gcm_get_on_jump.c
+index 24c40f99..061dcf75 100644
+--- a/libs/video/tests/test_gcm_get_on_jump.c
++++ b/libs/video/tests/test_gcm_get_on_jump.c
+@@ -55,6 +55,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_get_on_release.c b/libs/video/tests/test_gcm_get_on_release.c
+index 67094140..bdf80418 100644
+--- a/libs/video/tests/test_gcm_get_on_release.c
++++ b/libs/video/tests/test_gcm_get_on_release.c
+@@ -53,6 +53,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_legacy_state_filter.c b/libs/video/tests/test_gcm_legacy_state_filter.c
+index 02126946..714c24eb 100644
+--- a/libs/video/tests/test_gcm_legacy_state_filter.c
++++ b/libs/video/tests/test_gcm_legacy_state_filter.c
+@@ -46,6 +46,7 @@ int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_nop_runs.c b/libs/video/tests/test_gcm_nop_runs.c
+index 31ed59ef..7d3ef401 100644
+--- a/libs/video/tests/test_gcm_nop_runs.c
++++ b/libs/video/tests/test_gcm_nop_runs.c
+@@ -50,6 +50,7 @@ int  rsx_draw_engine_enabled(void) { return 0; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_park_reuse.c b/libs/video/tests/test_gcm_park_reuse.c
+index 30cfb62f..74bc50ed 100644
+--- a/libs/video/tests/test_gcm_park_reuse.c
++++ b/libs/video/tests/test_gcm_park_reuse.c
+@@ -59,6 +59,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_resync_labels.c b/libs/video/tests/test_gcm_resync_labels.c
+index cc591fd4..62187774 100644
+--- a/libs/video/tests/test_gcm_resync_labels.c
++++ b/libs/video/tests/test_gcm_resync_labels.c
+@@ -58,6 +58,7 @@ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_set_display_buffer(u32 id, u32 location, u32 offset, u32 pitch, u32 width, u32 height)
+ { (void)id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_gcm_walker_prof.c b/libs/video/tests/test_gcm_walker_prof.c
+index 065fb54d..a4e28ae5 100644
+--- a/libs/video/tests/test_gcm_walker_prof.c
++++ b/libs/video/tests/test_gcm_walker_prof.c
+@@ -44,6 +44,7 @@ rsx_backend* rsx_get_backend(void) { return NULL; }
+ void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
+ void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
+ void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
+ int  rsx_live_draw_enabled(void) { return 0; }
+ void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; }
+diff --git a/libs/video/tests/test_nv3089_engine_read.c b/libs/video/tests/test_nv3089_engine_read.c
+index 733d77d1..302436ec 100644
+--- a/libs/video/tests/test_nv3089_engine_read.c
++++ b/libs/video/tests/test_nv3089_engine_read.c
+@@ -69,6 +69,7 @@ static int s_reads;
+ 
+ /* What the engine does for a transfer: the pixels of the surface in this rectangle, as 32-bit guest words. */
+ void rsx_draw_engine_guest_read(u32 loc, u32 off, u32 pitch, u32 w, u32 h)
++int rsx_draw_engine_blit_alias(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
+ {
+     s_reads++;
+     for (u32 y = 0; y < h; y++)
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index c78fbe52..f787cf55 100644
 --- a/runtime/ppu/ppu_hle.cpp

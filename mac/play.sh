@@ -13,8 +13,8 @@
 #   DSR_MOVIES=0|1      movies through FFmpeg (default on when Homebrew's libavcodec is found)
 #   DSR_DIAG=1          bring-up diagnostics: SPU_DUMP_UNLIFTED=logs/lsdump (dumps for tools/lift_ls_overlays.py),
 #                       SPU_INTERP_COUNT=1, AUDIO_RATE=1 (silent-block %, underruns, every 5 s)
-#   DSR_60FPS=1         60 fps (the frame-rate unlock, 5 Edge workers): 60 in light views, ~55 in the cell
-#                       corridor, 40-50 in the heaviest views (docs/MACOS.md)
+#   DSR_60FPS=1         60 fps (the frame-rate unlock, 5 Edge workers): holds 60 through the Undead Asylum walk
+#                       on an M2 Pro (docs/MACOS.md)
 #   DSR_SECONDS=<n>     stop the game after n seconds (test runs)
 #   DSR_LOG_DIR=<dir>   where last_run_out.txt / last_run_err.txt go (default logs/)
 #   anything else the runtime reads (PAD_SCRIPT, PS3_AUDIO_STEREO, SPU_LSOVL, ...) passes straight through
@@ -50,6 +50,10 @@ export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPUR
 if [ "${DSR_60FPS:-0}" != 0 ]; then EDGE_DEFAULT=5; else EDGE_DEFAULT=2; fi
 export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-$EDGE_DEFAULT}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
+# SPU single-precision math with the host FPU in the SPU's own mode (round toward zero, flush to zero): one native
+# op per SPU fa/fm/fma instead of an exact emulation sequence -- Edge jobs a third faster. Exact by design
+# (runtime/spu/spu_helpers.h, SPU_FLOAT_RZ); SPU_FLOAT_RZ=0 for the emulated form.
+export SPU_FLOAT_RZ="${SPU_FLOAT_RZ:-1}"
 export PS3_INPUT_MAP="${PS3_INPUT_MAP:-$D/mac/input.toml}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
 export PS3RECOMP_MSL_CACHE="${PS3RECOMP_MSL_CACHE:-$D/cache/msl}"
 # The name the on-screen keyboard answers at character creation (there is no OSK window yet)

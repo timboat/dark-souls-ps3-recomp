@@ -147,18 +147,29 @@ Metal) or the 3070 PC.
       numbers 1-3 deadlocked once (jobs polling, DMA GET loop at job func 0x51C/0x644, what looks like an
       Edge output-ring position in RSX memory, e.g. 0xC0123390) -- untested on 0-2, not needed for 30 fps.
       -O3 -mcpu=apple-m1 for the SPU code (DS_SPU_OPT cache var) changed nothing (0.13-0.14 ms/job).
-    - **60 fps (DSR_60FPS=1, off by default; play.sh then runs 5 Edge workers).** tools/patch_lifted_fps.py (run by
+    - **60 fps (DSR_60FPS=1, off by default; play.sh then runs 5 Edge workers): holds 60 on the scripted Asylum
+      walk** (M2 Pro, 6 P + 4 E cores): corridor 60.0, middle 59.3, late/heaviest 60.0 fps averaged, three runs,
+      no freezes or resyncs. Default 30 fps unchanged (29-30, 2 workers). tools/patch_lifted_fps.py (run by
       setup's lift step) wires Whatcookie's RPCS3 unlock for BLUS30782 into the lifted PPU code behind
-      ds_fps_unlock(): the frame-interval stores at 0x00146E40 and the fixed 1/30 s step at 0x001423E8 (replaced by
-      the measured frame time, capped at 0.05 s). Scripted walk from the first bonfire, M2 Pro (6 P + 4 E cores):
-      - Light views, menus, title: 59-60 fps. Cell corridor: 50-58 fps. The heaviest stretch: 39-40 fps (frames of
-        17-25 ms, shown every 3rd refresh of the 120 Hz display). Default 30 fps unchanged (29-30, 2 workers).
-      - Edge workers vs corridor fps: 2 = 27, 3 = 38, 4 = 47, 5 = 55 (after the overhead fixes below). With 5,
-        every worker is ~80-85% busy in the lifted Edge job code itself (job funcs 0x4870, 0x8D30, 0x8760, 0x4D68,
-        0x0CF8, 0x8520); the FIFO walker ~50%, the dispatcher ~45%, HighGraphics ~40%, PPU main ~35% of a core.
-        So the rest of the way to 60 is Edge code speed: the lifted SPU code keeps registers in ctx->gpr and
-        stores LS through uint8_t*, which aliases them, so nearly every register access is a memory access
-        (lifter work). PS3_VBLANK_HZ=120 does not help (menus run at ~115 instead); DSR_EDGE_QOS=1 neither.
+      ds_fps_unlock(): the frame-interval stores at 0x00146E40 and the fixed 1/30 s step at 0x001423E8 (replaced
+      by the measured frame time, capped at 0.05 s). What got it there, in order of effect:
+      - The freeze fix below (more Edge workers became usable): corridor 2 workers 27 -> 5 workers 55 fps.
+      - **NV3089 copy on the GPU.** Every frame the game copies its 1024x720 scene surface (local 0x02C10000,
+        pitch 4096) 1:1 into a 1280x720 surface (local 0x00B20000, pitch 5120) that its draws sample. Through
+        guest memory that was a full GPU flush and readback (the FIFO walker blocked in waitUntilCompleted, ~4 ms
+        a frame, 23% of the walker), a CPU copy -- and the copy never even reached the destination surface: the
+        Metal backend has no color_target_write, and draws sample the surface. Now rsx_draw_engine_blit_alias
+        records a backend color_surface_copy (Metal: an in-order blit copy into the existing texture) and marks
+        the destination written; guest memory at the destination is not written. Local -> local only (a copy
+        into main memory is usually there for the PPU/SPU to read); DSR_BLIT_ALIAS=0 = the old path,
+        =2 also snapshots copies into plain memory (untested).
+      - **SPU_FLOAT_RZ=1 (now set by play.sh).** The runtime's exact mode for SPU single precision with the
+        host FPCR at round-toward-zero + flush-to-zero: one native op per fa/fm/fma instead of the ~25-instruction
+        exact emulation (the hot Edge functions were nearly all of that). Edge jobs 0.12-0.13 -> 0.08-0.09 ms.
+        Neither change alone gets there: GPU copy only 57/46/34, RZ only 56/52-54/42-48 (corridor/middle/late).
+      - Overhead fixes (MFC engine reset in place, stack trim at most every 250 ms, sampled image fingerprint).
+      Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
+      is not memory-bound, 0.13-0.14 ms/job, no gain); PS3_VBLANK_HZ=120; DSR_EDGE_QOS=1; SPU_LLAR_BACKOFF=0.
     - **Fixed: the 60 fps freeze (Edge job descriptor slots reused under running jobs).** ds_jq_spu_push copies
       each job's descriptor into the port's ring slot n % 43 and bounded only the number of jobs in flight
       (41). With the dispatcher at that bound (60 fps, or 3+ workers) job k starts when the newest push is about
