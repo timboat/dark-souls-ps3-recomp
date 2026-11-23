@@ -154,7 +154,8 @@ Metal) or the 3070 PC.
       and AA scene together (pass dump: passes 017/020). Textures at a target's address and pitch but smaller
       now sample a copy of just that rectangle (backend color_subrect_snapshot, one per surface per frame).
       RSX_ENGINE_PASS_DUMP now also starts on demand: `touch <dir>/go` (set _AFTER high).
-      Unverified: the stray coloured streaks seen once in the bottom right of the same view.
+      Confirmed in game by the user (2026-11-23). Unverified: the stray coloured streaks seen once in the
+      bottom right of the same view.
     - PAD_CMD_FILE `L`/`R` stick lines do not move the character in game (digital buttons do).
     - Was the blocker: the first area load (m18_01, Undead Asylum) stalled. No more file reads; the main
       thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)
