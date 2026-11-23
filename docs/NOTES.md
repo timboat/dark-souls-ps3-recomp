@@ -147,34 +147,51 @@ Metal) or the 3070 PC.
       numbers 1-3 deadlocked once (jobs polling, DMA GET loop at job func 0x51C/0x644, what looks like an
       Edge output-ring position in RSX memory, e.g. 0xC0123390) -- untested on 0-2, not needed for 30 fps.
       -O3 -mcpu=apple-m1 for the SPU code (DS_SPU_OPT cache var) changed nothing (0.13-0.14 ms/job).
-    - **60 fps (DSR_60FPS=1, experimental, off by default).** tools/patch_lifted_fps.py (run by setup's lift
-      step) wires Whatcookie's RPCS3 unlock for BLUS30782 into the lifted PPU code behind ds_fps_unlock():
-      the frame-interval stores at 0x00146E40 and the fixed 1/30 s step at 0x001423E8 (replaced by the measured
-      frame time, capped at 0.05 s). Results on an M2 Pro (6 P-cores), scripted walk from the first bonfire:
-      - Light views (facing a wall, menus, title): 59-60 fps.
-      - The cell corridor: 26-30 fps with 2 Edge workers. Profiled there, both workers are 99% busy and all
-        of it is the lifted Edge job code itself (job funcs 0x4870, 0x8D30, 0x4D68, 0x8760, 0x0CF8, 0x8520) --
-        no waiting. 3 workers: 38-40 fps, then a deadlock within seconds (below).
-      - Hangs: 2 of 5 runs with 2 workers, 3 of 3 with 3 workers, 0 at 30 fps. Every Edge worker polls its
-        SPU's ring label (0x20000860 + 0x10 * SPU number, DMA GET loop at job pc 0x644) while the RSX is
-        parked on a self-JUMP hole (e.g. io 0x2C400) that no queued job fills: the job queue is empty, the
-        dispatcher (image 2) idles on its command line 0x01ADBB80, HighGraphics sleep-polls in
-        func_00C3BB58 -> func_00D4C914 (usleep loop), the main thread waits on a cond. A 5 s park grace
-        (GCM_PARK_GRACE_MS=5000) does not help: the hole is never filled, it is not just late. Standby
-        workers that took queued jobs when every worker was stuck never fired (queue empty), so it is not
-        queued-job starvation. Open: what HighGraphics waits for (likely command-buffer space, i.e. the
-        RSX get passing the parked hole, before it hands the dispatcher the job for that hole).
-      - What 60 everywhere needs: Edge job code ~2x faster (2 workers at ~30 fps in the corridor), or more
-        workers without the deadlock. The lifted SPU code keeps registers in ctx->gpr and stores LS through
-        uint8_t*, which aliases them, so every register access is a memory access; that is lifter work.
-      Runtime changes from this pass (all on by default, 30 fps unaffected):
-      - spu_run_spurs_job reuses one job context per host thread (was calloc + memset + two 256 KB copies
-        + free per job: madvise/memmove/bzero in the profile); Edge workers skip the s_job_ls copy.
-      - An Edge worker kicks the FIFO walker after each job (cellGcm_fifo_kick), and a job polling one DMA
-        source (a ring label) kicks it too: the walker looked again only every 4 ms otherwise.
-      - GETLLAR spin back-off (SPU_LLAR_BACKOFF=0 disables): the dispatcher re-read 0x01ADBB80 ~25 M
-        times/s, a whole core; after 4096 unchanged reads of a line it yields, after 8192 it sleeps 50 us.
-        SPU_LLAR_SPIN=<n> logs a line read n times in a row.
+    - **60 fps (DSR_60FPS=1, off by default; play.sh then runs 5 Edge workers).** tools/patch_lifted_fps.py (run by
+      setup's lift step) wires Whatcookie's RPCS3 unlock for BLUS30782 into the lifted PPU code behind
+      ds_fps_unlock(): the frame-interval stores at 0x00146E40 and the fixed 1/30 s step at 0x001423E8 (replaced by
+      the measured frame time, capped at 0.05 s). Scripted walk from the first bonfire, M2 Pro (6 P + 4 E cores):
+      - Light views, menus, title: 59-60 fps. Cell corridor: 50-58 fps. The heaviest stretch: 39-40 fps (frames of
+        17-25 ms, shown every 3rd refresh of the 120 Hz display). Default 30 fps unchanged (29-30, 2 workers).
+      - Edge workers vs corridor fps: 2 = 27, 3 = 38, 4 = 47, 5 = 55 (after the overhead fixes below). With 5,
+        every worker is ~80-85% busy in the lifted Edge job code itself (job funcs 0x4870, 0x8D30, 0x8760, 0x4D68,
+        0x0CF8, 0x8520); the FIFO walker ~50%, the dispatcher ~45%, HighGraphics ~40%, PPU main ~35% of a core.
+        So the rest of the way to 60 is Edge code speed: the lifted SPU code keeps registers in ctx->gpr and
+        stores LS through uint8_t*, which aliases them, so nearly every register access is a memory access
+        (lifter work). PS3_VBLANK_HZ=120 does not help (menus run at ~115 instead); DSR_EDGE_QOS=1 neither.
+    - **Fixed: the 60 fps freeze (Edge job descriptor slots reused under running jobs).** ds_jq_spu_push copies
+      each job's descriptor into the port's ring slot n % 43 and bounded only the number of jobs in flight
+      (41). With the dispatcher at that bound (60 fps, or 3+ workers) job k starts when the newest push is about
+      k+38, so slot k comes round again ~5 pushes later and was rewritten under the running job. The job then ran
+      on another job's descriptor, read a zero return address off its own stack (lifted 0x8148 epilogue of the
+      0x8060 call from 0x55D8: "drain-resume return_pc=0x05610 at lifted entry 0x00000 depth=2", "branched to LS
+      0") or tripped heqi 0x1424, and ended WITHOUT writing its command-buffer hole. The RSX parked on that
+      hole's self-JUMP; the frame fence (RSX label 0xFF, which HighGraphics sleep-polls in func_00C3BB58 before
+      reusing a frame slot) stopped; the game froze. The walker's park grace then resynced past the hole and
+      lost the Edge ring-label releases with it, which is why the stuck state looked like every worker polling
+      its ring label (0x20000860 + 0x10 * SPU). Hang 2/5 runs at 2 workers / 60 fps, 3/3 at 3 workers; ~145k
+      slot reuses were caught by the guard in one 200 s run. Fix (libspurs_jq frees an entry on completion
+      too): a per-slot busy flag; a push waits for its slot's previous job to finish (DSR_JQ_SLOT_GUARD=0 =
+      the old bound, for A/B). Since: no freeze, resync or cut-short job in 8 runs of 200 s at 3-5 workers.
+      How it was found (all DSR_HANGDUMP=1, see below): the hang dump showed get parked on a hole, the job
+      queue empty; the push history matched descriptor +0x74 (the hole EA) to the job, which had exit cut=1.
+    - Edge throughput fixes from this pass (on by default):
+      - spu_run_spurs_job reuses one job context per host thread (was calloc + memset + two 256 KB copies + free
+        per job); the context's MFC engine is reset in place (spu_mfc_reset) instead of released: every release
+        bumped the engine-cache generation, so at ~9k jobs/s all threads missed their cache and took the
+        registry lock. Edge workers skip the s_job_ls copy. DSR_JOB_CTX_REUSE=0 = a fresh context per job.
+      - The SPU task pool trims a thread's stack (madvise) at most every 250 ms instead of after every task: it
+        takes the VM map lock and was the largest non-game cost (and stalled other threads' faults).
+      - spu_workload_fingerprint_cached: a sampled check of the same image on the same thread, a full content
+        hash every 64th time (was a full 44 KB hash per Edge job).
+      - Edge workers kick the FIFO walker after each job, and a job polling one DMA source (a ring label) kicks
+        it too; GETLLAR wait loops back off (yield after 4096 unchanged reads, 50 us sleeps after 8192;
+        SPU_LLAR_BACKOFF=0 disables): the command dispatcher re-read its line ~25 M times/s.
+    - Diagnostics added: DSR_HANGDUMP=1 (no flip for 2 s: job queue, each worker's descriptor and Edge ring cache
+      at LS 0xA980, ring labels, the dispatcher's command line 0x01ADBB80, put/get/label 0xFF, the walker's last
+      branches and words, a 16k-push history matching the parked hole to its job with exit pc / cut / hole word
+      at push, at job end and now; with GCM_PARK_DBG=1 also every SPU PUT that touched the hole); "[spurs-job]
+      ... reached LS 0 at depth N -- job cut short" for every early job end; SPU_LLAR_SPIN=<n>.
     - Fixed: a ghost copy of the character beside it (looked like a water reflection). The scene is drawn
       with 2x horizontal AA into 0x016E0000 (2048x720, pitch 8192); the post-process chain then writes and
       reads the same address as a plain 1024x720 surface at pitch 8192 -- in memory the left 1024 columns.

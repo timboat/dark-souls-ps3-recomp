@@ -6,10 +6,9 @@ movement and menus). 30 fps (the game's cap) in the Asylum; early: choppy audio,
 ~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
 on-screen keyboard is answered automatically).
 
-Experimental 60 fps: `DSR_60FPS=1 mac/play.sh` (the RPCS3 unlock patch, in the lifted code). 60 fps in light
-views, but busy ones (the cell corridor) run ~27 fps because Edge geometry on two worker threads is the limit,
-and the game can freeze when it first enters gameplay (about 2 runs in 5). Keep the default 30 fps to play;
-docs/NOTES.md has the details.
+60 fps: `DSR_60FPS=1 mac/play.sh` (the RPCS3 unlock patch, in the lifted code, with 5 Edge geometry threads).
+60 in light views, 50-58 in the busier ones (the cell corridor), 39-40 in the heaviest; the default stays 30.
+It uses more CPU (about 8 cores busy on an M2 Pro). docs/NOTES.md has the details.
 
 ## What you need
 
