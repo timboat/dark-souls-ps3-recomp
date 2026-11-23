@@ -168,6 +168,25 @@ Metal) or the 3070 PC.
         exact emulation (the hot Edge functions were nearly all of that). Edge jobs 0.12-0.13 -> 0.08-0.09 ms.
         Neither change alone gets there: GPU copy only 57/46/34, RZ only 56/52-54/42-48 (corridor/middle/late).
       - Overhead fixes (MFC engine reset in place, stack trim at most every 250 ms, sampled image fingerprint).
+    - **The Asylum courtyard (second save, at the bonfire below the boss door), 2026-11-23:** 43.3 -> 49-50 fps
+      (the game's own rate; 6 workers). A frame trace (PS3_FTRACE + tools/ftrace_report.py) showed HighGraphics
+      waiting ~11 ms a frame for the SPU command dispatcher to answer its flip command, and the dispatcher
+      blocked in ds_jq_spu_push; with every queue/worker/walker thread counted it is ~6 busy cores, i.e. bound
+      by the 6 P-cores. Changes:
+      - Edge jobs run from private descriptor copies (512 x 1 KB at VM_HLE_INJECT_BASE + 0xE00000), so the
+        game's 43-slot ring is free when push returns (DSR_JQ_PRIVATE=0 = the slot guard).
+      - 6 Edge workers by default at 60 fps (SPU numbers 0-5): +1.5-2 fps over 5.
+      - Lifted SPU code built with -DSPU_FLOAT_RZ_ONLY (DS_SPU_OPT default on arm64): only the native RZ forms
+        are compiled, and the runtime always enters the RZ mode for such code (g_spu_float_rz_force).
+      - NEON spu_shufb without byte reversals (host-order index (C & 0x9F) ^ 3, specials by two compares):
+        13 -> 8 instructions, checked against spu_shufb_ref; ~+2 fps here.
+      - The Metal message pump is posted to the main queue instead of dispatch_sync from the FIFO walker
+        (it waited for the main thread on every pass: a fifth of the walker; PS3_METAL_PUMP_SYNC=1 = old).
+      - tests/test_spu_float_rz_exact.c: the RZ float helpers are bit-identical to the references (2M vectors).
+        Dropping their zero-product masking stayed exact but sent Edge's mask multiplies (0 x all-ones) to the
+        per-lane fix-up: kept as is.
+      Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
+      DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
       is not memory-bound, 0.13-0.14 ms/job, no gain); PS3_VBLANK_HZ=120; DSR_EDGE_QOS=1; SPU_LLAR_BACKOFF=0.
     - **Fixed: the 60 fps freeze (Edge job descriptor slots reused under running jobs).** ds_jq_spu_push copies

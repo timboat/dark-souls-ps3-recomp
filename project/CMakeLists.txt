@@ -243,7 +243,14 @@ if(SPU_SOURCES)
         else()
             # DS_SPU_OPT: the optimisation flags for the lifted SPU code (Edge Geometry jobs bound the frame
             # rate on the Mac), e.g. -DDS_SPU_OPT="-O3;-mcpu=apple-m1".
-            set(DS_SPU_OPT "-O2" CACHE STRING "Optimisation flags for the lifted SPU sources (non-MSVC)")
+            # -DSPU_FLOAT_RZ_ONLY (arm64): the lifted SPU code keeps only the native round-toward-zero forms of the
+            # SPU float ops (runtime/spu/spu_helpers.h); the runtime then always runs SPU code in that mode.
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+                set(DS_SPU_OPT_DEFAULT "-O2;-DSPU_FLOAT_RZ_ONLY")
+            else()
+                set(DS_SPU_OPT_DEFAULT "-O2")
+            endif()
+            set(DS_SPU_OPT "${DS_SPU_OPT_DEFAULT}" CACHE STRING "Optimisation flags for the lifted SPU sources (non-MSVC)")
             set(DS_SPU_OPTS "${DS_SPU_OPT};-fno-stack-protector")
         endif()
         set(DS_SPU_X86 OFF)

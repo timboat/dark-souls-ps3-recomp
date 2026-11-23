@@ -377,10 +377,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..5da57b1a 100644
+index ffb6e54e..132750a9 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,397 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,427 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -469,6 +469,7 @@ index ffb6e54e..5da57b1a 100644
 + * dispatcher's following sync is then trivially satisfied.
 + * -------------------------------------------------------------------------*/
 +#include "../../runtime/spu/spu_context.h"
++#include "../../runtime/memory/vm.h"   /* VM_HLE_INJECT_BASE */
 +extern int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
 +                                     uint32_t job_ea, uint32_t job_desc_size);
 +extern uint8_t* vm_base;
@@ -488,10 +489,21 @@ index ffb6e54e..5da57b1a 100644
 +#if defined(__APPLE__)
 +#include <pthread/qos.h>
 +#endif
-+typedef struct { u32 slot_ea, ea_bin, size_bin, size, n, slot_idx; } dsjq_job;
++typedef struct { u32 slot_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx; } dsjq_job;
 +static dsjq_job s_jq_q[64];
 +static u8 s_jq_slot_busy[256];      /* slot index -> a queued or running job still owns it */
 +static unsigned long long s_jq_slot_waits;
++/* Private descriptor copies (DSR_JQ_PRIVATE, on by default). Waiting for the game's own 43-slot ring
++ * (above) is correct but serialized the pipeline: one long job kept its slot busy, the dispatcher could not
++ * push the job that reuses it, the queue drained and the other workers idled (the Asylum courtyard: workers
++ * 78% busy, the dispatcher blocked 39% of the time, HighGraphics waiting ~11 ms a frame for it). Each push
++ * now also copies the descriptor into a private 512-entry ring in the HLE guest window and the job runs
++ * from that copy, which stays put until the job finishes; the game's slot is free as soon as push returns. */
++#define DSJQ_NCOPY 512u
++#define DSJQ_COPY_SIZE 1024u
++static u8 s_jq_copy_busy[DSJQ_NCOPY];
++static unsigned s_jq_copy_next;
++static int s_jq_private = -1;
 +static unsigned s_jq_head, s_jq_tail, s_jq_outstanding;
 +static pthread_mutex_t s_jq_mu = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_cond_t s_jq_cv_work = PTHREAD_COND_INITIALIZER, s_jq_cv_done = PTHREAD_COND_INITIALIZER;
@@ -539,7 +551,8 @@ index ffb6e54e..5da57b1a 100644
 +        { extern void cellGcm_fifo_kick(void); cellGcm_fifo_kick(); }
 +        pthread_mutex_lock(&s_jq_mu);
 +        s_jq_cur[(uintptr_t)arg % 6] = 0;
-+        s_jq_slot_busy[j.slot_idx & 255] = 0;
++        if (j.copy_idx < DSJQ_NCOPY) s_jq_copy_busy[j.copy_idx] = 0;
++        else s_jq_slot_busy[j.slot_idx & 255] = 0;
 +        s_jq_outstanding--;
 +        pthread_cond_broadcast(&s_jq_cv_done);
 +        pthread_mutex_unlock(&s_jq_mu);
@@ -569,15 +582,25 @@ index ffb6e54e..5da57b1a 100644
 +    static u32 n;
 +    u32 buf = g_dsjq_args[2][2], nslots = g_dsjq_args[2][4], slotsz = g_dsjq_args[2][3];
 +    if (!(buf && nslots && slotsz >= size)) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }
-+    /* bound the in-flight jobs, and wait until the job that last had this slot has finished */
-+    const unsigned cap = nslots > 2 ? (nslots - 2 < 64 ? nslots - 2 : 64) : 1;
++    if (s_jq_private < 0) { const char* e = getenv("DSR_JQ_PRIVATE"); s_jq_private = !(e && *e == '0'); }
++    const int priv = s_jq_private && s_jq_workers && size <= DSJQ_COPY_SIZE;
++    /* bound the in-flight jobs, and wait until the job that last had this slot (or private copy) has finished */
++    const unsigned cap = priv ? 60u : nslots > 2 ? (nslots - 2 < 64 ? nslots - 2 : 64) : 1;
 +    const u32 slot_idx = (n % nslots) & 255;
++    u32 copy_idx = DSJQ_NCOPY;
 +    if (s_jq_workers) {
 +        pthread_mutex_lock(&s_jq_mu);
-+        static int guard = -1; if (guard < 0) { const char* g = getenv("DSR_JQ_SLOT_GUARD"); guard = !(g && *g == '0'); }
-+        if (!guard) s_jq_slot_busy[slot_idx] = 0;   /* A/B: the old count-only bound */
-+        if (s_jq_slot_busy[slot_idx]) s_jq_slot_waits++;
-+        while (s_jq_outstanding >= cap || s_jq_slot_busy[slot_idx]) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        if (priv) {
++            copy_idx = s_jq_copy_next % DSJQ_NCOPY;
++            if (s_jq_copy_busy[copy_idx]) s_jq_slot_waits++;
++            while (s_jq_outstanding >= cap || s_jq_copy_busy[copy_idx]) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++            s_jq_copy_next++;
++        } else {
++            static int guard = -1; if (guard < 0) { const char* g = getenv("DSR_JQ_SLOT_GUARD"); guard = !(g && *g == '0'); }
++            if (!guard) s_jq_slot_busy[slot_idx] = 0;   /* A/B: the old count-only bound */
++            if (s_jq_slot_busy[slot_idx]) s_jq_slot_waits++;
++            while (s_jq_outstanding >= cap || s_jq_slot_busy[slot_idx]) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        }
 +        pthread_mutex_unlock(&s_jq_mu);
 +    }
 +    const u32 slot_ea = buf + (n % nslots) * slotsz;
@@ -605,8 +628,15 @@ index ffb6e54e..5da57b1a 100644
 +    if (ea_bin && size_bin && ea_bin < 0x10000000u) {
 +        if (s_jq_workers) {
 +            pthread_mutex_lock(&s_jq_mu);
-+            s_jq_q[s_jq_tail % 64] = (dsjq_job){ slot_ea, ea_bin, size_bin, size, n, slot_idx }; s_jq_tail++;
-+            s_jq_slot_busy[slot_idx] = 1;
++            u32 run_ea = slot_ea;
++            if (copy_idx < DSJQ_NCOPY) {
++                run_ea = VM_HLE_INJECT_BASE + 0x00E00000u + copy_idx * DSJQ_COPY_SIZE;
++                memcpy(vm_base + run_ea, vm_base + slot_ea, size);
++                s_jq_copy_busy[copy_idx] = 1;
++            } else {
++                s_jq_slot_busy[slot_idx] = 1;
++            }
++            s_jq_q[s_jq_tail % 64] = (dsjq_job){ run_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx }; s_jq_tail++;
 +            s_jq_outstanding++;
 +            pthread_cond_signal(&s_jq_cv_work);
 +            pthread_mutex_unlock(&s_jq_mu);
@@ -1236,7 +1266,7 @@ index 675adacd..e1a9bab2 100644
  
  /* --- test hooks ---------------------------------------------------------- */
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
-index fda600ed..b59eb2b8 100644
+index fda600ed..a512eb22 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
 @@ -2970,6 +2970,7 @@ static void release_surfaces(void)
@@ -1342,6 +1372,39 @@ index fda600ed..b59eb2b8 100644
      .depth_as_color       = eng_depth_as_color,
      .pipeline_create      = eng_pipeline_create,
      .pipeline_release     = eng_pipeline_release,
+@@ -6446,11 +6504,27 @@ int rsx_metal_backend_pump_messages(void)
+ #if !TARGET_OS_IPHONE
+     if ([NSThread isMainThread])
+         return pump_messages_impl();
+-    __block int result = 0;
+-    dispatch_sync(dispatch_get_main_queue(), ^{
+-        result = pump_messages_impl();
+-    });
+-    return result;
++    /* Off the main thread (the vblank ticker, which also walks the FIFO): post the pump to the main queue
++     * and carry on. dispatch_sync made the walker wait for the main thread on every pass -- a fifth of its
++     * time in a busy scene (Dark Souls' Asylum courtyard), on the frame's critical path. One pump in
++     * flight at a time; the only result needed is the closed flag, which is atomic.
++     * PS3_METAL_PUMP_SYNC=1: wait for it as before. */
++    static int sync_pump = -1;
++    if (sync_pump < 0) { const char* e = getenv("PS3_METAL_PUMP_SYNC"); sync_pump = (e && *e == '1'); }
++    if (sync_pump) {
++        __block int result = 0;
++        dispatch_sync(dispatch_get_main_queue(), ^{
++            result = pump_messages_impl();
++        });
++        return result;
++    }
++    static atomic_int pending;
++    if (!atomic_exchange(&pending, 1))
++        dispatch_async(dispatch_get_main_queue(), ^{
++            pump_messages_impl();
++            atomic_store(&pending, 0);
++        });
++    return atomic_load(&s_closed) ? -1 : 0;
+ #else
+     return pump_messages_impl();
+ #endif
 diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
 index c1ef1854..6ddab3fc 100644
 --- a/libs/video/tests/test_gcm_fifo_user_command.c
@@ -1529,7 +1592,7 @@ index e8928cd7..33adf889 100644
      pgo_dump_start();
  #endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..94e23ee5 100644
+index b2cb61eb..202a1720 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -1543,7 +1606,26 @@ index b2cb61eb..94e23ee5 100644
  #include <stdlib.h>
  #include <setjmp.h>
  /* setjmp/longjmp also save and restore the signal mask on POSIX: one
-@@ -530,6 +534,16 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -246,6 +250,7 @@ void spu_stop(spu_context* ctx)
+  * lifted floating point must keep round to nearest with denormals. Double precision restores
+  * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
+  * Returns the FPCR to restore, or ~0 when nothing was changed. */
++int g_spu_float_rz_force;   /* set by lifted code built with SPU_FLOAT_RZ_ONLY (spu_helpers.h) */
+ static uint64_t spu_float_mode_enter(void)
+ {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+@@ -253,7 +258,9 @@ static uint64_t spu_float_mode_enter(void)
+     int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
+     if (on < 0) {
+         const char* e = getenv("SPU_FLOAT_RZ");
+-        on = e && e[0] == '1' && !e[1];
++        on = (e && e[0] == '1' && !e[1]) || g_spu_float_rz_force;
++        if (g_spu_float_rz_force && e && e[0] == '0')
++            fprintf(stderr, "[spu] SPU_FLOAT_RZ=0 ignored: the lifted SPU code was built for the RZ mode only\n");
+         __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
+     }
+     if (!on) return ~0ull;
+@@ -530,6 +537,16 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -1560,7 +1642,7 @@ index b2cb61eb..94e23ee5 100644
  void spu_mfc_release(spu_context* ctx)
  {
      if (!ctx) return;
-@@ -933,6 +947,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +950,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -1568,7 +1650,7 @@ index b2cb61eb..94e23ee5 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1154,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1157,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -1577,7 +1659,7 @@ index b2cb61eb..94e23ee5 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1208,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1211,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -1586,7 +1668,7 @@ index b2cb61eb..94e23ee5 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1495,6 +1514,44 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1517,44 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -1631,7 +1713,7 @@ index b2cb61eb..94e23ee5 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2699,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2702,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -1676,7 +1758,7 @@ index b2cb61eb..94e23ee5 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3717,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3720,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -1688,7 +1770,7 @@ index b2cb61eb..94e23ee5 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3825,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3828,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -1792,6 +1874,75 @@ index 49bc2b94..e3823826 100644
  }
  
  void spu_task_launch_check(spu_context* ctx, void* fn)
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+index 5a808252..19bb00fe 100644
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -486,21 +486,23 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+ }
+ #elif defined(__ARM_NEON)
+ #include <arm_neon.h>
+-/* NEON version: tbl over the 32-byte {a,b} concatenation. SPU byte P lives at
+- * host byte P^3 (each word's bytes reversed), so rev32 into SPU order,
+- * select, and rev32 back. */
++/* NEON version: tbl over the 32-byte {a,b} concatenation, in host byte order. SPU byte P lives at host
++ * byte P^3 (each word's bytes reversed), the same for a, b, the control and the result, so result host byte
++ * t is concat_host[(C_host[t] & 0x1F) ^ 3]: no rev32 at all (it was four of the old thirteen instructions).
++ * The special selectors are per byte: masking with 0x9F instead of 0x1F keeps bit 7, so every selector
++ * >= 0x80 indexes past the 32-byte table and tbl gives 0x00 (the 10x case); 110 -> 0xFF and 111 -> 0x80
++ * are or'ed in from two compares. Checked against spu_shufb_ref (tests/test_spu_shufb.c). */
++__attribute__((always_inline))
+ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
+     uint8x16x2_t t;
+-    t.val[0] = vrev32q_u8(vld1q_u8(a._u8));
+-    t.val[1] = vrev32q_u8(vld1q_u8(b._u8));
+-    const uint8x16_t C = vrev32q_u8(vld1q_u8(c._u8));
+-    uint8x16_t r = vqtbl2q_u8(t, vandq_u8(C, vdupq_n_u8(0x1F)));
+-    /* Special selectors: 10x -> 0x00, 110 -> 0xFF, 111 -> 0x80. */
+-    const uint8x16_t m80 = vtstq_u8(C, vdupq_n_u8(0x80));
+-    const uint8x16_t mC0 = vceqq_u8(vandq_u8(C, vdupq_n_u8(0xC0)), vdupq_n_u8(0xC0));
+-    const uint8x16_t mE0 = vceqq_u8(vandq_u8(C, vdupq_n_u8(0xE0)), vdupq_n_u8(0xE0));
+-    const uint8x16_t special = vbslq_u8(mE0, vdupq_n_u8(0x80), mC0);
+-    r = vrev32q_u8(vbslq_u8(m80, special, r));
++    t.val[0] = vld1q_u8(a._u8);
++    t.val[1] = vld1q_u8(b._u8);
++    const uint8x16_t C = vld1q_u8(c._u8);
++    const uint8x16_t idx = veorq_u8(vandq_u8(C, vdupq_n_u8(0x9F)), vdupq_n_u8(0x03));
++    uint8x16_t r = vqtbl2q_u8(t, idx);
++    const uint8x16_t hi = vcgeq_u8(C, vdupq_n_u8(0xC0));             /* 0xC0..0xFF: 0xFF ... */
++    const uint8x16_t ee = vandq_u8(vcgeq_u8(C, vdupq_n_u8(0xE0)), vdupq_n_u8(0x7F));   /* ... 0xE0..: 0x80 */
++    r = vorrq_u8(r, vbicq_u8(hi, ee));
+     u128 out; vst1q_u8(out._u8, r); return out;
+ }
+ #endif
+@@ -952,7 +954,17 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
+  * being a plain asm with no memory effects, is hoisted and shared by the compiler; it changes only
+  * in spu_run_with_halt, outside generated code. */
+ #define SPU_FPCR_RZFZ 0x01C00000ull   /* FZ (bit 24), RMode = 0b11 round toward zero (bits 22-23) */
++#ifdef SPU_FLOAT_RZ_ONLY
++/* Built for the RZ mode only (a title's lifted SPU sources, -DSPU_FLOAT_RZ_ONLY): the exact emulated forms
++ * are not compiled at all, which halves the size of float-heavy lifted functions. A constructor in every such
++ * translation unit forces the runtime to enter the mode for every run (spu_float_mode_enter), whatever
++ * SPU_FLOAT_RZ says, so this code never runs under round to nearest. */
++SPU__NV_INLINE int spu__nv_rz(void) { return 1; }
++extern int g_spu_float_rz_force;
++__attribute__((constructor)) static void spu__rz_only_force(void) { g_spu_float_rz_force = 1; }
++#else
+ SPU__NV_INLINE int spu__nv_rz(void) { uint64_t v; __asm__("mrs %0, fpcr" : "=r"(v)); return v == SPU_FPCR_RZFZ; }
++#endif
+ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
+     const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32), y = veorq_u32(yb, vdupq_n_u32(negb));
+     const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(y));
+@@ -961,6 +973,9 @@ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
+     if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, x, yb, negb);
+     return spu__nv_u128(r);
+ }
++/* A zero factor (an SPU zero: biased exponent 0, any fraction) is handled inline even though FZ would flush it:
++ * the SPU's zero times an extended-range word is a zero product, the host's is NaN, and Edge Geometry multiplies
++ * by all-ones masks often enough that sending those lanes to the per-lane fix-up was a hot path. */
+ SPU__NV_INLINE u128 spu__rz_fm(u128 a, u128 b) {
+     const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
+     const uint32x4_t zp = vorrq_u32(spu__nv_z(x), spu__nv_z(y));         /* zero product */
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index 38f2b29f..c5e473c0 100644
 --- a/runtime/spu/spu_workload.c
@@ -2101,6 +2252,70 @@ index 60a452cf..5afec279 100644
 +    if (own_ctx) free(ctxp);
      return 0;
  }
+diff --git a/runtime/spu/tests/test_spu_float_rz_exact.c b/runtime/spu/tests/test_spu_float_rz_exact.c
+new file mode 100644
+index 00000000..9aa9c376
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_float_rz_exact.c
+@@ -0,0 +1,58 @@
++/* SPU_FLOAT_RZ's helpers (spu__rz_fa / fm / fma, taken when FPCR is round toward zero with flush to zero)
++ * must be bit-identical to the scalar references (spu_*_ref) for every input, like the round-to-nearest
++ * forms test_spu_float_neon.c checks: random words, ordinary floats, the normal/extended-range boundaries,
++ * zeros and denormals, mixed per lane. arm64 only.
++ *   cc -O2 -I.. -I../.. -I../../.. test_spu_float_rz_exact.c -o t && ./t */
++#include "../spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++#if defined(__aarch64__) && defined(__ARM_NEON)
++int g_spu_float_rz_force;   /* referenced by spu_helpers.h under SPU_FLOAT_RZ_ONLY */
++static uint64_t s_rng = 0x2545F4914F6CDD1Dull;
++static uint32_t rnd32(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 7; s_rng ^= s_rng << 17; return (uint32_t)(s_rng >> 16); }
++static uint32_t rnd_float(void)
++{
++    const uint32_t sign = (rnd32() & 1u) << 31, man = rnd32() & 0x7FFFFFu;
++    uint32_t e;
++    switch (rnd32() % 10) {
++    case 0: e = 0; break;                          /* zero / denormal */
++    case 1: e = 1 + rnd32() % 4; break;            /* bottom of the normal range */
++    case 2: e = 248 + rnd32() % 8; break;          /* top, into extended range */
++    case 3: return rnd32();                        /* anything */
++    case 4: return sign;                           /* a true zero */
++    default: e = 100 + rnd32() % 56; break;        /* ordinary */
++    }
++    return sign | (e << 23) | man;
++}
++static u128 rv(void) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = rnd_float(); return r; }
++
++int main(void)
++{
++    uint64_t saved; __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
++    __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
++    long bad = 0;
++    const long N = 2000000;
++    for (long n = 0; n < N && bad < 10; n++) {
++        const u128 a = rv(), b = rv(), c = rv();
++        u128 r[6], ref[6];
++        r[0] = spu_fa(a, b);      ref[0] = spu_fa_ref(a, b);
++        r[1] = spu_fs(a, b);      ref[1] = spu_fs_ref(a, b);
++        r[2] = spu_fm(a, b);      ref[2] = spu_fm_ref(a, b);
++        r[3] = spu_fma(a, b, c);  ref[3] = spu_fma_ref(a, b, c);
++        r[4] = spu_fms(a, b, c);  ref[4] = spu_fms_ref(a, b, c);
++        r[5] = spu_fnms(a, b, c); ref[5] = spu_fnms_ref(a, b, c);
++        static const char* const nm[6] = { "fa", "fs", "fm", "fma", "fms", "fnms" };
++        for (int k = 0; k < 6; k++) for (int i = 0; i < 4; i++)
++            if (r[k]._u32[i] != ref[k]._u32[i] && bad++ < 10)
++                fprintf(stderr, "%s lane %d: a=%08X b=%08X c=%08X got %08X want %08X\n", nm[k], i,
++                        a._u32[i], b._u32[i], c._u32[i], r[k]._u32[i], ref[k]._u32[i]);
++    }
++    __asm__ volatile("msr fpcr, %0" :: "r"(saved));
++    if (bad) { printf("test_spu_float_rz_exact: FAILED (%ld mismatches)\n", bad); return 1; }
++    printf("test_spu_float_rz_exact: ok (%ld vectors x 6 ops x 4 lanes)\n", N);
++    return 0;
++}
++#else
++int main(void) { printf("test_spu_float_rz_exact: skipped (arm64 only)\n"); return 0; }
++#endif
 diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
 index bb4c6d3d..bbd52d52 100644
 --- a/runtime/syscalls/lv2_register.c
