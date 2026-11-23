@@ -728,3 +728,52 @@ index 3b291330..bbc469d8 100644
      /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
      if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
      /* Validate size */
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index bb4c6d3d..bbd52d52 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -1663,7 +1663,12 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
+     /* No lv2 group: SPU code under SPURS. Only its user events route, through
+      * the ports cellSpursAttachLv2EventQueue bound; the rest stays as it was. */
+     extern uint32_t spurs_port_queue(uint32_t port);
+-    if (!spu->spu_group_id && (code >= 128 || !spurs_port_queue(code & 63))) {
++    /* 128 / 192 (sys_event_flag_set_bit[_impatient]) name an lv2 event flag in the outbound mailbox and
++     * need no group or port, so SPURS code sends them too: Havok's SPU tasks (Dark Souls) release the PPU
++     * this way, and dropping them here deadlocked the first area load. Only 64..127 and the rest stay
++     * group-only. */
++    if (!spu->spu_group_id && code != 128 && code != 192 &&
++        (code >= 128 || !spurs_port_queue(code & 63))) {
+         if (code < 128) { static int n; if (PS3_LOG_FIRST(n, 16))
+             fprintf(stderr, "[spu-evt] SPURS user event on unbound port %u dropped (img=%d value=0x%08X)\n",
+                     code & 63, spu->image_id, value); }
+@@ -1682,6 +1687,9 @@ static int spu_deliver_user_event(spu_context* spu, uint32_t value)
+                 call.gpr[4] = 1ull << bit;
+                 result = (uint32_t)sys_event_flag_set(&call);
+             }
++            { static int n; if (PS3_LOG_FIRST(n, 8))
++                fprintf(stderr, "[spu-evt] img=%d event_flag_set%s(flag=%u bit=%u) -> 0x%08X%s\n", spu->image_id,
++                        code == 192 ? "_impatient" : "", flag_id, bit, result, spu->spu_group_id ? "" : " (SPURS)"); }
+         }
+         if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
+         return 1;
+diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
+index 16ef1f54..87fd3420 100644
+--- a/runtime/syscalls/sys_event.c
++++ b/runtime/syscalls/sys_event.c
+@@ -353,9 +353,15 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
+           }
+       } }
+ 
+-    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX)
++    if (queue_id == 0 || queue_id > SYS_EVENT_QUEUE_MAX) {
++        static int _n = 0;
++        if (PS3_LOG_FIRST(_n, 8))
++            fprintf(stderr, "[event] receive on invalid queue id %u -> ESRCH (tid=%llu cia=0x%08X lr=0x%08X r31=0x%08X)\n",
++                    queue_id, (unsigned long long)ctx->thread_id, (uint32_t)ctx->cia, (uint32_t)ctx->lr,
++                    (uint32_t)ctx->gpr[31]);
+         return (int64_t)(int32_t)CELL_ESRCH;
+     }
++    }
+ 
+     sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
+     if (!q->active) {

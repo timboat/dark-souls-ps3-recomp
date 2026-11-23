@@ -122,6 +122,24 @@ Metal) or the 3070 PC.
       0x01675500 (44,064 B, fp F78892CDA94E44F0); tools/extract_spurs_jobs.py copies it out and
       tools/lift_spurs_jobs.py lifts it (615 functions). Character creation now renders the 3D character, and
       the name entry answers from OSK_TEXT (play.sh: DSR_NAME, default "Chosen").
+    - Now reached: character creation (name from OSK_TEXT), "OK to start game" (CANCEL is the default:
+      LEFT 0x80 then CROSS), the opening movie (frpg_opening.pam; START skips it), the loading screen with item
+      tips. Path as PAD_CMD_FILE lines: W 2400, X, W 150, X, W 150, START, W 300, X, W 240, X, W 240, X, W 900,
+      18 x (X, W 150), W 120, X, W 300, `0x80 30`, W 60, X, W 900, `0x8 30` (X = 0x4000, START = 0x8).
+    - **Next blocker: the first area load (m18_01, Undead Asylum) stalls.** No more file reads; the main
+      thread spins in Havok's spin-semaphore acquire (func_01268420, sem 0x01B4F780 = 0x12000000, event queue 5)
+      under func_01264C50 (the job queue's wait for outstanding work). Only Havok's dynamics task image ever
+      runs (spu_0007 = image 8; the collide/query images 6/7 never start). Early in the load image 8 releases the
+      semaphore (PUTLLC 0x12010000 -> 0x12000001, 21 times); at the stall it is either gone or polling zeroed
+      request lines at 0x606BB580..0x606BBB80 (stride 0x200). Those look like hkSpuUtil's SPU->PPU request
+      slots: the "hkSpuUtil Helper" thread (tid 10, entry 0x01959DB8, arg 0x60606560) waits on event queue 3
+      (created just before it, never connected to anything in our log) for a slot index, runs the request
+      through a virtual call and marks the slot done. Havok init func_01257458 attaches queue 3 to SPURS with
+      cellSpursAttachLv2EventQueue(dynamic) -- check that the attach really happens (printf is block-buffered
+      in last_run_out.txt; log it on stderr) and how image 8 is supposed to post the request event.
+    - Fixed on the way: SPU interrupt-mailbox codes 128/192 (sys_event_flag_set_bit[_impatient]) from SPURS
+      code were dropped (lv2_register.c spu_deliver_user_event returned early for any code >= 128 without an lv2
+      group). Image 8 uses 192. Receives on an invalid event queue id are logged now ([event] ... ESRCH).
     - PAD_CMD_FILE=<file> (cellPad.c): live input for driven runs; lines appended while the game runs are
       executed in order: `<mask> [polls]`, `L <x> <y> [polls]`, `R <x> <y> [polls]`, `W <polls>`.
     - Debug aids added (darksouls-runtime.patch): GCM_PARK_DBG=1 (history of SPU PUTs and atomic line writes,
