@@ -74,11 +74,14 @@ for s in $steps; do
         print -r -- "  cmake $(cmake --version | head -n 1 | cut -d' ' -f3), ninja $(ninja --version), $($PY --version 2>&1)" ;;
     venv)
         say "venv (Python environment)"
-        if ! "$VPY" -c 'import sys, cryptography; assert sys.version_info >= (3, 10)' >/dev/null 2>&1; then
+        # import the cipher module, not just the package: a conda Python's wheel can fail to load OpenSSL there
+        vcheck='import sys; from cryptography.hazmat.primitives.ciphers import Cipher; assert sys.version_info >= (3, 10)'
+        if ! "$VPY" -c "$vcheck" >/dev/null 2>&1; then
             [ -n "$PY" ] || fail "no Python 3.10 or newer (brew install python@3.12)"
             rm -rf "$VENV"; "$PY" -m venv "$VENV" || fail "could not create $VENV"
             "$VPY" -m pip install --quiet --disable-pip-version-check 'cryptography>=41' ||
                 fail "pip could not install cryptography (internet connection?)"
+            "$VPY" -c "$vcheck" || fail "cryptography does not load with $PY: rerun with PY=<another python3> (not conda)"
         fi
         print -r -- "  $("$VPY" --version 2>&1) in $VENV" ;;
     game)
@@ -128,8 +131,15 @@ for s in $steps; do
             git -C deps/ps3recomp fetch -q origin "$PS3RECOMP_COMMIT" 2>/dev/null || true
             git -C deps/ps3recomp checkout -q -f "$PS3RECOMP_COMMIT" || fail "commit $PS3RECOMP_COMMIT not found"
             git -C deps/ps3recomp clean -q -fd
-            git -C deps/ps3recomp apply --whitespace=nowarn ../../patches/ps3recomp-local.patch || fail "ps3recomp-local.patch did not apply"
-            git -C deps/ps3recomp apply --whitespace=nowarn ../../patches/darksouls-runtime.patch || fail "darksouls-runtime.patch did not apply"
+            # A patch made on the Windows PC can carry CRLF hunks (its checkout is CRLF); the files here are LF,
+            # so retry with the CRs stripped when the patch does not apply as-is.
+            for p in ps3recomp-local darksouls-runtime; do
+                pf=$ROOT/patches/$p.patch
+                if ! git -C deps/ps3recomp apply --check --whitespace=nowarn "$pf" 2>/dev/null; then
+                    tr -d '\r' < "$pf" > deps/$p.lf.patch; pf=$ROOT/deps/$p.lf.patch
+                fi
+                git -C deps/ps3recomp apply --whitespace=nowarn "$pf" || fail "$p.patch did not apply"
+            done
             print -r -- "$stamp" > deps/.toolkit
             rm -f port/.lifted
         fi

@@ -1,6 +1,57 @@
+diff --git a/libs/misc/cellAvconfExt.c b/libs/misc/cellAvconfExt.c
+index 2ab88b8e..8b25b29e 100644
+--- a/libs/misc/cellAvconfExt.c
++++ b/libs/misc/cellAvconfExt.c
+@@ -32,10 +32,25 @@ static float s_gamma = 1.0f;
+  * API implementations
+  * -----------------------------------------------------------------------*/
+ 
++/* PS3_AUDIO_STEREO=1: report LPCM stereo only. The host downmixes to stereo at the very end
++ * anyway, so a title that mixes 5.1/7.1 (Dark Souls' FMOD opens an 8-channel port) does all
++ * that SPU mixing for nothing; another port measured its audio SPU thread at less than half
++ * after switching back to stereo. Off by default: YDKJ's FMOD failed its init probe on stereo. */
++static int avconf_stereo_only(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3_AUDIO_STEREO"); on = (e && e[0] == '1') ? 1 : 0;
++                  if (on) printf("[cellAvconfExt] PS3_AUDIO_STEREO=1: reporting stereo output only\n"); }
++    return on;
++}
++
+ s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
+ {
+     (void)audioOut;
+     (void)option;
++    if (avconf_stereo_only())
++        return (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM && (fs & CELL_AUDIO_OUT_FS_48KHZ))
++               ? CELL_AUDIO_OUT_CHNUM_2 : 0;
+ 
+     /* Report the SAME capability set a real PS3/RPCS3 reports, not just stereo.
+      * Golden trace (RPCS3.log, real YDKJ boot) shows:
+@@ -64,7 +79,8 @@ s32 cellAudioOutGetSoundAvailability2(u32 audioOut, u32 type, u32 fs, u32 ch, u3
+ 
+     if (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM &&
+         (fs & CELL_AUDIO_OUT_FS_48KHZ) &&
+-        (ch == CELL_AUDIO_OUT_CHNUM_2 || ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))
++        (ch == CELL_AUDIO_OUT_CHNUM_2 ||
++         (!avconf_stereo_only() && (ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))))
+         return 1; /* available */
+ 
+     return 0;
+@@ -92,7 +108,7 @@ s32 cellAudioOutGetDeviceInfo(u32 audioOut, u32 deviceIndex,
+      * self-inconsistent, and middleware (FMOD) validates these against each other. */
+     info->portType = 0; /* HDMI */
+     info->state = 2;    /* connected */
+-    info->availableModeCount = 3;
++    info->availableModeCount = avconf_stereo_only() ? 1 : 3;
+     info->availableModes[0].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+     info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
+     info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
+diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
+index 59ebed19..58724db2 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
-@@ -948,7 +948,10 @@
+@@ -948,7 +948,10 @@ s32 cellSpursCreateTasksetWithAttribute(CellSpurs* spurs,
      const CellSpursTasksetAttribute* attr_h = GUEST_PTR(attr, const CellSpursTasksetAttribute*);
      u32 size = attr_h->tasksetSize;
      if (size != 0x1900u && size != 0x2900u) return (s32)0x80410902u;
@@ -12,7 +63,7 @@
  }
  
  s32 cellSpursDestroyTaskset(CellSpursTaskset* taskset)
-@@ -1337,11 +1340,12 @@
+@@ -1337,11 +1340,12 @@ s32 _cellSpursTasksetAttributeInitialize(CellSpursTasksetAttribute* attr,
                                           u32 revision, u32 sdkVersion, u64 argTaskset,
                                           u64 priority, u32 maxContention)
  {
@@ -26,7 +77,7 @@
      attr->tasksetSize = CSTS_STRUCT_END;
      printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
      return CELL_OK;
-@@ -3795,3 +3799,92 @@
+@@ -3795,3 +3799,92 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
          printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
      return CELL_OK;
  }
@@ -119,9 +170,11 @@
 +    (void)exitCode;
 +    return (u32)(uintptr_t)attr ? CELL_OK : CELL_SPURS_TASK_ERROR_NULL_POINTER;
 +}
+diff --git a/libs/spurs/cellSpurs.h b/libs/spurs/cellSpurs.h
+index 7cce2682..9d371813 100644
 --- a/libs/spurs/cellSpurs.h
 +++ b/libs/spurs/cellSpurs.h
-@@ -319,6 +319,14 @@
+@@ -319,6 +319,14 @@ s32 cellSpursEventFlagClear(CellSpursEventFlag* eventFlag, u16 bits);
  s32 cellSpursEventFlagGetDirection(CellSpursEventFlag* eventFlag,
                                     u32* direction);
  
@@ -136,35 +189,190 @@
  #ifdef __cplusplus
  }
  #endif
---- a/runtime/ppu/tests/boot_main.cpp
-+++ b/runtime/ppu/tests/boot_main.cpp
-@@ -407,9 +407,20 @@
- extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
- extern "C" void rsx_d3d12_backend_present(void);
- extern "C" int  rsx_d3d12_backend_pump_messages(void);
--#  define rsx_backend_init    rsx_d3d12_backend_init
--#  define rsx_backend_present rsx_d3d12_backend_present
--#  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
-+/* PS3_RSX_NULL=1 (without RSX_LIVE_DRAW): the Win32 null backend -- a GDI window cleared to the RSX clear
-+ * colour, no D3D12 device at all (its end_frame presents; there is no separate present call). For boot
-+ * bring-up on a PC whose PSU trips on GPU load steps; it shows boot progress in the log, not the picture. */
-+extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
-+static void rsx_null_backend_present(void) {}
-+extern "C" int  rsx_null_backend_pump_messages(void);
-+static int rsx_use_null(void)
-+{ static int v = -1; if (v < 0) { const char* e = getenv("PS3_RSX_NULL"); v = e && e[0] == '1'; } return v; }
-+static int  rsx_backend_init(uint32_t w, uint32_t h, const char* t)
-+{ return rsx_use_null() ? rsx_null_backend_init(w, h, t) : rsx_d3d12_backend_init(w, h, t); }
-+static void rsx_backend_present(void)
-+{ if (rsx_use_null()) rsx_null_backend_present(); else rsx_d3d12_backend_present(); }
-+static int  rsx_backend_pump(void)
-+{ return rsx_use_null() ? rsx_null_backend_pump_messages() : rsx_d3d12_backend_pump_messages(); }
- #elif defined(__APPLE__)
- extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
- extern "C" void rsx_metal_backend_present(void);
+diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
+index ffb6e54e..6c07db55 100644
+--- a/libs/spurs/cellSpursJq.c
++++ b/libs/spurs/cellSpursJq.c
+@@ -271,3 +271,69 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+     (void)jq;
+     return CELL_OK;
+ }
++
++/* ---------------------------------------------------------------------------
++ * Dark Souls: the job queue imports the game actually links. Bring-up stage 1:
++ * log the arguments and remember the guest buffers, so the queue's layout can be
++ * read off what the title's own (statically linked) push code writes there.
++ * -------------------------------------------------------------------------*/
++u32 g_dsjq_args[3][8];
++static u64 dsjq_log(int which, const char* name, u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h)
++{
++    u64 v[8] = { a, b, c, d, e, f, g, h };
++    for (int i = 0; i < 8; i++) g_dsjq_args[which][i] = (u32)v[i];
++    fprintf(stderr, "[dsjq] %s(%08X %08X %08X %08X %08X %08X %08X %08X)\n", name,
++            (u32)a, (u32)b, (u32)c, (u32)d, (u32)e, (u32)f, (u32)g, (u32)h);
++    return 0;
++}
++static u64 dsjq_create(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h)
++{ return dsjq_log(0, "_cellSpursCreateJobQueue", a, b, c, d, e, f, g, h); }
++static u64 dsjq_entrylock(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h)
++{ return dsjq_log(1, "cellSpursJobQueueAttributeSetSubmitWithEntryLock", a, b, c, d, e, f, g, h); }
++static u64 dsjq_f5de(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h)
++{ return dsjq_log(2, "cellSpursJq_F5DE6363", a, b, c, d, e, f, g, h); }
++
++extern void ps3_hle_register(uint32_t nid, const char* name, void* handler);
++void cellSpursJq_register_ds(void)
++{
++    ps3_hle_register(0xF244E799u, "_cellSpursCreateJobQueue", (void*)dsjq_create);
++    ps3_hle_register(0x0F03F712u, "cellSpursJobQueueAttributeSetSubmitWithEntryLock", (void*)dsjq_entrylock);
++    ps3_hle_register(0xF5DE6363u, "cellSpursJq_F5DE6363", (void*)dsjq_f5de);
++}
++
++/* Dump the buffers the calls named (park debug). */
++void dsjq_dump(void)
++{
++    /* the whole command list, the descriptor pool and the queue, non-zero rows only */
++    { const u32 regions[3][2] = { { g_dsjq_args[0][6], 0x3B00 }, { g_dsjq_args[2][2], 0x2B00 }, { g_dsjq_args[0][3], 0x1000 } };
++      for (int g = 0; g < 3; g++) { u32 ea = regions[g][0]; if (!ea) continue;
++        fprintf(stderr, "[dsjq] region %08X (+%X):\n", ea, regions[g][1]);
++        for (u32 r = 0; r < regions[g][1]; r += 32) { int nz = 0;
++            for (int k = 0; k < 32; k += 4) nz |= vm_read32(ea + r + (u32)k) != 0;
++            if (!nz) continue;
++            fprintf(stderr, "[dsjq]  +%04X:", r);
++            for (int k = 0; k < 32; k += 4) fprintf(stderr, " %08X", vm_read32(ea + r + (u32)k));
++            fprintf(stderr, "\n"); } } }
++    /* who holds the port / queue pointers (ELF data and the first heap pages) */
++    { u32 port = g_dsjq_args[2][0], jq = g_dsjq_args[2][1];
++      for (u32 a = 0x10000; a < 0x02000000u; a += 4) {
++          u32 w = vm_read32(a);
++          if (w == port || w == jq) {
++              fprintf(stderr, "[dsjq] ref %s at %08X\n", w == port ? "port" : "jq", a);
++              /* and who points at that holder */
++              for (u32 b = 0x10000; b < 0x02000000u; b += 4)
++                  if (vm_read32(b) == (a & ~0xFu)) fprintf(stderr, "[dsjq]   holder %08X referenced at %08X\n", a & ~0xFu, b);
++          } } }
++    return;
++    for (int w = 0; w < 3; w++)
++        for (int i = 0; i < 8; i++) {
++            u32 ea = g_dsjq_args[w][i];
++            if (ea < 0x10000u || ea >= 0x40000000u) continue;
++            fprintf(stderr, "[dsjq] call %d arg %d -> %08X:\n", w, i, ea);
++            for (int r = 0; r < 0x200; r += 32) {
++                fprintf(stderr, "[dsjq]  +%03X:", r);
++                for (int k = 0; k < 32; k += 4) fprintf(stderr, " %08X", vm_read32(ea + (u32)(r + k)));
++                fprintf(stderr, "\n");
++            }
++        }
++}
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 99f5da2d..c257a677 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -4569,14 +4569,29 @@
+@@ -1010,6 +1010,66 @@ static u32 gcm_io2ea(u32 io)
+ /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
+ u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
+ 
++/* GCM_PARK_DBG=1: a ring of the last SPU PUTs (spu_dma.h records them), dumped
++ * around a self-JUMP park the walker gives up on: did an SPU ever write there? */
++int g_gcm_park_dbg = 0;
++__attribute__((constructor)) static void gcm_park_dbg_init(void) { const char* e = getenv("GCM_PARK_DBG"); g_gcm_park_dbg = (e && *e && *e != '0'); }
++#define PARK_DBG_N 8192
++static struct { u32 seq, ea, size, lsa, pc, img, ms; } s_pd[PARK_DBG_N];
++static volatile u32 s_pd_seq;
++void gcm_park_dbg_note_put(int img, u32 pc, u32 lsa, u32 ea, u32 size)
++{
++    extern unsigned long long ps3_ms_now(void);
++    u32 s = __atomic_fetch_add(&s_pd_seq, 1, __ATOMIC_RELAXED);
++    u32 k = s % PARK_DBG_N;
++    s_pd[k].ea = ea; s_pd[k].size = size; s_pd[k].lsa = lsa; s_pd[k].pc = pc;
++    s_pd[k].img = (u32)img; s_pd[k].ms = (u32)ps3_ms_now(); s_pd[k].seq = s + 1;
++}
++static void gcm_park_dbg_dump(u32 park_io, u32 put_io)
++{
++    if (g_gcm_park_dbg <= 0) return;
++    static int n = 0; if (n++ >= 4) return;
++    extern unsigned long long ps3_ms_now(void);
++    const u32 ea = gcm_io2ea(park_io), pea = gcm_io2ea(put_io);
++    fprintf(stderr, "[park-dbg] park io=%08X ea=%08X put io=%08X ea=%08X now=%u, PUTs within 4 KB / covering put:\n",
++            park_io, ea, put_io, pea, (unsigned)ps3_ms_now());
++    u32 last = s_pd_seq, shown = 0;
++    for (u32 i = (last > PARK_DBG_N ? last - PARK_DBG_N : 0); i < last; i++) {
++        u32 k = i % PARK_DBG_N;
++        if (s_pd[k].seq != i + 1) continue;
++        u32 lo = s_pd[k].ea, hi = lo + s_pd[k].size;
++        int near_park = hi + 0x1000 > ea && lo < ea + 0x1000;
++        int covers_put = pea && lo <= pea && hi >= pea;
++        if (!near_park && !covers_put) continue;
++        if (++shown > 200) break;
++        fprintf(stderr, "[park-dbg]  #%u t=%u img=%u pc=%05X lsa=%05X ea=%08X..%08X size=%u%s%s\n",
++                i + 1, s_pd[k].ms, s_pd[k].img, s_pd[k].pc, s_pd[k].lsa, lo, hi, s_pd[k].size,
++                (lo <= ea && hi > ea) ? "  <-- covers park" : "", covers_put ? "  <-- reaches put" : "");
++    }
++    /* the 64 words from the park on, as they are now */
++    for (int r = 0; r < 64; r += 8) {
++        fprintf(stderr, "[park-dbg]  +%03X:", r * 4);
++        for (int c = 0; c < 8; c++) fprintf(stderr, " %08X", vm_read32(ea + (u32)(r + c) * 4));
++        fprintf(stderr, "\n");
++    }
++    fprintf(stderr, "[park-dbg] %u PUTs recorded in all\n", last);
++    { extern void dsjq_dump(void); dsjq_dump(); }
++    /* every JUMP-shaped word from 64 KB before the park up to put, and where it points */
++    { u32 from = park_io > 0x10000 ? park_io - 0x10000 : 0; u32 nj = 0;
++      for (u32 io = from; io < put_io && nj < 400; io += 4) {
++          u32 e = gcm_io2ea(io); if (!e) continue;
++          u32 w = vm_read32(e);
++          if ((w & 0xE0000003u) == 0x20000000u || ((w & 3u) == 1u && w < 0x10000000u && w > 0x1000u)) {
++              u32 tgt = (w & 0xE0000003u) == 0x20000000u ? (w & 0x1FFFFFFCu) : (w & ~3u);
++              if (tgt < from || tgt > put_io + 0x10000) continue;
++              nj++;
++              fprintf(stderr, "[park-dbg] jmpword io=%08X w=%08X -> %08X (%+d)%s\n", io, w, tgt, (int)(tgt - io),
++                      tgt == io ? " SELF" : ""); } }
++      fprintf(stderr, "[park-dbg] words before put:");
++      for (int k = -16; k < 0; k++) { u32 e = gcm_io2ea(put_io + (u32)(k * 4)); fprintf(stderr, " %08X", e ? vm_read32(e) : 0); }
++      fprintf(stderr, "\n"); }
++}
++
+ /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
+  * recycle path teleports these when it resets a ring without a JUMP command. */
+ /* Milliseconds on a monotonic clock, for the runtime's own timeouts and rate
+@@ -1585,7 +1645,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+  * chain that led there rather than raw memory around it. */
+ #define GCM_TRACE_N 64
+ static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
+-static u32 s_cf_off[8], s_cf_w[8], s_cf_i;   /* last JUMP/CALL words, for GCM_CIRCLE_DUMP */
++static u32 s_cf_off[8], s_cf_w[8], s_cf_i;
++static u32 s_pdb_off[128], s_pdb_w[128], s_pdb_i;   /* GCM_PARK_DBG: longer branch history */   /* last JUMP/CALL words, for GCM_CIRCLE_DUMP */
+ static u32 s_tr_i = 0;
+ 
+ /* A branch we cannot take leaves the walker pointing at whatever it
+@@ -2518,8 +2579,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
+         s_tr_w[s_tr_i % GCM_TRACE_N] = w;
+         s_tr_i++;
+-        if (w && ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u)) {
+-            s_cf_off[s_cf_i % 8] = s_fifo_getoff; s_cf_w[s_cf_i % 8] = w; s_cf_i++; }
++        if (w && ((w & 0xE0000003u) == 0x20000000u || (w & 3u) == 1u || (w & 3u) == 2u) &&
++            !(s_cf_i && s_cf_off[(s_cf_i - 1) % 8] == s_fifo_getoff && s_cf_w[(s_cf_i - 1) % 8] == w)) {
++            s_cf_off[s_cf_i % 8] = s_fifo_getoff; s_cf_w[s_cf_i % 8] = w; s_cf_i++;
++            s_pdb_off[s_pdb_i % 128] = s_fifo_getoff; s_pdb_w[s_pdb_i % 128] = w; s_pdb_i++; }
+         /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
+          * walked -- a frame that is mostly NOPs is reserved space someone
+          * (an SPU job) was supposed to fill. */
+@@ -2696,6 +2759,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                                   * commands it just wrote. */
+                                  vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
+                           park_off = 0;
++                          gcm_park_dbg_dump(s_fifo_getoff, put);
++                          if (g_gcm_park_dbg > 0) {
++                              for (u32 t = 128; t >= 1; t--) { if (s_pdb_i < t) continue; u32 q = (s_pdb_i - t) % 128;
++                                  fprintf(stderr, "[park-dbg] branch %08X @ io %08X\n", s_pdb_w[q], s_pdb_off[q]); }
++                              u32 jf = s_pdb_off[(s_pdb_i - 2) % 128];
++                              for (int k = -48; k <= 0; k += 8) { fprintf(stderr, "[park-dbg] pre-jump %+04d io=%08X:", k * 4, jf + (u32)(k * 4));
++                                  for (int c = 0; c < 8; c++) { u32 e2 = gcm_io2ea(jf + (u32)((k + c) * 4)); fprintf(stderr, " %08X", e2 ? vm_read32(e2) : 0xDEADDEADu); }
++                                  fprintf(stderr, "\n"); } }
+                           gcm_fifo_dump_around(s_fifo_getoff);
+                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
+                       }
+@@ -4569,14 +4640,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -200,940 +408,86 @@
  }
  
  /* Return zcull info for a given index */
+diff --git a/libs/video/cellGcmSys.h b/libs/video/cellGcmSys.h
+index eab83e18..2b6cf449 100644
 --- a/libs/video/cellGcmSys.h
 +++ b/libs/video/cellGcmSys.h
-@@ -1,464 +1,464 @@
--/*
-- * ps3recomp - cellGcmSys HLE module
-- *
-- * RSX (Reality Synthesizer) graphics system interface.
-- * Manages initialization, display buffers, flip control, command buffer
-- * control, tile/zcull configuration, IO memory mapping, report/label
-- * areas, and address-to-offset translation for the GPU.
-- *
-- * Note: Full RSX command buffer processing (the NV47xx methods, fragment/
-- * vertex programs, texture setup, etc.) is a separate massive undertaking
-- * handled by the RSX command processor module, not this file.
-- */
--
--#ifndef PS3RECOMP_CELL_GCM_SYS_H
--#define PS3RECOMP_CELL_GCM_SYS_H
--
--#include "ps3emu/ps3types.h"
--#include "ps3emu/error_codes.h"
--
--#ifdef __cplusplus
--extern "C" {
--#endif
--
--/* ---------------------------------------------------------------------------
-- * Constants
-- * -----------------------------------------------------------------------*/
--
--/* Flip modes */
--#define CELL_GCM_DISPLAY_HSYNC          1
--#define CELL_GCM_DISPLAY_VSYNC          2
--
--/* Flip status */
--#define CELL_GCM_FLIP_STATUS_DONE       0
--#define CELL_GCM_FLIP_STATUS_WAITING    1
--
--/* Surface color formats */
--#define CELL_GCM_SURFACE_X1R5G5B5_Z1R5G5B5   1
--#define CELL_GCM_SURFACE_X1R5G5B5_O1R5G5B5   2
--#define CELL_GCM_SURFACE_R5G6B5               3
--#define CELL_GCM_SURFACE_X8R8G8B8_Z8R8G8B8   4
--#define CELL_GCM_SURFACE_X8R8G8B8             5
--#define CELL_GCM_SURFACE_A8R8G8B8             8
--#define CELL_GCM_SURFACE_B8                   9
--#define CELL_GCM_SURFACE_G8B8                 10
--#define CELL_GCM_SURFACE_F_W16Z16Y16X16       11
--#define CELL_GCM_SURFACE_F_W32Z32Y32X32       12
--#define CELL_GCM_SURFACE_F_X32                13
--#define CELL_GCM_SURFACE_X8B8G8R8_Z8B8G8R8   14
--#define CELL_GCM_SURFACE_X8B8G8R8_O8B8G8R8   15
--#define CELL_GCM_SURFACE_A8B8G8R8             16
--
--/* Depth buffer formats */
--#define CELL_GCM_SURFACE_Z16                  1
--#define CELL_GCM_SURFACE_Z24S8                2
--
--/* Max display buffers */
--#define CELL_GCM_MAX_DISPLAY_BUFFER_NUM 8
--
--/* Tile / Zcull limits */
--#define CELL_GCM_MAX_TILE_COUNT         15
--#define CELL_GCM_MAX_ZCULL_COUNT        8
--
--/* Report / label limits */
--#define CELL_GCM_MAX_REPORT_COUNT       65536   /* the 1 MB report area, 16 bytes each */
--#define CELL_GCM_MAX_LABEL_COUNT        256
--
--/* Report data size (timestamp u64 + value u32 + pad u32 = 16 bytes) */
--#define CELL_GCM_REPORT_DATA_SIZE       16
--
--/* Location */
--#define CELL_GCM_LOCATION_LOCAL         0  /* video memory */
--#define CELL_GCM_LOCATION_MAIN          1  /* main memory */
--
--/* IO mapping limits. libgcm has no small fixed slot count:
-- * cellGcmMapMainMemory fails when the IO address space is full. Killzone 3
-- * maps up to 38 separate 1 MB chunks at level load and keeps vertex buffers in
-- * them; with 16 slots the later calls failed and those draws read unmapped
-- * offsets. 512 slots (16 bytes each) is an assumed bound well above that;
-- * build with -DCELL_GCM_MAX_IO_MAPPINGS=N to change it. */
--#ifndef CELL_GCM_MAX_IO_MAPPINGS
--#define CELL_GCM_MAX_IO_MAPPINGS        512
--#endif
--#define CELL_GCM_IOMAP_FLAG_STRICT_ORDERING 2u
--
--/* Debug output levels */
--#define CELL_GCM_DEBUG_LEVEL0           0
--#define CELL_GCM_DEBUG_LEVEL1           1
--#define CELL_GCM_DEBUG_LEVEL2           2
--
--/* ---------------------------------------------------------------------------
-- * Structures
-- * -----------------------------------------------------------------------*/
--
--/* Command buffer control registers (mapped to RSX FIFO control area) */
--typedef struct CellGcmControl {
--    volatile u32 put;       /* write pointer (offset into cmd buffer) */
--    volatile u32 get;       /* read pointer (offset into cmd buffer) */
--    volatile u32 ref;       /* reference value (written by RSX on completion) */
--} CellGcmControl;
--
--/* GCM context data — the game reads/writes this to submit RSX commands.
-- * On PS3, gCellGcmCurrentContext points to one of these.
-- * All pointer fields are guest addresses (u32) in the recomp.
-- * Layout verified against compiled SDK inline code (Yakuza: Dead Souls
-- * EBOOT, command-write helper at 0xEBC0C8) and RPCS3's CellGcmContextData:
-- * begin/end/current/callback, with callback LAST (offset 0xC). The fields
-- * are big-endian in guest memory — byte-swap on host access. */
--typedef struct CellGcmContextData {
--    u32 begin;      /* start of command buffer (guest addr) */
--    u32 end;        /* end of command buffer (guest addr) */
--    u32 current;    /* current write position (guest addr) */
--    u32 callback;   /* overflow callback function OPD (guest addr) */
--} CellGcmContextData;
--
--/* Display buffer configuration */
--typedef struct CellGcmDisplayInfo {
--    u32 offset;         /* offset in local memory */
--    u32 pitch;          /* pitch in bytes */
--    u32 width;
--    u32 height;
--} CellGcmDisplayInfo;
--
--/* Offset table for address translation */
--typedef struct CellGcmOffsetTable {
--    u16* ioAddress;     /* main memory -> IO offset mapping */
--    u16* eaAddress;     /* IO offset -> main memory mapping */
--} CellGcmOffsetTable;
--
--/* GCM configuration returned by cellGcmInit */
--typedef struct CellGcmConfig {
--    u32 localAddress;       /* start of local (video) memory in guest space */
--    u32 ioAddress;          /* start of IO-mapped main memory */
--    u32 localSize;          /* size of local memory */
--    u32 ioSize;             /* size of IO-mapped region */
--    u32 memoryFrequency;    /* RSX memory clock */
--    u32 coreFrequency;      /* RSX core clock */
--} CellGcmConfig;
--
--/* Tile configuration */
--typedef struct CellGcmTileInfo {
--    u32 tile;           /* tile register value */
--    u32 limit;          /* tile limit address */
--    u32 pitch;          /* pitch in bytes */
--    u32 format;         /* compression format */
--    u32 offset;         /* base offset in local memory */
--    u32 size;           /* tile region size in bytes */
--    u32 base;           /* base address for compression */
--    u32 bank;           /* memory bank */
--    u8  bound;          /* 1 if bound to RSX, 0 if unbound */
--} CellGcmTileInfo;
--
--/* Zcull configuration */
--typedef struct CellGcmZcullInfo {
--    u32 offset;         /* offset in local memory */
--    u32 width;          /* width in pixels */
--    u32 height;         /* height in pixels */
--    u32 cullStart;      /* zcull start address */
--    u32 zFormat;        /* depth format */
--    u32 aaFormat;       /* anti-alias format */
--    u32 zcullDir;       /* direction */
--    u32 zcullFormat;    /* zcull format register */
--    u32 sFunc;          /* stencil function */
--    u32 sRef;           /* stencil reference */
--    u32 sMask;          /* stencil mask */
--    u8  bound;          /* 1 if bound to RSX, 0 if unbound */
--} CellGcmZcullInfo;
--
--/* Report data (16 bytes, matching RSX report format) */
--typedef struct CellGcmReportData {
--    u64 timestamp;      /* RSX timestamp */
--    u32 value;          /* report value */
--    u32 pad;            /* padding to 16 bytes */
--} CellGcmReportData;
--
--/* Notify data (same layout as report) */
--typedef struct CellGcmNotifyData {
--    u64 timestamp;
--    u64 zero;           /* always 0 on notification */
--} CellGcmNotifyData;
--
--/* Callback types */
--typedef void (*CellGcmFlipHandler)(u32 head);
--typedef void (*CellGcmVBlankHandler)(u32 head);
--typedef void (*CellGcmUserHandler)(u32 cause);
--typedef void (*CellGcmSecondVHandler)(u32 head);
--typedef s32  (*CellGcmContextCallback)(void* context, u32 count);
--typedef void (*CellGcmGraphicsHandler)(u32 val);
--typedef void (*CellGcmQueueHandler)(u32 head);
--
--/* ---------------------------------------------------------------------------
-- * Functions
-- * -----------------------------------------------------------------------*/
--
--/* Initialization */
--
--/* NID: 0xB2E761D4 */
--s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress);
--
--/* Reusable core of _cellGcmInitBody (NID 0x15BAE46B) — the function the SDK's
-- * cellGcmInit() macro actually calls, imported by virtually every PS3 game.
-- *
-- * It can't be a self-contained HLE function in this library because it must
-- * (a) allocate a guest CellGcmContextData and (b) write the game's
-- * context-out pointer in guest memory — both of which require the owning game
-- * project's vm. So the project's bridge supplies those as callbacks and this
-- * helper performs the proven, layout-correct setup:
-- *   - calls cellGcmInit(cmdSize, ioSize, ioAddress)
-- *   - allocates a 16-byte CellGcmContextData via `galloc`
-- *   - fills begin@+0, end@+4, current@+8, callback@+0xC (the layout verified in
-- *     the shipping Simpsons port; a wrong layout makes the game read `current`
-- *     as the callback OPD and stall) via `gwrite32` (which must byte-swap to BE)
-- *   - writes the context's guest address to *ctx_out_addr
-- * Returns the guest address of the new CellGcmContextData.
-- *
-- * Game bridge usage (gpr3=ctx_out, gpr4=cmdSize, gpr5=ioSize, gpr6=ioAddress):
-- *   ctx->gpr[3] = cellGcmSetupContext(gpr3, gpr4, gpr5, gpr6,
-- *                                     my_guest_alloc, my_vm_write32) ? 0 : err;
-- */
--typedef u32  (*CellGcmGuestAlloc)(u32 size, u32 align);
--typedef void (*CellGcmGuestWrite32)(u32 guest_addr, u32 value);
--u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress,
--                        CellGcmGuestAlloc galloc, CellGcmGuestWrite32 gwrite32);
--
--s32 cellGcmGetConfiguration(CellGcmConfig* config);
--
--/* Command buffer control */
--
--/* NID: 0x8572A8E0 */
--CellGcmControl* cellGcmGetControlRegister(void);
--
--/* Display / flip */
--
--/* NID: 0xDB23E867 */
--u32 cellGcmGetCurrentField(void);
--
--/* NID: 0xA53D12AE */
--void cellGcmSetFlipMode(u32 mode);
--
--/* NID: 0xC44D8F34 */
--void cellGcmSetWaitFlip(void);
--void cellGcmSetWaitFlipUnsafe(void);
--u32 cellGcmGetReport(u32 type, u32 index);
--
--/* NID: 0x51C9D62B */
--void cellGcmResetFlipStatus(void);
--
--/* NID: 0xE315A0B2 */
--u32 cellGcmGetFlipStatus(void);
--
--/* NID: 0xDC09357E */
--/* --- sys_rsx_* bridge (libs/video/sys_rsx.c) -----------------------------
-- * A firmware module links libgcm statically and reaches RSX through the lv2
-- * syscalls, so no cellGcm* import ever runs. These let the syscall layer drive
-- * the same state the HLE path sets up. */
--u32  cellGcm_syscall_bringup(u32 local_size);   /* -> RSX local memory base */
--u32  cellGcm_control_guest_addr(void);          /* put/get/ref triple EA */
--void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size);
--void cellGcm_syscall_iounmap(u32 io, u32 size);
--void cellGcm_syscall_set_fifo(u32 put, u32 get);
--/* Hand the display buffers the title has registered so far to the draw
-- * engine, for an engine that comes up after cellGcmSetDisplayBuffer ran. */
--void cellGcm_replay_display_buffers_to_engine(void);
--
--s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
--                            u32 width, u32 height);
--
--/* NID: 0xEAA52F23 */
--s32 cellGcmSetFlipCommand(u32 bufferId);
--
--/* NID: 0xD01B570F */
--s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelValue);
--
--/* NID: 0xA2478CA3 */
--s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId);
--
--/* NID: 0x1BFAB6EE */
--CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index);
--
--/* NID: 0x8BADE8BE */
--u32 cellGcmGetCurrentDisplayBufferId(void);
--
--/* NID: 0xD9B7653E */
--void cellGcmSetFlipHandler(CellGcmFlipHandler handler);
--
--/* NID: 0xA547ADDE */
--void cellGcmSetVBlankHandler(CellGcmVBlankHandler handler);
--
--/* Host-side ticks. Call from the game's host driver to fire any
-- * registered guest VBlank/Flip handlers via the g_ps3_guest_caller
-- * mechanism (see ps3emu/guest_call.h). Many games drive their
-- * title-screen state machine from the VBlank handler. */
--void cellGcmTickVBlank(void);
--void cellGcmTickFlip(void);
--
--/* NID: 0xF9BFCDA3 */
--void cellGcmSetSecondVHandler(CellGcmSecondVHandler handler);
--
--/* NID: 0x0B4B62D5 */
--void cellGcmSetUserHandler(CellGcmUserHandler handler);
--
--/* NID: 0x21AC3697 */
--u64 cellGcmGetLastFlipTime(void);
--
--/* Address translation / IO mapping */
--
--/* NID: 0x0E6B0DFF */
--s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table);
--
--/* NID: 0xDB769B32 */
--s32 cellGcmAddressToOffset(u32 address, u32* offset);
--
--/* NID: 0x2A6FBA9C */
--s32 cellGcmMapMainMemory(u32 ea, u32 size, u32* offset);
--
--/* NID: 0x5A41C10F */
--s32 cellGcmMapEaIoAddress(u32 ea, u32 io, u32 size);
--
--/* NID: 0x626E8518 */
--s32 cellGcmMapEaIoAddressWithFlags(u32 ea, u32 io, u32 size, u32 flags);
--
--/* NID: 0xDB23E867 (disambiguation by context) */
--s32 cellGcmUnmapEaIoAddress(u32 ea);
--
--/* NID: 0x3B9BD5BD */
--s32 cellGcmUnmapIoAddress(u32 io);
--
--/* NID: 0xC47D0812 */
--s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea);
--
--/* Label / report / timestamp */
--
--/* NID: 0xF80196C1 */
--u32* cellGcmGetLabelAddress(u8 index);
--
--/* NID: 0x8572ADE4 */
--CellGcmReportData* cellGcmGetReportDataAddress(u32 index);
--
--/* NID: 0x97FC4B73 */
--u64 cellGcmGetTimeStamp(u32 index);
--
--/* Tile / Zcull */
--
--/* NID: 0x0B4B62D5 */
--s32 cellGcmSetTile(u8 index, u8 location, u32 offset, u32 size,
--                   u32 pitch, u8 comp, u16 base, u8 bank);
--
--/* NID: 0x06EDEA25 */
--s32 cellGcmSetZcull(u8 index, u32 offset, u32 width, u32 height,
--                    u32 cullStart, u32 zFormat, u32 aaFormat,
--                    u32 zcullDir, u32 zcullFormat,
--                    u32 sFunc, u32 sRef, u32 sMask);
--
--/* NID: 0x2BB1F1E5 */
--s32 cellGcmBindTile(u8 index);
--
--/* NID: 0x1F61F9D3 */
--s32 cellGcmBindZcull(u8 index);
--
--/* NID: 0x75843042 */
--s32 cellGcmUnbindTile(u8 index);
--
--/* NID: 0xA093BE1C */
--s32 cellGcmUnbindZcull(u8 index);
--
--/* Misc */
--
--/* NID: 0x107BF789 */
--u32 cellGcmGetTiledPitchSize(u32 size);
--
--/* NID: 0xBC982946 */
--void cellGcmSetDebugOutputLevel(u32 level);
--
--/* --- Additional functions needed by Tokyo Jungle --- */
--
--/* Tile info (alternative to cellGcmSetTile) */
--s32 cellGcmSetTileInfo(u8 index, u8 location, u32 offset, u32 size,
--                       u32 pitch, u8 comp, u16 base, u8 bank);
--
--/* Notify data area (similar to report data) */
--void* cellGcmGetNotifyDataAddress(u32 index);
--
--/* Timestamp location query */
--/* location is CELL_GCM_LOCATION_LOCAL/_MAIN, as in the Report variants. */
--u64 cellGcmGetTimeStampLocation(u32 index, u32 location);
--
--/* Default FIFO size configuration */
--s32 cellGcmSetDefaultFifoSize(u32 size);
--
--/* Internal flip commands (called by game code directly) */
--s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId);
--s32 _cellGcmSetFlipCommandWithWaitLabel(void* ctx, u32 bufferId, u32 labelIndex, u32 labelValue);
--
--/* --- Additional functions (RPCS3 parity) --- */
--
--/* FIFO command buffer callback */
--s32 cellGcmCallback(void* context, u32 count);
--
--/* Map RSX local memory */
--s32 cellGcmMapLocalMemory(u32* address, u32* size);
--
--/* Shutdown RSX */
--void cellGcmTerminate(void);
--
--/* IO map size queries */
--u32 cellGcmGetMaxIoMapSize(void);
--s32 cellGcmReserveIoMapSize(u32 size);
--s32 cellGcmUnreserveIoMapSize(u32 size);
--
--/* VBlank counter */
--u32 cellGcmGetVBlankCount(void);
--
--/* Tile / Zcull info getters */
+@@ -410,7 +410,7 @@ s32 cellGcmUnreserveIoMapSize(u32 size);
+ u32 cellGcmGetVBlankCount(void);
+ 
+ /* Tile / Zcull info getters */
 -CellGcmTileInfo* cellGcmGetTileInfo(u8 index);
--CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
--
--/* Display info by index */
--CellGcmDisplayInfo* cellGcmGetDisplayInfo(u32 index);
--
--/* Default FIFO mode / command buffer */
--void cellGcmInitDefaultFifoMode(s32 mode);
--void cellGcmSetDefaultCommandBuffer(void);
--
--/* Debug dump (no-op) */
--void cellGcmDumpGraphicsError(void);
--
--/* Default word sizes */
--u32 cellGcmGetDefaultCommandWordSize(void);
--u32 cellGcmGetDefaultSegmentWordSize(void);
--
--/* Immediate flip */
--s32 cellGcmSetFlipImmediate(u32 bufferId);
--
--/* Flip status setter */
--void cellGcmSetFlipStatus(u32 status);
--
--/* Graphics / queue handler setters */
--void cellGcmSetGraphicsHandler(CellGcmGraphicsHandler handler);
--void cellGcmSetQueueHandler(CellGcmQueueHandler handler);
--
--/* Frequency / VBlank configuration */
--void cellGcmSetSecondVFrequency(u32 freq);
--void cellGcmSetVBlankFrequency(u32 freq);
--
--/* User command */
--void cellGcmSetUserCommand(u32 cmd);
--/* Host FIFO consumer: defer the retired command to ppu_gcm_pump. */
--void cellGcmQueueUserCommand(u32 cmd);
--
--/* Invalidate tile */
--s32 cellGcmSetInvalidateTile(u8 index);
--
--/* EA IO address remap (stub) */
--void cellGcmSortRemapEaIoAddress(void);
--
--/* Report data with location */
--CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location);
--u32 cellGcmGetReportDataLocation(u32 index, u32 location);
--
--
--#ifdef __cplusplus
--}
--#endif
--
--#endif /* PS3RECOMP_CELL_GCM_SYS_H */
-+/*
-+ * ps3recomp - cellGcmSys HLE module
-+ *
-+ * RSX (Reality Synthesizer) graphics system interface.
-+ * Manages initialization, display buffers, flip control, command buffer
-+ * control, tile/zcull configuration, IO memory mapping, report/label
-+ * areas, and address-to-offset translation for the GPU.
-+ *
-+ * Note: Full RSX command buffer processing (the NV47xx methods, fragment/
-+ * vertex programs, texture setup, etc.) is a separate massive undertaking
-+ * handled by the RSX command processor module, not this file.
-+ */
-+
-+#ifndef PS3RECOMP_CELL_GCM_SYS_H
-+#define PS3RECOMP_CELL_GCM_SYS_H
-+
-+#include "ps3emu/ps3types.h"
-+#include "ps3emu/error_codes.h"
-+
-+#ifdef __cplusplus
-+extern "C" {
-+#endif
-+
-+/* ---------------------------------------------------------------------------
-+ * Constants
-+ * -----------------------------------------------------------------------*/
-+
-+/* Flip modes */
-+#define CELL_GCM_DISPLAY_HSYNC          1
-+#define CELL_GCM_DISPLAY_VSYNC          2
-+
-+/* Flip status */
-+#define CELL_GCM_FLIP_STATUS_DONE       0
-+#define CELL_GCM_FLIP_STATUS_WAITING    1
-+
-+/* Surface color formats */
-+#define CELL_GCM_SURFACE_X1R5G5B5_Z1R5G5B5   1
-+#define CELL_GCM_SURFACE_X1R5G5B5_O1R5G5B5   2
-+#define CELL_GCM_SURFACE_R5G6B5               3
-+#define CELL_GCM_SURFACE_X8R8G8B8_Z8R8G8B8   4
-+#define CELL_GCM_SURFACE_X8R8G8B8             5
-+#define CELL_GCM_SURFACE_A8R8G8B8             8
-+#define CELL_GCM_SURFACE_B8                   9
-+#define CELL_GCM_SURFACE_G8B8                 10
-+#define CELL_GCM_SURFACE_F_W16Z16Y16X16       11
-+#define CELL_GCM_SURFACE_F_W32Z32Y32X32       12
-+#define CELL_GCM_SURFACE_F_X32                13
-+#define CELL_GCM_SURFACE_X8B8G8R8_Z8B8G8R8   14
-+#define CELL_GCM_SURFACE_X8B8G8R8_O8B8G8R8   15
-+#define CELL_GCM_SURFACE_A8B8G8R8             16
-+
-+/* Depth buffer formats */
-+#define CELL_GCM_SURFACE_Z16                  1
-+#define CELL_GCM_SURFACE_Z24S8                2
-+
-+/* Max display buffers */
-+#define CELL_GCM_MAX_DISPLAY_BUFFER_NUM 8
-+
-+/* Tile / Zcull limits */
-+#define CELL_GCM_MAX_TILE_COUNT         15
-+#define CELL_GCM_MAX_ZCULL_COUNT        8
-+
-+/* Report / label limits */
-+#define CELL_GCM_MAX_REPORT_COUNT       65536   /* the 1 MB report area, 16 bytes each */
-+#define CELL_GCM_MAX_LABEL_COUNT        256
-+
-+/* Report data size (timestamp u64 + value u32 + pad u32 = 16 bytes) */
-+#define CELL_GCM_REPORT_DATA_SIZE       16
-+
-+/* Location */
-+#define CELL_GCM_LOCATION_LOCAL         0  /* video memory */
-+#define CELL_GCM_LOCATION_MAIN          1  /* main memory */
-+
-+/* IO mapping limits. libgcm has no small fixed slot count:
-+ * cellGcmMapMainMemory fails when the IO address space is full. Killzone 3
-+ * maps up to 38 separate 1 MB chunks at level load and keeps vertex buffers in
-+ * them; with 16 slots the later calls failed and those draws read unmapped
-+ * offsets. 512 slots (16 bytes each) is an assumed bound well above that;
-+ * build with -DCELL_GCM_MAX_IO_MAPPINGS=N to change it. */
-+#ifndef CELL_GCM_MAX_IO_MAPPINGS
-+#define CELL_GCM_MAX_IO_MAPPINGS        512
-+#endif
-+#define CELL_GCM_IOMAP_FLAG_STRICT_ORDERING 2u
-+
-+/* Debug output levels */
-+#define CELL_GCM_DEBUG_LEVEL0           0
-+#define CELL_GCM_DEBUG_LEVEL1           1
-+#define CELL_GCM_DEBUG_LEVEL2           2
-+
-+/* ---------------------------------------------------------------------------
-+ * Structures
-+ * -----------------------------------------------------------------------*/
-+
-+/* Command buffer control registers (mapped to RSX FIFO control area) */
-+typedef struct CellGcmControl {
-+    volatile u32 put;       /* write pointer (offset into cmd buffer) */
-+    volatile u32 get;       /* read pointer (offset into cmd buffer) */
-+    volatile u32 ref;       /* reference value (written by RSX on completion) */
-+} CellGcmControl;
-+
-+/* GCM context data — the game reads/writes this to submit RSX commands.
-+ * On PS3, gCellGcmCurrentContext points to one of these.
-+ * All pointer fields are guest addresses (u32) in the recomp.
-+ * Layout verified against compiled SDK inline code (Yakuza: Dead Souls
-+ * EBOOT, command-write helper at 0xEBC0C8) and RPCS3's CellGcmContextData:
-+ * begin/end/current/callback, with callback LAST (offset 0xC). The fields
-+ * are big-endian in guest memory — byte-swap on host access. */
-+typedef struct CellGcmContextData {
-+    u32 begin;      /* start of command buffer (guest addr) */
-+    u32 end;        /* end of command buffer (guest addr) */
-+    u32 current;    /* current write position (guest addr) */
-+    u32 callback;   /* overflow callback function OPD (guest addr) */
-+} CellGcmContextData;
-+
-+/* Display buffer configuration */
-+typedef struct CellGcmDisplayInfo {
-+    u32 offset;         /* offset in local memory */
-+    u32 pitch;          /* pitch in bytes */
-+    u32 width;
-+    u32 height;
-+} CellGcmDisplayInfo;
-+
-+/* Offset table for address translation */
-+typedef struct CellGcmOffsetTable {
-+    u16* ioAddress;     /* main memory -> IO offset mapping */
-+    u16* eaAddress;     /* IO offset -> main memory mapping */
-+} CellGcmOffsetTable;
-+
-+/* GCM configuration returned by cellGcmInit */
-+typedef struct CellGcmConfig {
-+    u32 localAddress;       /* start of local (video) memory in guest space */
-+    u32 ioAddress;          /* start of IO-mapped main memory */
-+    u32 localSize;          /* size of local memory */
-+    u32 ioSize;             /* size of IO-mapped region */
-+    u32 memoryFrequency;    /* RSX memory clock */
-+    u32 coreFrequency;      /* RSX core clock */
-+} CellGcmConfig;
-+
-+/* Tile configuration */
-+typedef struct CellGcmTileInfo {
-+    u32 tile;           /* tile register value */
-+    u32 limit;          /* tile limit address */
-+    u32 pitch;          /* pitch in bytes */
-+    u32 format;         /* compression format */
-+    u32 offset;         /* base offset in local memory */
-+    u32 size;           /* tile region size in bytes */
-+    u32 base;           /* base address for compression */
-+    u32 bank;           /* memory bank */
-+    u8  bound;          /* 1 if bound to RSX, 0 if unbound */
-+} CellGcmTileInfo;
-+
-+/* Zcull configuration */
-+typedef struct CellGcmZcullInfo {
-+    u32 offset;         /* offset in local memory */
-+    u32 width;          /* width in pixels */
-+    u32 height;         /* height in pixels */
-+    u32 cullStart;      /* zcull start address */
-+    u32 zFormat;        /* depth format */
-+    u32 aaFormat;       /* anti-alias format */
-+    u32 zcullDir;       /* direction */
-+    u32 zcullFormat;    /* zcull format register */
-+    u32 sFunc;          /* stencil function */
-+    u32 sRef;           /* stencil reference */
-+    u32 sMask;          /* stencil mask */
-+    u8  bound;          /* 1 if bound to RSX, 0 if unbound */
-+} CellGcmZcullInfo;
-+
-+/* Report data (16 bytes, matching RSX report format) */
-+typedef struct CellGcmReportData {
-+    u64 timestamp;      /* RSX timestamp */
-+    u32 value;          /* report value */
-+    u32 pad;            /* padding to 16 bytes */
-+} CellGcmReportData;
-+
-+/* Notify data (same layout as report) */
-+typedef struct CellGcmNotifyData {
-+    u64 timestamp;
-+    u64 zero;           /* always 0 on notification */
-+} CellGcmNotifyData;
-+
-+/* Callback types */
-+typedef void (*CellGcmFlipHandler)(u32 head);
-+typedef void (*CellGcmVBlankHandler)(u32 head);
-+typedef void (*CellGcmUserHandler)(u32 cause);
-+typedef void (*CellGcmSecondVHandler)(u32 head);
-+typedef s32  (*CellGcmContextCallback)(void* context, u32 count);
-+typedef void (*CellGcmGraphicsHandler)(u32 val);
-+typedef void (*CellGcmQueueHandler)(u32 head);
-+
-+/* ---------------------------------------------------------------------------
-+ * Functions
-+ * -----------------------------------------------------------------------*/
-+
-+/* Initialization */
-+
-+/* NID: 0xB2E761D4 */
-+s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress);
-+
-+/* Reusable core of _cellGcmInitBody (NID 0x15BAE46B) — the function the SDK's
-+ * cellGcmInit() macro actually calls, imported by virtually every PS3 game.
-+ *
-+ * It can't be a self-contained HLE function in this library because it must
-+ * (a) allocate a guest CellGcmContextData and (b) write the game's
-+ * context-out pointer in guest memory — both of which require the owning game
-+ * project's vm. So the project's bridge supplies those as callbacks and this
-+ * helper performs the proven, layout-correct setup:
-+ *   - calls cellGcmInit(cmdSize, ioSize, ioAddress)
-+ *   - allocates a 16-byte CellGcmContextData via `galloc`
-+ *   - fills begin@+0, end@+4, current@+8, callback@+0xC (the layout verified in
-+ *     the shipping Simpsons port; a wrong layout makes the game read `current`
-+ *     as the callback OPD and stall) via `gwrite32` (which must byte-swap to BE)
-+ *   - writes the context's guest address to *ctx_out_addr
-+ * Returns the guest address of the new CellGcmContextData.
-+ *
-+ * Game bridge usage (gpr3=ctx_out, gpr4=cmdSize, gpr5=ioSize, gpr6=ioAddress):
-+ *   ctx->gpr[3] = cellGcmSetupContext(gpr3, gpr4, gpr5, gpr6,
-+ *                                     my_guest_alloc, my_vm_write32) ? 0 : err;
-+ */
-+typedef u32  (*CellGcmGuestAlloc)(u32 size, u32 align);
-+typedef void (*CellGcmGuestWrite32)(u32 guest_addr, u32 value);
-+u32 cellGcmSetupContext(u32 ctx_out_addr, u32 cmdSize, u32 ioSize, u32 ioAddress,
-+                        CellGcmGuestAlloc galloc, CellGcmGuestWrite32 gwrite32);
-+
-+s32 cellGcmGetConfiguration(CellGcmConfig* config);
-+
-+/* Command buffer control */
-+
-+/* NID: 0x8572A8E0 */
-+CellGcmControl* cellGcmGetControlRegister(void);
-+
-+/* Display / flip */
-+
-+/* NID: 0xDB23E867 */
-+u32 cellGcmGetCurrentField(void);
-+
-+/* NID: 0xA53D12AE */
-+void cellGcmSetFlipMode(u32 mode);
-+
-+/* NID: 0xC44D8F34 */
-+void cellGcmSetWaitFlip(void);
-+void cellGcmSetWaitFlipUnsafe(void);
-+u32 cellGcmGetReport(u32 type, u32 index);
-+
-+/* NID: 0x51C9D62B */
-+void cellGcmResetFlipStatus(void);
-+
-+/* NID: 0xE315A0B2 */
-+u32 cellGcmGetFlipStatus(void);
-+
-+/* NID: 0xDC09357E */
-+/* --- sys_rsx_* bridge (libs/video/sys_rsx.c) -----------------------------
-+ * A firmware module links libgcm statically and reaches RSX through the lv2
-+ * syscalls, so no cellGcm* import ever runs. These let the syscall layer drive
-+ * the same state the HLE path sets up. */
-+u32  cellGcm_syscall_bringup(u32 local_size);   /* -> RSX local memory base */
-+u32  cellGcm_control_guest_addr(void);          /* put/get/ref triple EA */
-+void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size);
-+void cellGcm_syscall_iounmap(u32 io, u32 size);
-+void cellGcm_syscall_set_fifo(u32 put, u32 get);
-+/* Hand the display buffers the title has registered so far to the draw
-+ * engine, for an engine that comes up after cellGcmSetDisplayBuffer ran. */
-+void cellGcm_replay_display_buffers_to_engine(void);
-+
-+s32 cellGcmSetDisplayBuffer(u32 bufferId, u32 offset, u32 pitch,
-+                            u32 width, u32 height);
-+
-+/* NID: 0xEAA52F23 */
-+s32 cellGcmSetFlipCommand(u32 bufferId);
-+
-+/* NID: 0xD01B570F */
-+s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelValue);
-+
-+/* NID: 0xA2478CA3 */
-+s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId);
-+
-+/* NID: 0x1BFAB6EE */
-+CellGcmDisplayInfo* cellGcmGetDisplayBufferByFlipIndex(u32 index);
-+
-+/* NID: 0x8BADE8BE */
-+u32 cellGcmGetCurrentDisplayBufferId(void);
-+
-+/* NID: 0xD9B7653E */
-+void cellGcmSetFlipHandler(CellGcmFlipHandler handler);
-+
-+/* NID: 0xA547ADDE */
-+void cellGcmSetVBlankHandler(CellGcmVBlankHandler handler);
-+
-+/* Host-side ticks. Call from the game's host driver to fire any
-+ * registered guest VBlank/Flip handlers via the g_ps3_guest_caller
-+ * mechanism (see ps3emu/guest_call.h). Many games drive their
-+ * title-screen state machine from the VBlank handler. */
-+void cellGcmTickVBlank(void);
-+void cellGcmTickFlip(void);
-+
-+/* NID: 0xF9BFCDA3 */
-+void cellGcmSetSecondVHandler(CellGcmSecondVHandler handler);
-+
-+/* NID: 0x0B4B62D5 */
-+void cellGcmSetUserHandler(CellGcmUserHandler handler);
-+
-+/* NID: 0x21AC3697 */
-+u64 cellGcmGetLastFlipTime(void);
-+
-+/* Address translation / IO mapping */
-+
-+/* NID: 0x0E6B0DFF */
-+s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table);
-+
-+/* NID: 0xDB769B32 */
-+s32 cellGcmAddressToOffset(u32 address, u32* offset);
-+
-+/* NID: 0x2A6FBA9C */
-+s32 cellGcmMapMainMemory(u32 ea, u32 size, u32* offset);
-+
-+/* NID: 0x5A41C10F */
-+s32 cellGcmMapEaIoAddress(u32 ea, u32 io, u32 size);
-+
-+/* NID: 0x626E8518 */
-+s32 cellGcmMapEaIoAddressWithFlags(u32 ea, u32 io, u32 size, u32 flags);
-+
-+/* NID: 0xDB23E867 (disambiguation by context) */
-+s32 cellGcmUnmapEaIoAddress(u32 ea);
-+
-+/* NID: 0x3B9BD5BD */
-+s32 cellGcmUnmapIoAddress(u32 io);
-+
-+/* NID: 0xC47D0812 */
-+s32 cellGcmIoOffsetToAddress(u32 ioOffset, u32* ea);
-+
-+/* Label / report / timestamp */
-+
-+/* NID: 0xF80196C1 */
-+u32* cellGcmGetLabelAddress(u8 index);
-+
-+/* NID: 0x8572ADE4 */
-+CellGcmReportData* cellGcmGetReportDataAddress(u32 index);
-+
-+/* NID: 0x97FC4B73 */
-+u64 cellGcmGetTimeStamp(u32 index);
-+
-+/* Tile / Zcull */
-+
-+/* NID: 0x0B4B62D5 */
-+s32 cellGcmSetTile(u8 index, u8 location, u32 offset, u32 size,
-+                   u32 pitch, u8 comp, u16 base, u8 bank);
-+
-+/* NID: 0x06EDEA25 */
-+s32 cellGcmSetZcull(u8 index, u32 offset, u32 width, u32 height,
-+                    u32 cullStart, u32 zFormat, u32 aaFormat,
-+                    u32 zcullDir, u32 zcullFormat,
-+                    u32 sFunc, u32 sRef, u32 sMask);
-+
-+/* NID: 0x2BB1F1E5 */
-+s32 cellGcmBindTile(u8 index);
-+
-+/* NID: 0x1F61F9D3 */
-+s32 cellGcmBindZcull(u8 index);
-+
-+/* NID: 0x75843042 */
-+s32 cellGcmUnbindTile(u8 index);
-+
-+/* NID: 0xA093BE1C */
-+s32 cellGcmUnbindZcull(u8 index);
-+
-+/* Misc */
-+
-+/* NID: 0x107BF789 */
-+u32 cellGcmGetTiledPitchSize(u32 size);
-+
-+/* NID: 0xBC982946 */
-+void cellGcmSetDebugOutputLevel(u32 level);
-+
-+/* --- Additional functions needed by Tokyo Jungle --- */
-+
-+/* Tile info (alternative to cellGcmSetTile) */
-+s32 cellGcmSetTileInfo(u8 index, u8 location, u32 offset, u32 size,
-+                       u32 pitch, u8 comp, u16 base, u8 bank);
-+
-+/* Notify data area (similar to report data) */
-+void* cellGcmGetNotifyDataAddress(u32 index);
-+
-+/* Timestamp location query */
-+/* location is CELL_GCM_LOCATION_LOCAL/_MAIN, as in the Report variants. */
-+u64 cellGcmGetTimeStampLocation(u32 index, u32 location);
-+
-+/* Default FIFO size configuration */
-+s32 cellGcmSetDefaultFifoSize(u32 size);
-+
-+/* Internal flip commands (called by game code directly) */
-+s32 _cellGcmSetFlipCommand(void* ctx, u32 bufferId);
-+s32 _cellGcmSetFlipCommandWithWaitLabel(void* ctx, u32 bufferId, u32 labelIndex, u32 labelValue);
-+
-+/* --- Additional functions (RPCS3 parity) --- */
-+
-+/* FIFO command buffer callback */
-+s32 cellGcmCallback(void* context, u32 count);
-+
-+/* Map RSX local memory */
-+s32 cellGcmMapLocalMemory(u32* address, u32* size);
-+
-+/* Shutdown RSX */
-+void cellGcmTerminate(void);
-+
-+/* IO map size queries */
-+u32 cellGcmGetMaxIoMapSize(void);
-+s32 cellGcmReserveIoMapSize(u32 size);
-+s32 cellGcmUnreserveIoMapSize(u32 size);
-+
-+/* VBlank counter */
-+u32 cellGcmGetVBlankCount(void);
-+
-+/* Tile / Zcull info getters */
 +u32 cellGcmGetTileInfo(void);   /* guest EA of the packed tile table */
-+CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
-+
-+/* Display info by index */
-+CellGcmDisplayInfo* cellGcmGetDisplayInfo(u32 index);
-+
-+/* Default FIFO mode / command buffer */
-+void cellGcmInitDefaultFifoMode(s32 mode);
-+void cellGcmSetDefaultCommandBuffer(void);
-+
-+/* Debug dump (no-op) */
-+void cellGcmDumpGraphicsError(void);
-+
-+/* Default word sizes */
-+u32 cellGcmGetDefaultCommandWordSize(void);
-+u32 cellGcmGetDefaultSegmentWordSize(void);
-+
-+/* Immediate flip */
-+s32 cellGcmSetFlipImmediate(u32 bufferId);
-+
-+/* Flip status setter */
-+void cellGcmSetFlipStatus(u32 status);
-+
-+/* Graphics / queue handler setters */
-+void cellGcmSetGraphicsHandler(CellGcmGraphicsHandler handler);
-+void cellGcmSetQueueHandler(CellGcmQueueHandler handler);
-+
-+/* Frequency / VBlank configuration */
-+void cellGcmSetSecondVFrequency(u32 freq);
-+void cellGcmSetVBlankFrequency(u32 freq);
-+
-+/* User command */
-+void cellGcmSetUserCommand(u32 cmd);
-+/* Host FIFO consumer: defer the retired command to ppu_gcm_pump. */
-+void cellGcmQueueUserCommand(u32 cmd);
-+
-+/* Invalidate tile */
-+s32 cellGcmSetInvalidateTile(u8 index);
-+
-+/* EA IO address remap (stub) */
-+void cellGcmSortRemapEaIoAddress(void);
-+
-+/* Report data with location */
-+CellGcmReportData* cellGcmGetReportDataAddressLocation(u32 index, u32 location);
-+u32 cellGcmGetReportDataLocation(u32 index, u32 location);
-+
-+
-+#ifdef __cplusplus
-+}
-+#endif
-+
-+#endif /* PS3RECOMP_CELL_GCM_SYS_H */
+ CellGcmZcullInfo* cellGcmGetZcullInfo(u8 index);
+ 
+ /* Display info by index */
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index c78fbe52..f787cf55 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -871,9 +871,11 @@ extern "C" void ppu_hle_register_all(void) __attribute__((weak));
+ extern "C" void ppu_hle_register_all(void) {}
+ #endif
+ 
++extern "C" void cellSpursJq_register_ds(void);
+ extern "C" void ppu_hle_init(void)
+ {
+     ppu_hle_register_all();
++    cellSpursJq_register_ds();
+ 
+     /* The generated registration unit is per-game and easy to leave out: the
+      * weak stub above means a build without it links and starts, then fails
+diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
+index e8928cd7..d91fc9aa 100644
+--- a/runtime/ppu/tests/boot_main.cpp
++++ b/runtime/ppu/tests/boot_main.cpp
+@@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
+ extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_d3d12_backend_present(void);
+ extern "C" int  rsx_d3d12_backend_pump_messages(void);
+-#  define rsx_backend_init    rsx_d3d12_backend_init
+-#  define rsx_backend_present rsx_d3d12_backend_present
+-#  define rsx_backend_pump    rsx_d3d12_backend_pump_messages
++/* PS3_RSX_NULL=1 (without RSX_LIVE_DRAW): the Win32 null backend -- a GDI window cleared to the RSX clear
++ * colour, no D3D12 device at all (its end_frame presents; there is no separate present call). For boot
++ * bring-up on a PC whose PSU trips on GPU load steps; it shows boot progress in the log, not the picture. */
++extern "C" int  rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
++static void rsx_null_backend_present(void) {}
++extern "C" int  rsx_null_backend_pump_messages(void);
++static int rsx_use_null(void)
++{ static int v = -1; if (v < 0) { const char* e = getenv("PS3_RSX_NULL"); v = e && e[0] == '1'; } return v; }
++static int  rsx_backend_init(uint32_t w, uint32_t h, const char* t)
++{ return rsx_use_null() ? rsx_null_backend_init(w, h, t) : rsx_d3d12_backend_init(w, h, t); }
++static void rsx_backend_present(void)
++{ if (rsx_use_null()) rsx_null_backend_present(); else rsx_d3d12_backend_present(); }
++static int  rsx_backend_pump(void)
++{ return rsx_use_null() ? rsx_null_backend_pump_messages() : rsx_d3d12_backend_pump_messages(); }
+ #elif defined(__APPLE__)
+ extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
+ extern "C" void rsx_metal_backend_present(void);
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index b2cb61eb..1db279ba 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
-@@ -2642,6 +2642,44 @@
+@@ -1139,6 +1139,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+               if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
+                   spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
++            { extern int g_gcm_park_dbg; extern void gcm_park_dbg_note_put(int, uint32_t, uint32_t, uint32_t, uint32_t);
++              if (g_gcm_park_dbg > 0) gcm_park_dbg_note_put(ctx->image_id, (uint32_t)ctx->pc & 0x3FFFFu, lsa | 0x100000u, ea & ~127u, 128); }
+             /* A committing PUTLLC is a line write like any other, so every
+              * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
+              * Silent, this is the same lost update the PPU half was added to
+@@ -1191,6 +1193,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+           if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
+               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
+         memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
++        { extern int g_gcm_park_dbg; extern void gcm_park_dbg_note_put(int, uint32_t, uint32_t, uint32_t, uint32_t);
++              if (g_gcm_park_dbg > 0) gcm_park_dbg_note_put(ctx->image_id, (uint32_t)ctx->pc & 0x3FFFFu, lsa | 0x200000u, ea & ~127u, 128); }
+         /* Unconditional, so it invalidates EVERY reservation on the line --
+          * this SPU's included, which is why the notify runs before the
+          * bookkeeping below rather than after it. A peer left holding a
+@@ -2642,6 +2646,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -1178,7 +532,7 @@
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3660,11 @@
+@@ -3622,6 +3664,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -1190,7 +544,7 @@
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3768,35 @@
+@@ -3725,6 +3772,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -1226,50 +580,31 @@
                spu_interp_run(ctx, p);
                return;
            } }
---- a/libs/misc/cellAvconfExt.c
-+++ b/libs/misc/cellAvconfExt.c
-@@ -32,10 +32,25 @@
-  * API implementations
-  * -----------------------------------------------------------------------*/
- 
-+/* PS3_AUDIO_STEREO=1: report LPCM stereo only. The host downmixes to stereo at the very end
-+ * anyway, so a title that mixes 5.1/7.1 (Dark Souls' FMOD opens an 8-channel port) does all
-+ * that SPU mixing for nothing; another port measured its audio SPU thread at less than half
-+ * after switching back to stereo. Off by default: YDKJ's FMOD failed its init probe on stereo. */
-+static int avconf_stereo_only(void)
-+{
-+    static int on = -1;
-+    if (on < 0) { const char* e = getenv("PS3_AUDIO_STEREO"); on = (e && e[0] == '1') ? 1 : 0;
-+                  if (on) printf("[cellAvconfExt] PS3_AUDIO_STEREO=1: reporting stereo output only\n"); }
-+    return on;
-+}
-+
- s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
- {
-     (void)audioOut;
-     (void)option;
-+    if (avconf_stereo_only())
-+        return (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM && (fs & CELL_AUDIO_OUT_FS_48KHZ))
-+               ? CELL_AUDIO_OUT_CHNUM_2 : 0;
- 
-     /* Report the SAME capability set a real PS3/RPCS3 reports, not just stereo.
-      * Golden trace (RPCS3.log, real YDKJ boot) shows:
-@@ -64,7 +79,8 @@
- 
-     if (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM &&
-         (fs & CELL_AUDIO_OUT_FS_48KHZ) &&
--        (ch == CELL_AUDIO_OUT_CHNUM_2 || ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))
-+        (ch == CELL_AUDIO_OUT_CHNUM_2 ||
-+         (!avconf_stereo_only() && (ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))))
-         return 1; /* available */
- 
-     return 0;
-@@ -92,7 +108,7 @@
-      * self-inconsistent, and middleware (FMOD) validates these against each other. */
-     info->portType = 0; /* HDMI */
-     info->state = 2;    /* connected */
--    info->availableModeCount = 3;
-+    info->availableModeCount = avconf_stereo_only() ? 1 : 3;
-     info->availableModes[0].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
-     info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
-     info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 3b291330..bbc469d8 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -721,14 +721,21 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                        || (((lsa ^ (uint32_t)ea) & 15) != 0)
+                        || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
+           if (malformed) {
+-              static int _n = 0;
+-              if (PS3_LOG_FIRST(_n, 8))
++              /* A size-0 transfer is a legal no-op on the MFC (split-transfer tails
++               * produce them all the time); keep its cap from hiding real rejects. */
++              static int _n = 0, _nz = 0;
++              if (size ? PS3_LOG_FIRST(_nz, 64) : PS3_LOG_FIRST(_n, 4))
+                   fprintf(stderr, "[mfc] REJECTED malformed transfer: img=%d pc=0x%05X"
+                                   " cmd=0x%X lsa=0x%05X ea=0x%08X size=%u\n",
+                           spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cmd,
+                           lsa, (uint32_t)ea, size);
+               return 0;
+           } } }
++    /* GCM_PARK_DBG: remember recent SPU PUTs so a FIFO park the walker gives up
++     * on can say which SPU writes landed around it (cellGcmSys.c). */
++    { extern int g_gcm_park_dbg; extern void gcm_park_dbg_note_put(int, uint32_t, uint32_t, uint32_t, uint32_t);
++      if (g_gcm_park_dbg > 0 && (cmd & 0x20) && !(cmd & 0x40))
++          gcm_park_dbg_note_put(spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, lsa, (uint32_t)ea, size); }
+     /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
+     if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
+     /* Validate size */

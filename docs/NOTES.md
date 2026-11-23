@@ -89,3 +89,33 @@ Metal) or the 3070 PC.
     blocks 59% -> 56% (GPU-free, title screen) -- not the whole story yet. Unverified with the 0x1F350 entry.
   - Next: rebuild (overlay DB already regenerated), measure on the Mac/3070 PC; if blocks stay silent, look at
     the mixer task's WAIT_SIGNAL latency (a 5.3 ms block needs the SPU task woken on time) before more overlays.
+- 2026-11-23, first Mac (M2 Pro, Metal) bring-up: mac/setup.sh end to end (setup fixes: the CRLF runtime patch now
+  retried with CRs stripped; the venv check imports cryptography's cipher module, miniconda's python3.13 cannot load
+  it -- the venv is python.org 3.12). Build ~6 min. Metal picture works: logos, title, PSN notice, "Start game in
+  Offline Mode", NEW GAME, Brightness, Options -- PAD_SCRIPT "45:0x8,52:0x4000,58:0x4000,64:0x8,72:0x8,80:0x4000"
+  (START on the title again after the offline OK). Frames: PS3RECOMP_METAL_FRAME_DUMP=<file.ppm> (one file,
+  rewritten every 120 flips; snapshot it from a loop).
+  - **Blocker: confirming Options (loading character creation) hangs.** Chain: HighGraphics (func_00C3B810)
+    usleep-polls an RSX label; the RSX is parked on a self-JUMP; SpursTaskCommandDispatcher (img 2) is idle. The
+    parks are **Edge Geometry holes**: 128-byte-aligned blocks pre-filled with a self-JUMP, the stream JUMPs into
+    them, and an Edge job is meant to write the draw and patch the jump. No SPU PUT or atomic ever touches them
+    (GCM_PARK_DBG=1 below). The jobs never run because the game's **"EdgeGeometry_JobQueue" is never created**:
+    `_cellSpursCreateJobQueue` (0xF244E799), `cellSpursJobQueueAttributeSetSubmitWithEntryLock` (0x0F03F712) and
+    `cellSpursJobQueuePortInitializeWithDescriptorBuffer` (0xF5DE6363, args fit exactly) were unresolved.
+    - Setup: func_00C6DC98 -> Create(2, sdk 0x330000, spurs 0x01B1F800, jq 0x17A69A80 [0x1000 B], attr,
+      "EdgeGeometry_JobQueue", list 0x17A6AB00, 0x660); PortInit(port 0x183FF100, jq, descBuf 0x17A6E680, 0x100,
+      43, 0). Context struct at 0x01ADBC20 = {jq, port, ...}, used by func_00242860/243568/2445B0/2463B8/247658.
+    - Those PPU functions do not push themselves: they queue command **0x2B** (32 B) to the dispatcher (same ring
+      as HighGraphics, +0x80 = write ptr). The dispatcher's 0x2B handler (SPU 0xD348, jump table at LS 0x55DC)
+      builds a job descriptor at LS 0x2BD80 and keeps its pointer at LS 0x15BE0; the SPU-side push then reads the
+      queue header (a 240 B GET at 0x17A69A10, pc 0x9AA8) and, the queue being all zero, never pushes.
+    - To do: a real job queue. RPCS3 has none (LLE of the firmware's libspurs_jq), so the CellSpursJobQueue /
+      Port layout must be reverse-engineered from the dispatcher's SPU push code, then Create/PortInit must lay it
+      out and a consumer must run each pushed descriptor through spu_workload_dispatch_job (jm2 staging, as job
+      chains do). The Edge job binary is likely not an ELF (SPU_DUMP_MISS + tools/lift_spurs_jobs.py, or the SPU
+      interpreter).
+    - Debug aids added (darksouls-runtime.patch): GCM_PARK_DBG=1 (history of SPU PUTs and atomic line writes,
+      dumped with the walker's last 128 branches, the words before the jump into the park, every JUMP word from the
+      park to put, and the job queue buffers, when a park is given up); size-0 MFC rejects no longer use up the
+      reject log's cap (they are legal no-ops: split-transfer tails); the three job queue NIDs are registered
+      (logging, return 0 -- same result as before).
