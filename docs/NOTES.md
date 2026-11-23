@@ -36,8 +36,11 @@ Git-bash rewrites arguments that start with `/` into Windows paths: pass disc pa
 
 ## Power (7950X3D + 4090 PC)
 That PC hard-shuts on GPU burst/idle cycling; Spider-Man cut it three times at launch on 2026-11-15, the last
-within the first second even with `LD_GPU_WARM=2`. **No Dark Souls run on that PC** until the user says so.
-Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target anyway).
+within the first second even with `LD_GPU_WARM=2`. On 2026-11-22 Dark Souls ran there 11 times without a cut
+(5 GPU runs with `LD_GPU_WARM=2` + guard, 6 GPU-free), then the **12th, a GPU-free `run_null.sh` launch right
+after a 12-job build, cut the power** (build done 22:42:05, log stops 22:42:14, reboot 22:43:45). A GPU-free run
+does NOT protect that PC: the launch's CPU load step is enough. Runs go to the MacBook Pro (M2 Pro, macOS,
+Metal) or the 3070 PC.
 
 ## Log
 - 2026-11-22: scoped, extracted (multi-extent fix), lifted PPU (81,594 funcs, 0 unhandled) and 30 SPU ELFs,
@@ -65,3 +68,24 @@ Runs go to the MacBook Pro (M2 Pro, macOS, Metal backend — the main target any
     - `PAD_SCRIPT=<s>:<mask>,...` (START 0x8, CROSS 0x4000) presses reach the pad; whether START opens the main menu
       can't be read from the log (same 13,254 reads / 837 MB with and without presses, one 1280x720 target per
       frame). Needs the picture.
+- 2026-11-22, GPU runs (tools/run_dev.sh, LD_GPU_WARM=2 + power guard, user's OK): the real renderer works.
+  LD_FRAME_DUMP frames show the autosave notice, Bandai Namco / FromSoftware / Havok logos, the DARK SOULS title
+  with PRESS START BUTTON, the PSN box -> "Start game in Offline Mode", and the Brightness screen (PAD_SCRIPT
+  START/CROSS). The user watched it live: menus work, **audio choppy**.
+- Choppy audio: the host device never underruns, but ~60% of cellAudio blocks are silent. FMOD's SPU mixer
+  (image 10 = spu_0009) loads its DSP plugins (spu_0011..0029, also firmware .pic codecs) into swap slots at
+  runtime LS addresses and relocates them there, so the lift at the ELF address never matches and every call
+  ran in the SPU interpreter (~235 entries/s).
+  - `PS3_AUDIO_STEREO=1` (cellAvconfExt): report stereo-only output. Dark Souls still opens an 8-channel port;
+    no measurable change. Off by default.
+  - `SPU_DUMP_UNLIFTED=<dir>` dumps the whole LS once per missed (image, pc); `SPU_INTERP_COUNT=1` counts
+    interpreter entries. `tools/lift_ls_overlays.py` finds which plugin sits where (32-byte probe voting),
+    lifts its relocated .text from the dump at that LS address, keeps every (plugin, address) in
+    port/spu_lsovl_db, and writes port/spu/lsovl_*/ + lsovl_register.c. The runtime (`spu_lsovl_lookup`, on a
+    dispatch miss, outside the dispatch cache) uses an overlay only while LS holds exactly those bytes.
+    `SPU_LSOVL=0` turns them off (A/B, or to re-dump).
+  - Seen so far: echo spu_0017 @ .text 0x148C0, lowpass spu_0023 @ 0x14840 (same slot, swapped), sfxreverb
+    spu_0028 @ 0x1C6C0 (entries 0x1F270, 0x1F350). With the first three entries: interpreter 235 -> 82/s, silent
+    blocks 59% -> 56% (GPU-free, title screen) -- not the whole story yet. Unverified with the 0x1F350 entry.
+  - Next: rebuild (overlay DB already regenerated), measure on the Mac/3070 PC; if blocks stay silent, look at
+    the mixer task's WAIT_SIGNAL latency (a 5.3 ms block needs the SPU task woken on time) before more overlays.

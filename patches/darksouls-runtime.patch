@@ -1131,3 +1131,145 @@
 +#endif
 +
 +#endif /* PS3RECOMP_CELL_GCM_SYS_H */
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -2642,6 +2642,44 @@
+     return fn;
+ }
+ 
++/* ---- LS overlays: code lifted at the LS address a title relocated it to ------------------
++ * spu_lsovl_register(image_id, lsa, size, bytes): the functions of lifted image `image_id` are
++ * valid while LS[lsa, lsa+size) holds exactly `bytes` (the relocated .text, from an LS dump).
++ * spu_lsovl_lookup runs only on a dispatch miss, so the compare (a few KB) is paid instead of
++ * interpreting the plugin. Registration happens from constructors, before any SPU runs. */
++typedef struct { int image_id; uint32_t lsa, size; const uint8_t* bytes; } spu_lsovl;
++#define SPU_LSOVL_MAX 64
++static spu_lsovl s_lsovl[SPU_LSOVL_MAX];
++static int s_lsovl_n;
++void spu_lsovl_register(int image_id, uint32_t lsa, uint32_t size, const uint8_t* bytes)
++{
++    if (s_lsovl_n >= SPU_LSOVL_MAX || !size || lsa >= SPU_LS_SIZE || size > SPU_LS_SIZE - lsa) return;
++    s_lsovl[s_lsovl_n].image_id = image_id; s_lsovl[s_lsovl_n].lsa = lsa;
++    s_lsovl[s_lsovl_n].size = size; s_lsovl[s_lsovl_n].bytes = bytes;
++    __atomic_store_n(&s_lsovl_n, s_lsovl_n + 1, __ATOMIC_RELEASE);
++}
++void* spu_lsovl_lookup(spu_context* ctx, uint32_t pc)
++{
++    static int s_off = -1;   /* SPU_LSOVL=0: never use them (A/B, or to re-collect LS dumps) */
++    if (s_off < 0) { const char* e = getenv("SPU_LSOVL"); s_off = (e && e[0] == '0') ? 1 : 0; }
++    if (s_off) return NULL;
++    const int n = __atomic_load_n(&s_lsovl_n, __ATOMIC_ACQUIRE);
++    for (int i = 0; i < n; i++) {
++        const spu_lsovl* o = &s_lsovl[i];
++        if (pc < o->lsa || pc - o->lsa >= o->size) continue;
++        if (memcmp(ctx->ls + o->lsa, o->bytes, o->size) != 0) continue;
++        void* fn = (void*)spu_lookup(pc, o->image_id);
++        if (fn) {
++            static int _n = 0;
++            if (PS3_LOG_FIRST(_n, 16))
++                fprintf(stderr, "[spu-lsovl] img=%d LS 0x%05X -> lifted overlay image %d (LS 0x%05X+0x%X)\n",
++                        ctx->image_id, pc, o->image_id, o->lsa, o->size);
++            return fn;
++        }
++    }
++    return NULL;
++}
++
+ /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
+  * A title registers each runtime-streamed overlay's SOURCE content EA with
+  * the image id its lifted functions were registered under. The MFC GET path
+@@ -3622,6 +3660,11 @@
+     }
+     /* Use the same ownership order as the interpreter's rejoin probe. */
+     spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
++    /* Code a title placed and relocated at a runtime-chosen LS address (Dark Souls' FMOD mixer
++     * loads its DSP plugins into swap slots): lifted per (plugin, load address) from LS dumps by
++     * tools/lift_ls_overlays.py, used only while the LS bytes match exactly. Outside the dispatch
++     * cache on purpose -- a swap changes nothing the cache keys on. */
++    if (!fn && ctx->image_id) fn = (spu_fn)spu_lsovl_lookup(ctx, ctx->pc & SPU_LS_MASK);
+     /* The job returned through the link register we planted: it is finished.
+      * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
+      * return landed on LS 0, which is the job's OWN entry, and it ran a second
+@@ -3725,6 +3768,35 @@
+               if (PS3_LOG_FIRST(_n, 8))
+                   fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+                           "(runtime-loaded code)\n", ctx->image_id, p);
++              /* SPU_DUMP_UNLIFTED=<dir>: once per distinct (image, pc), write the whole local store
++               * as <dir>/ls_img<id>_pc<pc>.bin -- the code exactly as the title placed and relocated
++               * it (Dark Souls' FMOD mixer loads its codec/DSP plugins at runtime-chosen LS
++               * addresses), so it can be lifted at that address instead of interpreted. */
++              { static const char* s_dd = (const char*)-1;
++                if (s_dd == (const char*)-1) s_dd = getenv("SPU_DUMP_UNLIFTED");
++                if (s_dd && *s_dd) {
++                    static uint32_t s_seen[32]; static int s_ns;
++                    const uint32_t key = ((uint32_t)ctx->image_id << 20) | p;
++                    int seen = 0;
++                    for (int k = 0; k < s_ns; k++) if (s_seen[k] == key) { seen = 1; break; }
++                    if (!seen && s_ns < 32) {
++                        s_seen[s_ns++] = key;
++                        char path[512];
++                        snprintf(path, sizeof path, "%s/ls_img%d_pc%05X.bin", s_dd, ctx->image_id, p);
++                        FILE* f = fopen(path, "wb");
++                        if (f) { fwrite(ctx->ls, 1, SPU_LS_SIZE, f); fclose(f);
++                                 fprintf(stderr, "[spu] dumped LS for unlifted 0x%05X -> %s (lr=0x%05X)\n",
++                                         p, path, ctx->gpr[0]._u32[0] & SPU_LS_MASK); }
++                    }
++                } }
++              /* SPU_INTERP_COUNT=1: how often runtime-loaded code is interpreted (per 5 s). */
++              { static int s_ic = -1; if (s_ic < 0) s_ic = getenv("SPU_INTERP_COUNT") ? 1 : 0;
++                if (s_ic) { static volatile long s_cnt; static unsigned long long s_t0;
++                    long c = __atomic_add_fetch(&s_cnt, 1, __ATOMIC_RELAXED);
++                    unsigned long long now = GetTickCount64();
++                    if (!s_t0) s_t0 = now;
++                    if (now - s_t0 >= 5000) { s_t0 = now; __atomic_store_n(&s_cnt, 0, __ATOMIC_RELAXED);
++                        fprintf(stderr, "[spu] unlifted-code entries: %.1f/s\n", c * 1000.0 / 5000.0); } } }
+               spu_interp_run(ctx, p);
+               return;
+           } }
+--- a/libs/misc/cellAvconfExt.c
++++ b/libs/misc/cellAvconfExt.c
+@@ -32,10 +32,25 @@
+  * API implementations
+  * -----------------------------------------------------------------------*/
+ 
++/* PS3_AUDIO_STEREO=1: report LPCM stereo only. The host downmixes to stereo at the very end
++ * anyway, so a title that mixes 5.1/7.1 (Dark Souls' FMOD opens an 8-channel port) does all
++ * that SPU mixing for nothing; another port measured its audio SPU thread at less than half
++ * after switching back to stereo. Off by default: YDKJ's FMOD failed its init probe on stereo. */
++static int avconf_stereo_only(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PS3_AUDIO_STEREO"); on = (e && e[0] == '1') ? 1 : 0;
++                  if (on) printf("[cellAvconfExt] PS3_AUDIO_STEREO=1: reporting stereo output only\n"); }
++    return on;
++}
++
+ s32 cellAudioOutGetSoundAvailability(u32 audioOut, u32 type, u32 fs, u32 option)
+ {
+     (void)audioOut;
+     (void)option;
++    if (avconf_stereo_only())
++        return (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM && (fs & CELL_AUDIO_OUT_FS_48KHZ))
++               ? CELL_AUDIO_OUT_CHNUM_2 : 0;
+ 
+     /* Report the SAME capability set a real PS3/RPCS3 reports, not just stereo.
+      * Golden trace (RPCS3.log, real YDKJ boot) shows:
+@@ -64,7 +79,8 @@
+ 
+     if (type == CELL_AUDIO_OUT_CODING_TYPE_LPCM &&
+         (fs & CELL_AUDIO_OUT_FS_48KHZ) &&
+-        (ch == CELL_AUDIO_OUT_CHNUM_2 || ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))
++        (ch == CELL_AUDIO_OUT_CHNUM_2 ||
++         (!avconf_stereo_only() && (ch == CELL_AUDIO_OUT_CHNUM_6 || ch == CELL_AUDIO_OUT_CHNUM_8))))
+         return 1; /* available */
+ 
+     return 0;
+@@ -92,7 +108,7 @@
+      * self-inconsistent, and middleware (FMOD) validates these against each other. */
+     info->portType = 0; /* HDMI */
+     info->state = 2;    /* connected */
+-    info->availableModeCount = 3;
++    info->availableModeCount = avconf_stereo_only() ? 1 : 3;
+     info->availableModes[0].type    = CELL_AUDIO_OUT_CODING_TYPE_LPCM;
+     info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
+     info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
