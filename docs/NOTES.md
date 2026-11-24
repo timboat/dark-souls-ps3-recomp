@@ -185,6 +185,13 @@ Metal) or the 3070 PC.
       - tests/test_spu_float_rz_exact.c: the RZ float helpers are bit-identical to the references (2M vectors).
         Dropping their zero-product masking stayed exact but sent Edge's mask multiplies (0 x all-ones) to the
         per-lane fix-up: kept as is.
+      - Second pass (no fps change, kept or recorded): the per-lane float fix-ups are vectorized and exact
+        (spu__nv_fma_exact: SPU singles -> doubles, spu__nv_fma2, pack with the SPU saturation/flush; both float
+        tests pass) -- Edge runs fma on extended-range words (0xFFFFFFFF, ~-6.8e38 to the SPU) about a million
+        times a second, but the scalar route was only ~0.1 core. Not kept: leaving the job's local store as
+        the last job left it (44 vs 49 fps: stale scratch sends lanes to the fix-ups); -O3 -mcpu=apple-m1 (48).
+        What is left is the generated code itself (~1,500 instructions for the hot Edge loop, about 20 per
+        SPU op: ctx->gpr loads/stores, constants) and the lifted PPU render thread (~60% of a core): lifter work.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
