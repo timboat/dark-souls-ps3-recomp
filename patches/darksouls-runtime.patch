@@ -1,5 +1,5 @@
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..05d2bda4 100644
+index 9c9182cd..a7d31add 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -48,6 +48,7 @@
@@ -86,7 +86,7 @@ index 9c9182cd..05d2bda4 100644
      }
      memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
      for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
-@@ -2643,6 +2706,62 @@ skip_inject: ;
+@@ -2643,6 +2706,81 @@ skip_inject: ;
            }
        } }
  
@@ -118,6 +118,25 @@ index 9c9182cd..05d2bda4 100644
 +                      s_cf_off += (long)L;
 +                      int n = (q_tail + 1) % 256; if (n == q_head) break;
 +                      char k = line[0]; int a = 0, b = 0, p = 40; unsigned m = 0;
++                      if (k == 'G') {
++                          /* G <area> <block> [entity]: warp the player to map m<area>_<block>, at a bonfire or
++                           * player-start entity (default -1: the map's own start). What Dark Souls' WarpNextStage
++                           * (func_0066E264, the Lua/event warp) does: GameMan = *(u32*)0x1AC57BC; +0x8 the map id
++                           * area<<24 | block<<16, +0xC the entity, +0x4 = 1 "warp requested"; the game's loop then
++                           * loads the map. Dark Souls (BLUS30782) only; a test aid. Bonfires: 10 2 1020980 Firelink,
++                           * 14 0 1400980 Blighttown, 15 1 1510980 Anor Londo, 16 0 1600980 New Londo. */
++                          int area = 0, block = 0, ent = -1;
++                          if (sscanf(line + 1, "%d %d %d", &area, &block, &ent) >= 2) {
++                              const u32 gm = vm_read32(0x01AC57BCu);
++                              if (gm && gm < 0x40000000u) {
++                                  vm_write32(gm + 0x8, ((u32)area << 24) | (((u32)block & 0xFFu) << 16));
++                                  vm_write32(gm + 0xC, (u32)ent);
++                                  vm_write8(gm + 0x4, 1);
++                                  fprintf(stderr, "[padcmd] warp to m%02d_%02d entity %d (GameMan 0x%08X)\n", area, block, ent, gm);
++                              } else fprintf(stderr, "[padcmd] warp: no GameMan yet\n");
++                          }
++                          continue;
++                      }
 +                      if (k == 'L' || k == 'R') { if (sscanf(line + 1, "%d %d %d", &a, &b, &p) < 2) continue; }
 +                      else if (k == 'W') { k = 'W'; if (sscanf(line + 1, "%d", &p) < 1) continue; }
 +                      else if (k == 'T') { if (sscanf(line + 1, "%d", &p) < 1) continue; }
@@ -149,7 +168,7 @@ index 9c9182cd..05d2bda4 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
-@@ -2791,6 +2910,14 @@ skip_inject: ;
+@@ -2791,6 +2929,14 @@ skip_inject: ;
      }
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
@@ -1561,6 +1580,97 @@ index c78fbe52..f787cf55 100644
  
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 46a1ead0..d16aa55e 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -3165,8 +3165,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+             {
+                 uint32_t sp = (uint32_t)ctx->gpr[1];
+                 /* Raw stack dump (16 words) so we can see the frame layout. */
++                /* Stay inside sp's own 4 KB page: a small thread stack (FMOD's BGM thread, 16 KB) can end a
++                 * few words above sp, and reading on into the guard page above it crashed this diagnostic --
++                 * the process died here, not in the unresolved call it was reporting. */
++                const uint32_t sp_end = (sp | 0xFFFu) + 1u;
+                 { char rd[500]; int rp = snprintf(rd, sizeof rd, "      STACK@%08X:", sp);
+-                  for (int i = 0; i < 16 && sp + i*4 < 0x10000000u; i++)
++                  for (int i = 0; i < 16 && sp + i*4 + 4 <= sp_end && sp + i*4 < 0x10000000u; i++)
+                       rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
+                   fprintf(stderr, "%s\n", rd); }
+                 /* Scan the stack for saved return addresses: any word that lands
+@@ -3175,7 +3179,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+                  * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
+                 char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
+                 uint32_t last = 0;
+-                for (int i = 0; i < 700 && gp < 1300; i++) {
++                for (int i = 0; i < 700 && gp < 1300 && sp + i*4 + 4 <= sp_end; i++) {
+                     uint32_t w = g32(sp + i*4);
+                     if (w < 0x10000 || w >= ppu_code_hi()) continue;
+                     uint32_t bg = 0;
+diff --git a/runtime/ppu/ppu_vmx.h b/runtime/ppu/ppu_vmx.h
+index f44e444c..27259c3f 100644
+--- a/runtime/ppu/ppu_vmx.h
++++ b/runtime/ppu/ppu_vmx.h
+@@ -317,6 +317,59 @@ VMX_TGT void vmx_vsubfp_fast(void* d, const void* a, const void* b, uint32_t vsc
+  * Latria (the big lifted functions then save vector registers on every entry). */
+ #define VMX_SLOW static __attribute__((noinline, cold))
+ #define VMX_CALL static __attribute__((noinline))
++#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(PPU_VMX_SCALAR)
++/* ---- NEON fast path (arm64): the SSE path above, same bits as the scalar references ----
++ * Without it arm64 ran every vmaddfp / vaddfp / vsubfp / vnmsubfp as four fmaf / adds with per-lane
++ * flushes: Havok's hot vector functions are hundreds of these each (Dark Souls' Anor Londo, where the PPU
++ * main thread is the frame's limit). Assumes the PPU thread's FPCR is the default (round to nearest, no
++ * flush-to-zero); NJ is applied explicitly. Checked against the references in
++ * runtime/ppu/tests/test_ppu_vmx_neon.c. PPU_VMX_SCALAR (compile time) = the scalar forms. */
++#define VMX_HAVE_FAST 1
++#include <arm_neon.h>
++#define VMX_TGT static inline __attribute__((always_inline))
++VMX_TGT float32x4_t vmxn_ld(const void* p) { return vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8((const uint8_t*)p))); }
++VMX_TGT void vmxn_st(void* p, float32x4_t v) { vst1q_u8((uint8_t*)p, vrev32q_u8(vreinterpretq_u8_f32(v))); }
++VMX_TGT float32x4_t vmxn_flush(float32x4_t v, uint32_t vscr) {    /* exponent 0 -> signed zero, under NJ */
++    if (!(vscr & VMX_NJ)) return v;
++    const uint32x4_t x = vreinterpretq_u32_f32(v);
++    const uint32x4_t z = vceqzq_u32(vandq_u32(x, vdupq_n_u32(0x7F800000u)));
++    return vreinterpretq_f32_u32(vbslq_u32(z, vandq_u32(x, vdupq_n_u32(0x80000000u)), x));
++}
++VMX_TGT uint32x4_t vmxn_isnan(uint32x4_t x) { return vcgtq_u32(vandq_u32(x, vdupq_n_u32(0x7FFFFFFFu)), vdupq_n_u32(0x7F800000u)); }
++VMX_TGT float32x4_t vmxn_fix(float32x4_t r) {                     /* NaN -> 0x7FC00000 */
++    const uint32x4_t u = vreinterpretq_u32_f32(r);
++    return vreinterpretq_f32_u32(vbslq_u32(vmxn_isnan(u), vdupq_n_u32(0x7FC00000u), u));
++}
++VMX_TGT float32x4_t vmxn_nan2(float32x4_t r, float32x4_t a, float32x4_t b) {   /* NaN in A, else B, quieted */
++    const uint32x4_t ai = vreinterpretq_u32_f32(a), bi = vreinterpretq_u32_f32(b), q = vdupq_n_u32(0x7FC00000u);
++    uint32x4_t o = vreinterpretq_u32_f32(vmxn_fix(r));
++    o = vbslq_u32(vmxn_isnan(bi), vorrq_u32(bi, q), o);
++    o = vbslq_u32(vmxn_isnan(ai), vorrq_u32(ai, q), o);
++    return vreinterpretq_f32_u32(o);
++}
++VMX_TGT void vmx_vmaddfp_fast(void* d, const void* a, const void* b, const void* c, uint32_t vscr) {
++    const float32x4_t x = vmxn_flush(vmxn_ld(a), vscr), y = vmxn_flush(vmxn_ld(b), vscr), z = vmxn_flush(vmxn_ld(c), vscr);
++    vmxn_st(d, vmxn_flush(vmxn_fix(vfmaq_f32(y, x, z)), vscr));                 /* fmaf(x, z, y) */
++}
++VMX_TGT void vmx_vnmsubfp_fast(void* d, const void* a, const void* b, const void* c, uint32_t vscr) {
++    const float32x4_t x = vmxn_flush(vmxn_ld(a), vscr), y = vmxn_flush(vmxn_ld(b), vscr), z = vmxn_flush(vmxn_ld(c), vscr);
++    vmxn_st(d, vmxn_flush(vmxn_fix(vnegq_f32(vfmaq_f32(vnegq_f32(y), x, z))), vscr));   /* -fmaf(x, z, -y) */
++}
++VMX_TGT void vmx_vaddfp_fast(void* d, const void* a, const void* b, uint32_t vscr) {
++    const float32x4_t x = vmxn_flush(vmxn_ld(a), vscr), y = vmxn_flush(vmxn_ld(b), vscr);
++    vmxn_st(d, vmxn_flush(vmxn_nan2(vaddq_f32(x, y), x, y), vscr));
++}
++VMX_TGT void vmx_vsubfp_fast(void* d, const void* a, const void* b, uint32_t vscr) {
++    const float32x4_t x = vmxn_flush(vmxn_ld(a), vscr), y = vmxn_flush(vmxn_ld(b), vscr);
++    vmxn_st(d, vmxn_flush(vmxn_nan2(vsubq_f32(x, y), x, y), vscr));
++}
++#define VMX_FAST2(name) { name##_fast(d_, a_, b_, vscr); return; }
++#define VMX_FAST3(name) { name##_fast(d_, a_, b_, c_, vscr); return; }
++/* Inlined into the lifted code, as the scalar forms were on arm64. As out-of-line calls (the x86 choice) the
++ * big lifted functions spilled live vector registers around every one: Dark Souls' Asylum cell walk fell from
++ * 60 to ~53 fps even though each op got cheaper. */
++#define VMX_SLOW static __attribute__((noinline, cold, unused))
++#define VMX_CALL static inline __attribute__((always_inline))
+ #else
+ #define VMX_FAST2(name)
+ #define VMX_FAST3(name)
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
 index e8928cd7..541fcf43 100644
 --- a/runtime/ppu/tests/boot_main.cpp
@@ -1610,8 +1720,68 @@ index e8928cd7..541fcf43 100644
  #if defined(__linux__)
      pgo_dump_start();
  #endif
+diff --git a/runtime/ppu/tests/test_ppu_vmx_neon.c b/runtime/ppu/tests/test_ppu_vmx_neon.c
+new file mode 100644
+index 00000000..bf533487
+--- /dev/null
++++ b/runtime/ppu/tests/test_ppu_vmx_neon.c
+@@ -0,0 +1,54 @@
++/* The arm64 NEON vmaddfp / vnmsubfp / vaddfp / vsubfp (ppu_vmx.h) must give the same bits as the scalar
++ * references for every input -- random words, ordinary floats, NaNs (quiet and signalling), infinities,
++ * denormals, zeros -- with VSCR[NJ] set and clear.
++ *   cc -O2 -I.. -I../.. -I../../.. test_ppu_vmx_neon.c -o t && ./t */
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <math.h>
++#include "../ppu_vmx.h"
++int ppu_vmx_fma = 1;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++static uint64_t s = 0x9E3779B97F4A7C15ull;
++static uint32_t r32(void) { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return (uint32_t)(s >> 16); }
++static uint32_t rf(void) {
++    const uint32_t sign = (r32() & 1u) << 31, man = r32() & 0x7FFFFFu;
++    switch (r32() % 9) {
++    case 0: return sign | man;                          /* denormal / zero */
++    case 1: return sign | 0x7F800000u | man;            /* NaN / Inf */
++    case 2: return sign | 0x7F800000u;                  /* Inf */
++    case 3: return sign;                                /* zero */
++    case 4: return r32();
++    default: return sign | ((100u + r32() % 56u) << 23) | man;
++    }
++}
++static void fill(uint8_t* v) { for (int i = 0; i < 4; i++) { uint32_t w = rf(); v[i*4] = w >> 24; v[i*4+1] = w >> 16; v[i*4+2] = w >> 8; v[i*4+3] = w; } }
++int main(void)
++{
++    long bad = 0; const long N = 3000000;
++    for (long n = 0; n < N && bad < 10; n++) {
++        uint8_t a[16], b[16], c[16], f[16], r[16];
++        fill(a); fill(b); fill(c);
++        const uint32_t vscr = (n & 1) ? VMX_NJ : 0;
++        static const char* nm[4] = { "vmaddfp", "vnmsubfp", "vaddfp", "vsubfp" };
++        for (int k = 0; k < 4; k++) {
++            switch (k) {
++            case 0: vmx_vmaddfp_fast(f, a, b, c, vscr); vmx_vmaddfp_ref(r, a, b, c, vscr); break;
++            case 1: vmx_vnmsubfp_fast(f, a, b, c, vscr); vmx_vnmsubfp_ref(r, a, b, c, vscr); break;
++            case 2: vmx_vaddfp_fast(f, a, b, vscr); vmx_vaddfp_ref(r, a, b, vscr); break;
++            case 3: vmx_vsubfp_fast(f, a, b, vscr); vmx_vsubfp_ref(r, a, b, vscr); break;
++            }
++            if (memcmp(f, r, 16) && bad++ < 10) {
++                fprintf(stderr, "%s NJ=%d mismatch:", nm[k], !!vscr);
++                for (int i = 0; i < 16; i += 4) fprintf(stderr, " a=%02X%02X%02X%02X b=%02X%02X%02X%02X c=%02X%02X%02X%02X fast=%02X%02X%02X%02X ref=%02X%02X%02X%02X\n",
++                    a[i],a[i+1],a[i+2],a[i+3], b[i],b[i+1],b[i+2],b[i+3], c[i],c[i+1],c[i+2],c[i+3], f[i],f[i+1],f[i+2],f[i+3], r[i],r[i+1],r[i+2],r[i+3]);
++            }
++        }
++    }
++    if (bad) { printf("test_ppu_vmx_neon: FAILED (%ld)\n", bad); return 1; }
++    printf("test_ppu_vmx_neon: ok (%ld vectors x 4 ops, NJ on and off)\n", N);
++    return 0;
++}
++#else
++int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
++#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..202a1720 100644
+index b2cb61eb..79bb256b 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -1687,7 +1857,7 @@ index b2cb61eb..202a1720 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1495,6 +1517,44 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1517,47 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -1707,6 +1877,9 @@ index b2cb61eb..202a1720 100644
 +          for (int i = 0; i < 16; i++) sum = (sum ^ q[i]) * 0x100000001B3ull;
 +          if (ea != b_ea || sum != b_sum) { b_ea = ea; b_sum = sum; b_rep = 0; }
 +          else if (++b_rep >= 4096u) {
++              /* Yield first, sleep only after a longer wait. Going straight to 20 us sleeps after 2048
++               * reads cut the dispatcher's spinning but added that latency to nearly every render
++               * command in light scenes: the Asylum cell walk fell from 60 to ~41 fps. */
 +#ifdef _WIN32
 +              if (b_rep < 8192u) SwitchToThread(); else Sleep(0);
 +#else
@@ -1732,7 +1905,7 @@ index b2cb61eb..202a1720 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2702,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2705,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -1777,7 +1950,7 @@ index b2cb61eb..202a1720 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3720,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3723,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -1789,7 +1962,7 @@ index b2cb61eb..202a1720 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3828,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3831,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);

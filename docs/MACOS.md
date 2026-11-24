@@ -6,8 +6,9 @@ movement and menus). 30 fps (the game's cap) in the Asylum; early: choppy audio,
 ~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
 on-screen keyboard is answered automatically).
 
-60 fps by default (the RPCS3 unlock patch, in the lifted code, with 6 Edge geometry threads): 60 in the cells and
-corridors of the Undead Asylum on an M2 Pro, about 52-54 in the busier courtyard; it keeps about 8 cores busy. `DSR_60FPS=0 mac/play.sh` runs the game's own 30 fps
+60 fps by default (the RPCS3 unlock patch, in the lifted code, with 6 Edge geometry threads): 60 in most areas on an M2 Pro (Asylum,
+Depths, Darkroot, Sen's, Anor Londo standing, the Catacombs, Archives...), 50-55 in the heaviest views (Blighttown, the
+Burg, Izalith, the Asylum courtyard); it keeps about 8 cores busy. `DSR_60FPS=0 mac/play.sh` runs the game's own 30 fps
 cap, lighter on the CPU. docs/NOTES.md has the details.
 
 Controllers: any pad SDL knows, wired or Bluetooth (pair it in System Settings first) -- Xbox, DualShock 4 and

@@ -206,6 +206,26 @@ Metal) or the 3070 PC.
           a bare-float probe (60 fps, but only because wrong results culled geometry).
         Frame trace now: HighGraphics ~12 ms of its own work a frame plus the dispatcher's serial work; the
         lifted PPU render thread is the next target.
+      - Area tour (2026-11-24). PAD_CMD_FILE "G <area> <block> [entity]" warps the player the way the game's
+        WarpNextStage (func_0066E264) does: GameMan = *(u32*)0x1AC57BC; +0x8 = area<<24 | block<<16,
+        +0xC = bonfire / start entity (-1 = the map's default), +0x4 = 1. Bonfires from the warp menu
+        (func_0062FC20): 1020980 Firelink, 1400980 Blighttown, 1510980 Anor Londo, 1600980 New Londo,
+        1320980 m13_02. Warping autosaves: back the save up first (the test knight in slot 1 moved for good
+        until restored, which made the "cell walk" a Blighttown walk for a while).
+        At 60 fps, 20 s each with the camera turning, after the NEON VMX change below:
+        Darkroot 60.0, Depths 59.8, Archives 59.7, Tomb 59.7, Ash Lake 59.6, New Londo 59.6, Catacombs 59.5,
+        Sen's 59.2, Painted World 59.0, Firelink 54.8, Kiln 53.4, Burg 51.5, Izalith 51.4,
+        Anor Londo 52 turning / 59.9 standing, Blighttown 52.
+      - PPU VMX float ops had no fast path on arm64 (SSE/FMA only): every vmaddfp/vaddfp/vsubfp/vnmsubfp ran
+        four scalar fmaf/adds. Havok's vector code on the PPU main thread made it the limit in Anor Londo
+        (48 fps). NEON forms, bit-identical to the references (runtime/ppu/tests/test_ppu_vmx_neon.c, 3M
+        vectors, NJ on/off), inlined into the lifted code: Anor Londo 48 -> 59.9 standing.
+      - Fixed: the intermittent early crash (signal 10 in the "FMOD BGM status query" thread). The unresolved
+        indirect call it hit (FMOD's MP3 codec is missing without dev_flash) was handled; the crash was the
+        diagnostic dump scanning 700 words up a 16 KB guest stack into its guard page. Bounded to sp's page.
+      - Remaining limit in Blighttown/Burg/Izalith: Edge Geometry compute (6 workers ~94% busy); uncapped
+        (PS3_VBLANK_HZ=240) Blighttown runs 37-41, no higher than capped. Sleeping instead of yielding in the
+        dispatcher's GETLLAR wait cut its spinning but cost light scenes ~20% (command latency): reverted.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
