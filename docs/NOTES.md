@@ -192,6 +192,20 @@ Metal) or the 3070 PC.
         the last job left it (44 vs 49 fps: stale scratch sends lanes to the fix-ups); -O3 -mcpu=apple-m1 (48).
         What is left is the generated code itself (~1,500 instructions for the hot Edge loop, about 20 per
         SPU op: ctx->gpr loads/stores, constants) and the lifted PPU render thread (~60% of a core): lifter work.
+      - Third pass, the courtyard SHOWN at 40 -> 52-54 fps:
+        - The window host's frame pacing held frames to K refreshes when they arrived ~K apart, and steered
+          the game's clock to that hold (publish_phase). A game running just under 60 fell into K = 3 and stayed:
+          54 fps produced, exactly 40 shown (25 ms apart, vsync on or off). Now only K = 2 and 4 are held
+          (HOST_WINDOW_PACE_KS, default "2,4"); 60 fps stays 16.67 ms even, 30 fps 33.33 ms.
+        - Edge job queue 60 -> 500 deep (DSR_JQ_DEPTH): the dispatcher emits Edge jobs in bursts, blocked on
+          a full queue (37% of its time) and the workers then ran dry; produced rate 48 -> 54.
+        - Lean exact RZ float forms in the RZ-only build: the op, |s| < FLT_MAX, the +0 flush; anything else
+          (zero x extended-range, overflow, extended inputs) takes the exact vector fix-up, inlined on the
+          unlikely branch. Edge jobs 0.08 -> 0.07 ms; fps unchanged (Edge was no longer the limit).
+        - Measured and not the limit: QoS for the serial threads (DSR_QOS_CRITICAL=1, kept, off by default),
+          a bare-float probe (60 fps, but only because wrong results culled geometry).
+        Frame trace now: HighGraphics ~12 ms of its own work a frame plus the dispatcher's serial work; the
+        lifted PPU render thread is the next target.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code

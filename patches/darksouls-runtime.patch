@@ -377,10 +377,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..132750a9 100644
+index ffb6e54e..4a3e5216 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,427 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,435 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -490,7 +490,8 @@ index ffb6e54e..132750a9 100644
 +#include <pthread/qos.h>
 +#endif
 +typedef struct { u32 slot_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx; } dsjq_job;
-+static dsjq_job s_jq_q[64];
++#define DSJQ_QLEN 512u   /* queued jobs (a power of two) */
++static dsjq_job s_jq_q[DSJQ_QLEN];
 +static u8 s_jq_slot_busy[256];      /* slot index -> a queued or running job still owns it */
 +static unsigned long long s_jq_slot_waits;
 +/* Private descriptor copies (DSR_JQ_PRIVATE, on by default). Waiting for the game's own 43-slot ring
@@ -535,7 +536,7 @@ index ffb6e54e..132750a9 100644
 +    for (;;) {
 +        pthread_mutex_lock(&s_jq_mu);
 +        while (s_jq_head == s_jq_tail) pthread_cond_wait(&s_jq_cv_work, &s_jq_mu);
-+        dsjq_job j = s_jq_q[s_jq_head % 64]; s_jq_head++;
++        dsjq_job j = s_jq_q[s_jq_head % DSJQ_QLEN]; s_jq_head++;
 +        s_jq_cur[(uintptr_t)arg % 6] = j.slot_ea;
 +        pthread_mutex_unlock(&s_jq_mu);
 +        spu_workload_dispatch_job(vm_base + j.ea_bin, j.size_bin, j.slot_ea, j.size);
@@ -579,13 +580,20 @@ index ffb6e54e..132750a9 100644
 +    u32 size = ctx->gpr[5]._u32[0];
 +    if (size < 64 || size > 1024) size = 256;
 +    dsjq_workers_init();
++    { extern void ps3_qos_critical(void); ps3_qos_critical(); }   /* the dispatcher's own thread */
 +    static u32 n;
 +    u32 buf = g_dsjq_args[2][2], nslots = g_dsjq_args[2][4], slotsz = g_dsjq_args[2][3];
 +    if (!(buf && nslots && slotsz >= size)) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }
 +    if (s_jq_private < 0) { const char* e = getenv("DSR_JQ_PRIVATE"); s_jq_private = !(e && *e == '0'); }
 +    const int priv = s_jq_private && s_jq_workers && size <= DSJQ_COPY_SIZE;
 +    /* bound the in-flight jobs, and wait until the job that last had this slot (or private copy) has finished */
-+    const unsigned cap = priv ? 60u : nslots > 2 ? (nslots - 2 < 64 ? nslots - 2 : 64) : 1;
++    /* With private copies the bound is the queue (DSR_JQ_DEPTH, default 500): the dispatcher emits Edge jobs in
++     * bursts larger than 60, blocked on a full queue, and the workers then ran dry while it did its own command
++     * work. Without them, the game's slot ring (nslots - 2). */
++    static unsigned depth = 0;
++    if (!depth) { const char* e = getenv("DSR_JQ_DEPTH"); depth = e ? (unsigned)atoi(e) : 500u;
++                  if (depth < 8) depth = 8; if (depth > DSJQ_QLEN - 8) depth = DSJQ_QLEN - 8; }
++    const unsigned cap = priv ? depth : nslots > 2 ? (nslots - 2 < 64 ? nslots - 2 : 64) : 1;
 +    const u32 slot_idx = (n % nslots) & 255;
 +    u32 copy_idx = DSJQ_NCOPY;
 +    if (s_jq_workers) {
@@ -636,7 +644,7 @@ index ffb6e54e..132750a9 100644
 +            } else {
 +                s_jq_slot_busy[slot_idx] = 1;
 +            }
-+            s_jq_q[s_jq_tail % 64] = (dsjq_job){ run_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx }; s_jq_tail++;
++            s_jq_q[s_jq_tail % DSJQ_QLEN] = (dsjq_job){ run_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx }; s_jq_tail++;
 +            s_jq_outstanding++;
 +            pthread_cond_signal(&s_jq_cv_work);
 +            pthread_mutex_unlock(&s_jq_mu);
@@ -1554,7 +1562,7 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index e8928cd7..33adf889 100644
+index e8928cd7..541fcf43 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
@@ -1581,7 +1589,18 @@ index e8928cd7..33adf889 100644
  #elif defined(__APPLE__)
  extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" void rsx_metal_backend_present(void);
-@@ -1410,6 +1421,9 @@ static void pgo_dump_start(void)
+@@ -625,8 +636,10 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+ 
+ extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
+ 
++extern "C" void ps3_qos_critical(void);
+ static DWORD WINAPI vblank_ticker(LPVOID)
+ {
++    ps3_qos_critical();   /* the RSX walker: serial on the frame's path (DSR_QOS_CRITICAL) */
+     /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
+      * gave cellGame, else a neutral name. It used to fall back to a specific
+      * other title, so every port announced itself as that game. */
+@@ -1410,6 +1423,9 @@ static void pgo_dump_start(void)
  
  int main(int argc, char** argv)
  {
@@ -1875,7 +1894,7 @@ index 49bc2b94..e3823826 100644
  
  void spu_task_launch_check(spu_context* ctx, void* fn)
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 5a808252..b36667e4 100644
+index 5a808252..5f92858e 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -486,21 +486,23 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
@@ -1985,7 +2004,7 @@ index 5a808252..b36667e4 100644
  }
  SPU__NV_INLINE u128 spu__nv_u128(uint32x4_t v) { u128 r; vst1q_u32(r._u32, v); return r; }
  /* s = RN(x + y), checked with Fast2Sum on the operands ordered by magnitude: t = s - big is exact
-@@ -952,7 +991,17 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
+@@ -952,7 +991,53 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
   * being a plain asm with no memory effects, is hoisted and shared by the compiler; it changes only
   * in spu_run_with_halt, outside generated code. */
  #define SPU_FPCR_RZFZ 0x01C00000ull   /* FZ (bit 24), RMode = 0b11 round toward zero (bits 22-23) */
@@ -2000,10 +2019,46 @@ index 5a808252..b36667e4 100644
 +#else
  SPU__NV_INLINE int spu__nv_rz(void) { uint64_t v; __asm__("mrs %0, fpcr" : "=r"(v)); return v == SPU_FPCR_RZFZ; }
 +#endif
++/* Lean RZ forms. With FPCR at round toward zero + flush to zero, the host op is the SPU op for every lane
++ * whose result magnitude is below FLT_MAX, once a zero result is made +0:
++ *  - an SPU zero operand (biased exponent 0, any fraction) is flushed to zero on input by FZ;
++ *  - an extended-range operand (biased exponent 255: Inf/NaN to the host) makes the result Inf or NaN,
++ *    and a result past the host range comes out as FLT_MAX (RZ) or Inf: one compare, |s| < FLT_MAX, sends
++ *    all of those lanes to the exact vector fix-up (spu__nv_fma_exact) -- including 0 x an extended word;
++ *  - a result below 2^-126 (FZ makes it +-0) is made +0.
++ * Bit-identical to the references (tests/test_spu_float_rz_exact.c). About 7 instructions for an fma
++ * against ~19 for the general form. The exact fix-up is inlined on the unlikely branch: Edge runs fma on
++ * extended-range words tens of thousands of times a frame, and an out-of-line call from a function with ~80
++ * live vectors cost a spill and reload of the caller-saved registers each time. */
++SPU__NV_INLINE u128 spu__rzl_fa(u128 a, u128 b, uint32_t negb) {
++    const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32);
++    const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(veorq_u32(yb, vdupq_n_u32(negb))));
++    const uint32x4_t ok = spu__nv_inrange(s);
++    uint32x4_t r = spu__nv_flush(spu__nv_u(s));
++    if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, x, yb, negb);
++    return spu__nv_u128(r);
++}
++SPU__NV_INLINE u128 spu__rzl_fm(u128 a, u128 b) {
++    const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
++    const float32x4_t s = vmulq_f32(spu__nv_f(x), spu__nv_f(y));
++    const uint32x4_t ok = spu__nv_inrange(s);
++    uint32x4_t r = spu__nv_flush(spu__nv_u(s));
++    if (__builtin_expect(!spu__nv_all4(ok), 0)) r = vbslq_u32(ok, r, spu__nv_fma_exact(x, y, vdupq_n_u32(0), 0, 0));
++    return spu__nv_u128(r);
++}
++SPU__NV_INLINE u128 spu__rzl_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
++    const uint32x4_t xa = vld1q_u32(a._u32), y = vld1q_u32(b._u32), zc = vld1q_u32(c._u32);
++    const float32x4_t s = vfmaq_f32(spu__nv_f(veorq_u32(zc, vdupq_n_u32(negc))),
++                                    spu__nv_f(veorq_u32(xa, vdupq_n_u32(negp))), spu__nv_f(y));
++    const uint32x4_t ok = spu__nv_inrange(s);
++    uint32x4_t r = spu__nv_flush(spu__nv_u(s));
++    if (__builtin_expect(!spu__nv_all4(ok), 0)) r = vbslq_u32(ok, r, spu__nv_fma_exact(xa, y, zc, negp, negc));
++    return spu__nv_u128(r);
++}
  SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
      const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32), y = veorq_u32(yb, vdupq_n_u32(negb));
      const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(y));
-@@ -961,6 +1010,9 @@ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
+@@ -961,6 +1046,9 @@ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
      if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, x, yb, negb);
      return spu__nv_u128(r);
  }
@@ -2013,6 +2068,39 @@ index 5a808252..b36667e4 100644
  SPU__NV_INLINE u128 spu__rz_fm(u128 a, u128 b) {
      const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
      const uint32x4_t zp = vorrq_u32(spu__nv_z(x), spu__nv_z(y));         /* zero product */
+@@ -981,8 +1069,18 @@ SPU__NV_INLINE u128 spu__rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+     if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, y, zc, negp, negc);
+     return spu__nv_u128(r);
+ }
++#ifdef SPU_FLOAT_RZ_ONLY
++SPU__NV_INLINE u128 spu_fa(u128 a, u128 b) { return spu__rzl_fa(a, b, 0); }
++SPU__NV_INLINE u128 spu_fs(u128 a, u128 b) { return spu__rzl_fa(a, b, 0x80000000u); }
++SPU__NV_INLINE u128 spu_fm(u128 a, u128 b) { return spu__rzl_fm(a, b); }
++SPU__NV_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__rzl_fma(a, b, c, 0, 0); }
++SPU__NV_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__rzl_fma(a, b, c, 0, 0x80000000u); }
++SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__rzl_fma(a, b, c, 0x80000000u, 0); }
++#define SPU__RZL_DEFINED 1
++#else
+ SPU__NV_INLINE u128 spu_fa(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fa(a, b, 0) : spu__nv_fa(a, b, 0); }
+ SPU__NV_INLINE u128 spu_fs(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fa(a, b, 0x80000000u) : spu__nv_fa(a, b, 0x80000000u); }
++#endif
+ /* s = RN(x * y); |x||y| - |s| by fma is exact or, if it underflows, keeps its sign, and its sign
+  * bit set means s was rounded away from zero: one step toward zero (s + (em >> 31)). A zero
+  * factor is applied to the result, off the multiply's path: those lanes are +0 whatever the
+@@ -1030,11 +1128,13 @@ SPU__NV_INLINE u128 spu__nv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+     if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, yb, zc, negp, negc);
+     return spu__nv_u128(r);
+ }
++#ifndef SPU__RZL_DEFINED
+ SPU__NV_INLINE u128 spu_fm(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fm(a, b) : spu__nv_fm(a, b); }
+ #define SPU__NV_FMA(a, b, c, np, nc) (spu__nv_rz() ? spu__rz_fma(a, b, c, np, nc) : spu__nv_fma(a, b, c, np, nc))
+ SPU__NV_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return SPU__NV_FMA(a, b, c, 0, 0); }            /* a*b + c */
+ SPU__NV_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return SPU__NV_FMA(a, b, c, 0, 0x80000000u); }  /* a*b - c */
+ SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__NV_FMA(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++#endif
+ #elif defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
+ /* The NEON fast path above, on x86 with AVX2: the four lanes widened to one f64x4 (exact),
+  * the operation, the 29 low significand bits cleared, narrowed (exact). Same lane rules: an
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index 38f2b29f..c5e473c0 100644
 --- a/runtime/spu/spu_workload.c
@@ -2446,3 +2534,67 @@ index 16ef1f54..87fd3420 100644
  
      sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
      if (!q->active) {
+diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
+index 8aac96e8..9d89c5f1 100644
+--- a/runtime/syscalls/sys_ppu_thread.c
++++ b/runtime/syscalls/sys_ppu_thread.c
+@@ -21,6 +21,10 @@ static PPU_TLS int     s_exit_armed = 0;
+ 
+ #include <stddef.h>
+ #include "sys_ppu_thread.h"
++#if defined(__APPLE__)
++#include <pthread.h>
++#include <pthread/qos.h>
++#endif
+ #include "../platform/win32_compat.h"   /* GetCurrentThreadId on POSIX */
+ #include "ps3emu/ps3_ftrace.h"           /* PS3_FTRACE: thread names for the report */
+ #include "ps3emu/ps3_tprof.h"            /* PS3_TPROF: in-process thread samples */
+@@ -303,9 +307,24 @@ int ps3_hot_cores_reserved(void)
+ #endif
+ }
+ 
++/* macOS has no CPU sets: the nearest hint is the QoS class. DSR_QOS_CRITICAL=1 marks the serial threads of the
++ * frame -- HighGraphics (ps3_hot_thread), the SPU command dispatcher (cellSpursJq.c) and the RSX walker
++ * (boot_main.cpp) -- user interactive, so the scheduler keeps them on the performance cores ahead of the
++ * parallel Edge workers. Once per thread; a no-op elsewhere. */
++void ps3_qos_critical(void)
++{
++#if defined(__APPLE__)
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("DSR_QOS_CRITICAL"); on = (e && *e == '1'); }
++    static __thread int done;
++    if (on && !done) { done = 1; pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
++#endif
++}
++
+ void ps3_hot_thread(int slot)
+ {
+     if (slot < 0 || slot >= HOT_SLOTS) return;
++    { extern void ps3_qos_critical(void); ps3_qos_critical(); }
+     if (t_hot_slot == slot && t_hot_gen == __atomic_load_n(&s_hot_gen[slot], __ATOMIC_RELAXED)) return;
+ #ifdef _WIN32
+     AcquireSRWLockExclusive(&s_hot_lock);
+diff --git a/tools/host_window/host_window.m b/tools/host_window/host_window.m
+index 0ff11625..a0e36907 100644
+--- a/tools/host_window/host_window.m
++++ b/tools/host_window/host_window.m
+@@ -504,7 +504,18 @@ static void try_present(void)
+             }
+             g.last_pub = published;
+             const double r = g.pub_gap_s / per, k = floor(r + 0.5);
+-            g.pace_k = (g.pace_on && k >= 2 && k <= 4 && fabs(r - k) < 0.08 * k) ? (int)k : 1;
++            /* Which K to hold for: HOST_WINDOW_PACE_KS, a list of 2..4 (default "2,4": 60 and 30 fps on a 120 Hz
++             * screen). Not 3 by default: a game running just under 60 that was held to 3 refreshes stayed there,
++             * since the game's clock is steered to the hold (publish_phase) -- its frames kept arriving 25 ms
++             * apart and a 54 fps game showed exactly 40 (Dark Souls' Asylum courtyard). Unheld, frames are shown
++             * as they come. */
++            static int allow[5] = { -1 };
++            if (allow[0] < 0) {
++                const char* e = getenv("HOST_WINDOW_PACE_KS"); if (!e) e = "2,4";
++                for (int i = 0; i < 5; i++) allow[i] = 0;
++                for (const char* q = e; *q; q++) if (*q >= '2' && *q <= '4') allow[*q - '0'] = 1;
++            }
++            g.pace_k = (g.pace_on && k >= 2 && k <= 4 && allow[(int)k] && fabs(r - k) < 0.08 * k) ? (int)k : 1;
+             atomic_store(&g.ctl->pace_refreshes, (uint32_t)g.pace_k);
+             const double now = CACurrentMediaTime();
+             if (g.pace_k >= 2 && g.last_shown > 0) {
