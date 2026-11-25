@@ -45,3 +45,4 @@ self_keys.txt
 /no_flash/
 /cache/
 /.venv/
+/*.log

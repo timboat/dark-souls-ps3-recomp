@@ -25,6 +25,8 @@ EDGE_JOB = 'port/spu/job_F78892CDA94E44F0/spu_recomp.c'
 def run(args, log=None, cwd=None):
     print('  ' + ' '.join(os.path.basename(a) if i < 2 else a for i, a in enumerate(args)), flush=True)
     if log:
+        if cwd and log != os.devnull and not os.path.isabs(log):
+            log = os.path.join(cwd, log)   # the log lives next to what it describes (port/)
         with open(log, 'w') as f:
             r = subprocess.run(args, cwd=cwd, stdout=f, stderr=subprocess.STDOUT)
     else:
