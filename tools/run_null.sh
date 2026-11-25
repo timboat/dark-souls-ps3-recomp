@@ -15,7 +15,7 @@ mkdir -p "$ROOT/logs" "$ROOT/hdd0" "$ROOT/hdd1" "$ROOT/port/spu_miss"
 W() { cygpath -w "$1"; }
 unset RSX_LIVE_DRAW LD_GPU_WARM LD_GPU_TS
 export PS3_RSX_NULL=1
-export PS3_TITLE="Dark Souls (ps3recomp dev, null RSX)"
+export PS3_TITLE="Unhollowed - Dark Souls native port (dev, null RSX)"
 export PS3_HDD0_ROOT="$(W "$ROOT/hdd0")"
 export PS3_HDD1_ROOT="$(W "$ROOT/hdd1")"
 export GCM_NO_TITLE_RECYCLE=1

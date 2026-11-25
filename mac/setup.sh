@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Dark Souls (BLUS-30782) on macOS (Apple silicon): from your own disc image to a native arm64 build drawn
+# Unhollowed: Dark Souls (BLUS-30782) on macOS (Apple silicon): from your own disc image to a native arm64 build drawn
 # by ps3recomp's Metal backend. Same steps as the Windows recipe in docs/NOTES.md.
 #
 #   DSR_ISO="/path/to/Dark Souls (USA) (En,Fr,Es).iso" mac/setup.sh          # a .dkey next to it is used

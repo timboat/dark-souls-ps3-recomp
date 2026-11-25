@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run Dark Souls (BLUS-30782, ps3recomp) natively on macOS: the arm64 build in port/build_mac, drawn by the
+# Unhollowed: run Dark Souls (BLUS-30782, ps3recomp) natively on macOS: the arm64 build in port/build_mac, drawn by the
 # toolkit's Metal backend inside DarkSoulsRecomp_window (it owns the window; the game renders into shared
 # IOSurfaces). Build it first with mac/setup.sh.
 #
@@ -33,7 +33,7 @@ SIZE=${DSR_SIZE:-1280x720}
 case "$SIZE" in *[0-9]x[0-9]*) ;; *) die "DSR_SIZE=$SIZE: use <width>x<height>, e.g. 1920x1080" ;; esac
 
 LOGS=${DSR_LOG_DIR:-$D/logs}
-export PS3_TITLE="Dark Souls (ps3recomp)"
+export PS3_TITLE="Unhollowed - Dark Souls native port"
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$D/hdd0}" PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$D/hdd1}"
 # The game copies disc files into its HDD1 cache and trusts them next time: a killed run can leave them
 # truncated. Start each run without it (Demon's Souls does the same).

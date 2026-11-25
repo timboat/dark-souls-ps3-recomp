@@ -1,4 +1,4 @@
-# Dark Souls on macOS (Apple silicon)
+# Unhollowed on macOS (Apple silicon)
 
 Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status:
 **playable into the Undead Asylum** on an M2 Pro (character creation, opening movie, first area, HUD,
@@ -39,7 +39,7 @@ a `[controller]` section in mac/input.toml remaps them. Keyboard and mouse keep 
 ## Build
 
 ```sh
-git clone https://github.com/timboat/dark-souls-recomp.git && cd dark-souls-recomp
+git clone https://github.com/timboat/unhollowed.git && cd unhollowed
 chmod +x mac/*.sh
 DSR_ISO="/path/to/Dark Souls (USA) (En,Fr,Es).iso" mac/setup.sh
 ```
