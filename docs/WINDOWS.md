@@ -69,11 +69,16 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   NEW GAME, Brightness, Options, character creation with the 3D character (Edge Geometry), face / hair, "OK to
   start", the opening movie, the loading screen. **60.0 fps** throughout, audio 0% silent blocks (the FMOD
   overlays + dev_flash), no SPU code interpreted except two FMOD plugin entries (0x20F20, 0x19558: dump + lift).
-- **Blocker: the Asylum's first load never finishes on Windows** (the Mac gets through). Same with
-  SPU_FLOAT_RZ=0, so not the x86 float mode. `DSR_HANGDUMP=2` (new: dump when the renderer stops presenting)
-  shows: presented 9708, flip requests 9728, `gcm put == get == walker` (io 0x364D50): the RSX walker is idle,
-  it has run everything it was given -- the SPU command dispatcher (spu_0001, the Dantelion GCM ring task that
-  writes PUT) stopped advancing PUT. The Edge job queue is empty (outstanding 0), every recent hole was filled,
-  no cut-short jobs. Next: dump the dispatcher's SPU state at the stall (what it waits on), and compare the
-  RSX-side work the D3D12 live-draw engine does differently from the Mac's draw engine during this load
-  (NV3089 copies into main memory, reports / labels the dispatcher or HighGraphics polls).
+- **Fixed: the Asylum's first load "never finished".** It was not a game hang. With `DSR_HANGDUMP_TRACE=1`
+  (`[frames] req/presented/labelFF/get/put` each second) the game kept running: flips at 60/s, the walker
+  caught up (get == put), label 0xFF followed the flip requests. Only live-draw stopped presenting. The D3D12
+  debug layer showed why: `ld_blit_gpu` (the NV3089 GPU blit, first used for the Asylum's scene copy)
+  multiplied coordinates by the surface's `sq`, which is the resolution scale in *quarters* (4 = 1x). The
+  CopyTextureRegion box was 4x too big (4096x2880 for a 1024x720 copy), the command list's Close failed with
+  E_INVALIDARG, and the renderer switched itself off (`g.ready = 0`) with no message. Now it uses `ld_sd()` and
+  clamps to both surfaces, and a failed kick Close logs `[d3d-fail]` + DRED. Run 30: past the load into the
+  Asylum cell with the HUD, **60.0 fps**, no hang dumps.
+- New diagnostics kept: `DSR_HANGDUMP=2` (dump when presents stop), `DSR_HANGDUMP_TRACE=1`, the
+  AddressToOffset ring in the GCM hang dump, a label-0xFF tripwire, `DS_LINK_MAP` (port/build/DarkSoulsRecomp.map).
+- Next: lift the two FMOD plugin entries (0x20F20, 0x19558), check the Asylum picture against the Mac (ghost,
+  Edge holes), measure fps further in, saves / LOAD GAME, then packaging (SETUP / PLAY).
