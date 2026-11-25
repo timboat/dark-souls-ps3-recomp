@@ -352,6 +352,24 @@ Metal) or the 3070 PC.
         Kiln 57.5 (first round: 60.0 / 55.8 / 54.6 / 60.0 / 60.0 / 56.9). The 200 s walk: corridor and middle
         60.0, late 55.7 (57.1 in the first round; that short stretch varies run to run), 0 freezes; audio 58.1%
         non-silent, 0 dropouts.
+      - Third round (2026-11-25), all measured A/B and dropped (Kiln: 6 Edge workers ~99% and the RSX thread ~96%
+        busy; OneDrive held ~1 core throughout, run-to-run noise ~1 fps):
+        - One shared region body for the 8xxx loop's two entries (84B8/86A8, dispatch on ctx->pc at the top; code
+          ~360 -> ~154 KB): Blighttown 62.85 -> 63.4 us/job, Kiln 58.1 -> 56.2 fps. Each separate copy lays out
+          and allocates for its own entry's path; the i-cache saving did not show.
+        - HighGraphics' coherent stores: one word, the Edge command ring's write pointer at 0x01ADBB80 (func_00ED2050
+          and others, one store per queued command; SPU_COH_STATS: ~890k notified writes/s on that line, mostly the
+          dispatcher's own PUTLLC commits). ~8% of HighGraphics, mostly contention on the one lock-line lock. A
+          futex-style lock word instead of the pthread mutex: Izalith -0.4, Kiln +0.65 -> dropped. Skipping the
+          lock or the notify is not exact (a store between a holder's compare and copy).
+          Lead, not done: Edge workers reuse their context but spu_context_init's memset drops its coherence
+          registration every job -> a locked register (with malloc) and unregister per job (~0.6% of Edge).
+        - Constant shufb controls: in the hot regions the controls come in from outside the region (constant-pool
+          loads in the preamble); only ~76 sites (cold functions, ~0.2% of Edge) have lift-time constant controls.
+          Would need the guarded form (compare at region entry, specialized body). Not built.
+        - Parking the FMOD poll set on a coherence-watch wake (os_sync_wait_on_address, 1 ms timeout): no gain
+          (Kiln 55.45 vs 55.7, Izalith 54.23 vs 54.27); a yielding thread already gives its core away.
+        - Don't use PPU_WWATCH_MAX=0 on a hot address: the log grew to 21 GB.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
