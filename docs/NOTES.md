@@ -242,6 +242,25 @@ Metal) or the 3070 PC.
         reaches 58-59 but drops most world geometry (the extended-range fix-ups are load-bearing), so the
         float checks are not the cost; the instruction profile is flat over the Edge functions. What is left is
         Edge compute itself: lifted SPU code quality (context register traffic ~30% of samples) or less Edge work.
+      - Edge job code (2026-11-24), measured with DSR_JOBTIME=1 (spurs_job.c: average wall time per job by image
+        every 2 s; standing at the Blighttown bonfire, ~44k Edge jobs/s): 121 -> 85 us/job.
+        - tools/patch_lifted_regions.py (setup runs it on the lifted job sources): each loop of the direct-transfer
+          graph (multi-block SCCs: CF8+E38, 4D60+4D68, the 16-block 8xxx group; and blocks that loop on themselves)
+          becomes one C function with labels, the SPU registers in locals, internal transfers a goto under the same
+          guard SPU_DIRECT checks (event word read atomically), registers stored back before any other exit or
+          barrier. Every block keeps its own function. 121 -> 112 (multi-block) and 90 -> 85 (self-loops).
+        - The exact fix-up was half of CF8's time. A tally (SPU_RZL_TALLY in spu_helpers.h, define it in one
+          lifted file) showed ~93% of fix-up lanes were fm 0 x extended-range word (Edge multiplies by 0 /
+          all-ones mask words; the host gives NaN) and most of the rest zero-product or extended x extended fma.
+          spu__rzl_fix now handles those exactly in vector form (zero factor -> the addend or +0; ext x ext ->
+          sign | 0x7FFFFFFF, |product| >= 2^256) and only the rest takes the double emulation: 112 -> 95.
+        - fceq/fcgt/fcmeq/fcmgt had no arm64 vector form (scalar 64-bit keys); NEON forms: 95 -> 90.
+        - Checked: tests/test_spu_float_rz_exact.c (now also mask words, extended words, zeros with a fraction,
+          and the four compares; two deliberate bugs in the new tier were caught), frames in the tour.
+        - No gain: -mno-outline (the outliner's calls are on cold paths), a cheaper all-lanes check.
+        Tour at 60 fps (20 s each, camera turning): Blighttown 51.7 -> 54.3, Burg 52.7 -> 57.0, Izalith
+        51.8 -> 53.9, Anor Londo 52.2 -> 57.6, Firelink 53.7 -> 58.8, Kiln 50.7 -> 56.1. Edge workers ~87%
+        busy now (were ~97%); the RSX thread ~79% (rsx_vertex_fetch_many / remap_build) is close behind.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code

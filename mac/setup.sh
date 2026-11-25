@@ -167,6 +167,10 @@ for s in $steps; do
         "$VPY" tools/lift_spurs_jobs.py deps/ps3recomp port/spu_miss port/spu >port/lift_jobs.log 2>&1 ||
             fail "lift_spurs_jobs.py failed (port/lift_jobs.log)"
         "$VPY" tools/patch_lifted_jq.py port/spu || fail "patch_lifted_jq.py failed"
+        # the Edge Geometry job's loops as C loops with the SPU registers in locals (docs/NOTES.md)
+        for job in port/spu/job_*/spu_recomp.c(N); do
+            "$VPY" tools/patch_lifted_regions.py "$job" >/dev/null || fail "patch_lifted_regions.py failed ($job)"
+        done
         # frame pacing hooks for DSR_60FPS (the original 30 fps code runs without it)
         "$VPY" tools/patch_lifted_fps.py port/recompiled || fail "patch_lifted_fps.py failed"
         ovl_in=(port/spu_lsovl_db/*.json(N) logs/lsdump/*.bin(N))   # (N): an empty match is not an error
