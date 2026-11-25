@@ -261,6 +261,16 @@ Metal) or the 3070 PC.
         Tour at 60 fps (20 s each, camera turning): Blighttown 51.7 -> 54.3, Burg 52.7 -> 57.0, Izalith
         51.8 -> 53.9, Anor Londo 52.2 -> 57.6, Firelink 53.7 -> 58.8, Kiln 50.7 -> 56.1. Edge workers ~87%
         busy now (were ~97%); the RSX thread ~79% (rsx_vertex_fetch_many / remap_build) is close behind.
+      - Against RPCS3 (2026-11-24; RPCS3 v0.0.43-20662 macOS arm64, Vulkan/MoltenVK, firmware 3.70 from the disc,
+        its patch database's "Unlock FPS" for BLUS30782 by Whatcookie, uncapped). Same M2 Pro, standing still at
+        the same spot, 30 s settle, 20 s average (RPCS3: window-title FPS once a second; the warp through its
+        PINE IPC server -- ipc.yml "IPC Server enabled: true" -- writing the same GameMan fields as our G
+        command). Ours (60 cap) vs RPCS3: Blighttown 55.4 vs 35.2, Burg 53.0 vs 28.8, Izalith 50.3 vs 27.2,
+        Anor Londo 59.8 vs 47.4, Firelink 58.4 vs 34.8, Kiln 48.0 vs 28.1 (1.3-1.8x). RPCS3 ran its first visit to
+        each area (shader caches cold, 30 s settle). OneDrive held one core busy through both runs.
+      - Seen once, not reproduced: after warps Blighttown -> Blighttown -> Burg the game sat at 8-9 fps
+        (frames ~115 ms) and ignored further warps; no hang dump, no cut jobs. The same sequence ran normally
+        before and after.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
