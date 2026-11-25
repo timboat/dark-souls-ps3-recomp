@@ -226,6 +226,22 @@ Metal) or the 3070 PC.
       - Remaining limit in Blighttown/Burg/Izalith: Edge Geometry compute (6 workers ~94% busy); uncapped
         (PS3_VBLANK_HZ=240) Blighttown runs 37-41, no higher than capped. Sleeping instead of yielding in the
         dispatcher's GETLLAR wait cut its spinning but cost light scenes ~20% (command latency): reverted.
+      - Host sync overhead (2026-11-24). A SIGPROF pc sampler (DSR_PCPROF=<start s>:<secs>:<path>, in
+        cellSpursJq.c; symbolize with atos -o for the app, atos -p <pid> for system libraries) put ~40% of
+        process CPU in Blighttown in pthread mutex/condvar calls. Cut: getenv in per-job paths (cached), the MFC
+        engine lookup (cached per SPU context), done-waiter broadcasts and walker kicks only when someone waits /
+        the walker is parked, and the Edge job queue is now lock-free (sequence-numbered ring, one producer, a
+        worker reads an entry before its head CAS; workers spin DSR_JQ_SPIN=<worker>[:<dispatcher>] iterations,
+        default 4000:2000, then sleep, woken only when asleep). Cell walk 60, 0 freezes. Frame rate unchanged
+        (Blighttown 51-54, Burg 52-54, Izalith 52, Anor 52, Firelink 54, Kiln 51; spin 0/200/4000 all within
+        noise): `sample` shows the 6 Edge workers ~97% busy in the Edge job's own code (funcs 0CF8 25%, 4D68,
+        4870, 8760, 8D30), the RSX thread ~70%, ~8.5 of 10 cores busy. SIGPROF over-weights kernel time; trust
+        `sample` per thread for "who is the limit".
+        Edge worker count is capped at 6 (each is an SPU number with its own Edge output ring).
+        Tried: a cheaper all-lanes check (xtn + fmov x instead of uminv): no change. Stubbing the range check out
+        reaches 58-59 but drops most world geometry (the extended-range fix-ups are load-bearing), so the
+        float checks are not the cost; the instruction profile is flat over the Edge functions. What is left is
+        Edge compute itself: lifted SPU code quality (context register traffic ~30% of samples) or less Edge work.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code

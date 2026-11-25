@@ -396,10 +396,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..4a3e5216 100644
+index ffb6e54e..3a82c60c 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,435 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,595 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -508,11 +508,23 @@ index ffb6e54e..4a3e5216 100644
 +#if defined(__APPLE__)
 +#include <pthread/qos.h>
 +#endif
++#include <stdatomic.h>
 +typedef struct { u32 slot_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx; } dsjq_job;
 +#define DSJQ_QLEN 512u   /* queued jobs (a power of two) */
-+static dsjq_job s_jq_q[DSJQ_QLEN];
-+static u8 s_jq_slot_busy[256];      /* slot index -> a queued or running job still owns it */
++/* The queue is lock-free on its fast path (one producer: the dispatcher's thread; the Edge workers consume).
++ * Each ring entry carries a sequence number: the producer fills entry t % QLEN and publishes it with
++ * seq = t + 1 (release); a worker claims it by CAS on the head once seq == head + 1. The in-flight bound
++ * (< QLEN) keeps the producer from wrapping onto an entry a worker has not read. The mutex and condition
++ * variables are only for sleeping: a worker that finds the queue empty spins briefly, then sleeps, and the
++ * producer takes the mutex to signal only when someone is asleep (same for the dispatcher's own waits).
++ * With one mutex, a broadcast per job and the walker kick per job, ~a third of the process's CPU time in
++ * Blighttown was kernel time in pthread mutex/condvar calls. */
++typedef struct { _Atomic u32 seq; dsjq_job j; } dsjq_entry;
++static dsjq_entry s_jq_q[DSJQ_QLEN];
++static _Atomic u8 s_jq_slot_busy[256];      /* slot index -> a queued or running job still owns it */
 +static unsigned long long s_jq_slot_waits;
++static _Atomic unsigned s_jq_done_waiters;   /* the dispatcher asleep on s_jq_cv_done */
++static _Atomic unsigned s_jq_sleepers;       /* workers asleep on s_jq_cv_work */
 +/* Private descriptor copies (DSR_JQ_PRIVATE, on by default). Waiting for the game's own 43-slot ring
 + * (above) is correct but serialized the pipeline: one long job kept its slot busy, the dispatcher could not
 + * push the job that reuses it, the queue drained and the other workers idled (the Asylum courtyard: workers
@@ -521,10 +533,10 @@ index ffb6e54e..4a3e5216 100644
 + * from that copy, which stays put until the job finishes; the game's slot is free as soon as push returns. */
 +#define DSJQ_NCOPY 512u
 +#define DSJQ_COPY_SIZE 1024u
-+static u8 s_jq_copy_busy[DSJQ_NCOPY];
++static _Atomic u8 s_jq_copy_busy[DSJQ_NCOPY];
 +static unsigned s_jq_copy_next;
 +static int s_jq_private = -1;
-+static unsigned s_jq_head, s_jq_tail, s_jq_outstanding;
++static _Atomic unsigned s_jq_head, s_jq_tail, s_jq_outstanding;
 +static pthread_mutex_t s_jq_mu = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_cond_t s_jq_cv_work = PTHREAD_COND_INITIALIZER, s_jq_cv_done = PTHREAD_COND_INITIALIZER;
 +static int s_jq_workers = -1;
@@ -536,6 +548,70 @@ index ffb6e54e..4a3e5216 100644
 +typedef struct { u32 n, slot, worker, done, exit_pc, exit_status, exit_stop, cut, hole, hole_before, hole_after; u8 desc[256]; } dsjq_hist;
 +static dsjq_hist* s_jq_hist;
 +static int s_jq_hist_on = -1;
++/* spin iterations before sleeping: DSR_JQ_SPIN=<worker>[:<dispatcher>] (tuning knob) */
++static unsigned dsjq_spin_limit(int disp)
++{
++    static unsigned lim[2]; static int init;
++    if (!init) {
++        lim[0] = 4000u; lim[1] = 2000u;
++        const char* e = getenv("DSR_JQ_SPIN");
++        if (e && *e) { lim[0] = (unsigned)strtoul(e, NULL, 0); const char* c = strchr(e, ':'); lim[1] = c ? (unsigned)strtoul(c + 1, NULL, 0) : lim[0]; }
++        init = 1;
++    }
++    return lim[disp];
++}
++/* a queued entry is published: seq == head + 1 */
++static inline int dsjq_nonempty(void)
++{
++    const unsigned h = atomic_load_explicit(&s_jq_head, memory_order_acquire);
++    return atomic_load_explicit(&s_jq_q[h % DSJQ_QLEN].seq, memory_order_acquire) == h + 1u;
++}
++static inline int dsjq_try_take(dsjq_job* out)
++{
++    unsigned h = atomic_load_explicit(&s_jq_head, memory_order_acquire);
++    for (;;) {
++        dsjq_entry* e = &s_jq_q[h % DSJQ_QLEN];
++        if (atomic_load_explicit(&e->seq, memory_order_acquire) != h + 1u) return 0;
++        /* read before claiming: a successful CAS proves head was still h, so entries h..tail-1 were all
++         * unclaimed and counted in outstanding (< cap < QLEN), so the producer cannot have wrapped onto h.
++         * (Copying after the CAS would not be safe on the bound alone: jobs finish out of order.) */
++        const dsjq_job tmp = e->j;
++        if (atomic_compare_exchange_weak_explicit(&s_jq_head, &h, h + 1u, memory_order_acq_rel, memory_order_acquire)) {
++            *out = tmp;
++            return 1;
++        }
++    }
++}
++/* the dispatcher waits (queue full, a busy descriptor copy, a sync) until cond() holds */
++static void dsjq_wait_until(int (*cond)(void*), void* arg)
++{
++    for (unsigned spin = 0; !cond(arg); ) {
++        if (++spin < dsjq_spin_limit(1)) {
++#if defined(__aarch64__)
++            __asm__ volatile("yield");
++#endif
++            continue;
++        }
++        pthread_mutex_lock(&s_jq_mu);
++        atomic_fetch_add(&s_jq_done_waiters, 1);
++        atomic_thread_fence(memory_order_seq_cst);
++        if (!cond(arg)) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        atomic_fetch_sub(&s_jq_done_waiters, 1);
++        pthread_mutex_unlock(&s_jq_mu);
++        spin = 0;
++    }
++}
++typedef struct { unsigned cap; int idx; int is_copy; } dsjq_room_arg;
++static int dsjq_has_room(void* p)
++{
++    const dsjq_room_arg* a = (const dsjq_room_arg*)p;
++    if (atomic_load_explicit(&s_jq_outstanding, memory_order_acquire) >= a->cap) return 0;
++    if (a->idx < 0) return 1;
++    return a->is_copy ? !atomic_load_explicit(&s_jq_copy_busy[a->idx], memory_order_acquire)
++                      : !atomic_load_explicit(&s_jq_slot_busy[a->idx], memory_order_acquire);
++}
++static int dsjq_drained(void* p) { (void)p; return atomic_load_explicit(&s_jq_outstanding, memory_order_acquire) == 0; }
++
 +static void* dsjq_worker(void* arg)
 +{
 +    /* Each worker is its own SPU to the job (cellSpursGetCurrentSpuId, LS 0x1C8): Edge keeps per-SPU
@@ -553,11 +629,25 @@ index ffb6e54e..4a3e5216 100644
 +    pthread_setname_np(pthread_self(), "spu edge job");
 +#endif
 +    for (;;) {
-+        pthread_mutex_lock(&s_jq_mu);
-+        while (s_jq_head == s_jq_tail) pthread_cond_wait(&s_jq_cv_work, &s_jq_mu);
-+        dsjq_job j = s_jq_q[s_jq_head % DSJQ_QLEN]; s_jq_head++;
++        dsjq_job j;
++        for (unsigned spin = 0;; ) {
++            if (dsjq_try_take(&j)) break;
++            if (++spin < dsjq_spin_limit(0)) {
++#if defined(__aarch64__)
++                __asm__ volatile("yield");
++#endif
++                continue;
++            }
++            /* sleep until a push (Dekker with the producer: sleepers++ then re-check, fenced) */
++            pthread_mutex_lock(&s_jq_mu);
++            atomic_fetch_add(&s_jq_sleepers, 1);
++            atomic_thread_fence(memory_order_seq_cst);
++            if (!dsjq_nonempty()) pthread_cond_wait(&s_jq_cv_work, &s_jq_mu);
++            atomic_fetch_sub(&s_jq_sleepers, 1);
++            pthread_mutex_unlock(&s_jq_mu);
++            spin = 0;
++        }
 +        s_jq_cur[(uintptr_t)arg % 6] = j.slot_ea;
-+        pthread_mutex_unlock(&s_jq_mu);
 +        spu_workload_dispatch_job(vm_base + j.ea_bin, j.size_bin, j.slot_ea, j.size);
 +        if (s_jq_hist) {
 +            extern __thread uint32_t g_spurs_job_exit_pc, g_spurs_job_exit_status, g_spurs_job_exit_stop, g_spurs_job_cut;
@@ -568,14 +658,16 @@ index ffb6e54e..4a3e5216 100644
 +        }
 +        /* The job filled a command-buffer hole the RSX may be parked on: wake the walker now rather
 +         * than at its next 4 ms look (once per hole, on the frame's critical path). */
-+        { extern void cellGcm_fifo_kick(void); cellGcm_fifo_kick(); }
-+        pthread_mutex_lock(&s_jq_mu);
++        { extern volatile int g_gcm_walker_parked; extern void cellGcm_fifo_kick(void);
++          if (g_gcm_walker_parked) cellGcm_fifo_kick(); }   /* a kick per job took a lock + broadcast 9k times/s */
 +        s_jq_cur[(uintptr_t)arg % 6] = 0;
-+        if (j.copy_idx < DSJQ_NCOPY) s_jq_copy_busy[j.copy_idx] = 0;
-+        else s_jq_slot_busy[j.slot_idx & 255] = 0;
-+        s_jq_outstanding--;
-+        pthread_cond_broadcast(&s_jq_cv_done);
-+        pthread_mutex_unlock(&s_jq_mu);
++        if (j.copy_idx < DSJQ_NCOPY) atomic_store_explicit(&s_jq_copy_busy[j.copy_idx], 0, memory_order_release);
++        else atomic_store_explicit(&s_jq_slot_busy[j.slot_idx & 255], 0, memory_order_release);
++        atomic_fetch_sub_explicit(&s_jq_outstanding, 1, memory_order_release);
++        atomic_thread_fence(memory_order_seq_cst);
++        if (atomic_load_explicit(&s_jq_done_waiters, memory_order_relaxed)) {
++            pthread_mutex_lock(&s_jq_mu); pthread_cond_broadcast(&s_jq_cv_done); pthread_mutex_unlock(&s_jq_mu);
++        }
 +    }
 +    return NULL;
 +}
@@ -616,19 +708,19 @@ index ffb6e54e..4a3e5216 100644
 +    const u32 slot_idx = (n % nslots) & 255;
 +    u32 copy_idx = DSJQ_NCOPY;
 +    if (s_jq_workers) {
-+        pthread_mutex_lock(&s_jq_mu);
 +        if (priv) {
 +            copy_idx = s_jq_copy_next % DSJQ_NCOPY;
-+            if (s_jq_copy_busy[copy_idx]) s_jq_slot_waits++;
-+            while (s_jq_outstanding >= cap || s_jq_copy_busy[copy_idx]) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++            if (atomic_load(&s_jq_copy_busy[copy_idx])) s_jq_slot_waits++;
++            dsjq_room_arg ra = { cap, (int)copy_idx, 1 };
++            dsjq_wait_until(dsjq_has_room, &ra);
 +            s_jq_copy_next++;
 +        } else {
 +            static int guard = -1; if (guard < 0) { const char* g = getenv("DSR_JQ_SLOT_GUARD"); guard = !(g && *g == '0'); }
-+            if (!guard) s_jq_slot_busy[slot_idx] = 0;   /* A/B: the old count-only bound */
-+            if (s_jq_slot_busy[slot_idx]) s_jq_slot_waits++;
-+            while (s_jq_outstanding >= cap || s_jq_slot_busy[slot_idx]) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++            if (!guard) atomic_store(&s_jq_slot_busy[slot_idx], 0);   /* A/B: the old count-only bound */
++            if (atomic_load(&s_jq_slot_busy[slot_idx])) s_jq_slot_waits++;
++            dsjq_room_arg ra = { cap, (int)slot_idx, 0 };
++            dsjq_wait_until(dsjq_has_room, &ra);
 +        }
-+        pthread_mutex_unlock(&s_jq_mu);
 +    }
 +    const u32 slot_ea = buf + (n % nslots) * slotsz;
 +    n++;
@@ -654,19 +746,24 @@ index ffb6e54e..4a3e5216 100644
 +                n, port, lsa, slot_ea, ea_bin, size_bin, s_jq_syncs, s_jq_slot_waits);
 +    if (ea_bin && size_bin && ea_bin < 0x10000000u) {
 +        if (s_jq_workers) {
-+            pthread_mutex_lock(&s_jq_mu);
 +            u32 run_ea = slot_ea;
 +            if (copy_idx < DSJQ_NCOPY) {
 +                run_ea = VM_HLE_INJECT_BASE + 0x00E00000u + copy_idx * DSJQ_COPY_SIZE;
 +                memcpy(vm_base + run_ea, vm_base + slot_ea, size);
-+                s_jq_copy_busy[copy_idx] = 1;
++                atomic_store_explicit(&s_jq_copy_busy[copy_idx], 1, memory_order_relaxed);
 +            } else {
-+                s_jq_slot_busy[slot_idx] = 1;
++                atomic_store_explicit(&s_jq_slot_busy[slot_idx], 1, memory_order_relaxed);
 +            }
-+            s_jq_q[s_jq_tail % DSJQ_QLEN] = (dsjq_job){ run_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx }; s_jq_tail++;
-+            s_jq_outstanding++;
-+            pthread_cond_signal(&s_jq_cv_work);
-+            pthread_mutex_unlock(&s_jq_mu);
++            atomic_fetch_add_explicit(&s_jq_outstanding, 1, memory_order_relaxed);
++            const unsigned t = atomic_load_explicit(&s_jq_tail, memory_order_relaxed);
++            dsjq_entry* e = &s_jq_q[t % DSJQ_QLEN];
++            e->j = (dsjq_job){ run_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx };
++            atomic_store_explicit(&e->seq, t + 1u, memory_order_release);   /* publish */
++            atomic_store_explicit(&s_jq_tail, t + 1u, memory_order_relaxed);
++            atomic_thread_fence(memory_order_seq_cst);
++            if (atomic_load_explicit(&s_jq_sleepers, memory_order_relaxed)) {
++                pthread_mutex_lock(&s_jq_mu); pthread_cond_signal(&s_jq_cv_work); pthread_mutex_unlock(&s_jq_mu);
++            }
 +        } else {
 +            spu_workload_dispatch_job(vm_base + ea_bin, size_bin, slot_ea, size);
 +        }
@@ -678,11 +775,7 @@ index ffb6e54e..4a3e5216 100644
 +void ds_jq_spu_sync(spu_context* ctx)
 +{
 +    s_jq_syncs++;
-+    if (s_jq_workers > 0) {
-+        pthread_mutex_lock(&s_jq_mu);
-+        while (s_jq_outstanding) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
-+        pthread_mutex_unlock(&s_jq_mu);
-+    }
++    if (s_jq_workers > 0) dsjq_wait_until(dsjq_drained, NULL);
 +    ctx->gpr[3]._u32[0] = 0;
 +    SPU_RET(ctx);
 +}
@@ -835,6 +928,73 @@ index ffb6e54e..4a3e5216 100644
 +    if (dt < 0.001) dt = 0.001;
 +    return (double)(float)dt;           /* frsp: the game reads a single */
 +}
++
++/* DSR_PCPROF=<start s>:<seconds>:<path>: an instruction-level CPU profile. SIGPROF (ITIMER_PROF, ~1 kHz of
++ * process CPU time) records the interrupted thread's pc; after the window the histogram goes to <path> as
++ * "count pc" lines plus the main image's slide, for `atos -o DarkSoulsRecomp -l <load>` (tools: annotate the
++ * hot instructions of lifted functions). macOS/arm64 only; off by default. */
++#if defined(__APPLE__) && defined(__aarch64__)
++#include <signal.h>
++#include <sys/time.h>
++#include <mach-o/dyld.h>
++#include <sys/ucontext.h>
++#define PCPROF_N (1u << 22)
++static uint64_t* s_pcprof;
++static volatile uint32_t s_pcprof_i;
++static volatile int s_pcprof_on;
++static void pcprof_handler(int sig, siginfo_t* si, void* uc_)
++{
++    (void)sig; (void)si;
++    if (!s_pcprof_on) return;
++    ucontext_t* uc = (ucontext_t*)uc_;
++    const uint32_t i = __atomic_fetch_add(&s_pcprof_i, 1, __ATOMIC_RELAXED);
++    if (i < PCPROF_N) s_pcprof[i] = (uint64_t)uc->uc_mcontext->__ss.__pc;
++}
++static int pcprof_cmp(const void* a, const void* b)
++{
++    const uint64_t x = *(const uint64_t*)a, y = *(const uint64_t*)b;
++    return x < y ? -1 : x > y;
++}
++static void* pcprof_thread(void* arg)
++{
++    char path[512]; double start = 0, secs = 0;
++    const char* e = (const char*)arg;
++    if (sscanf(e, "%lf:%lf:%511s", &start, &secs, path) != 3) return NULL;
++    s_pcprof = (uint64_t*)calloc(PCPROF_N, sizeof(uint64_t));
++    if (!s_pcprof) return NULL;
++    usleep((useconds_t)(start * 1e6));
++    struct sigaction sa; memset(&sa, 0, sizeof sa);
++    sa.sa_sigaction = pcprof_handler; sa.sa_flags = SA_SIGINFO | SA_RESTART;
++    sigaction(SIGPROF, &sa, NULL);
++    struct itimerval it = { { 0, 1000 }, { 0, 1000 } };
++    s_pcprof_on = 1;
++    setitimer(ITIMER_PROF, &it, NULL);
++    usleep((useconds_t)(secs * 1e6));
++    struct itimerval off = { { 0, 0 }, { 0, 0 } };
++    setitimer(ITIMER_PROF, &off, NULL);
++    s_pcprof_on = 0;
++    uint32_t n = s_pcprof_i; if (n > PCPROF_N) n = PCPROF_N;
++    qsort(s_pcprof, n, sizeof(uint64_t), pcprof_cmp);
++    FILE* f = fopen(path, "w");
++    if (!f) return NULL;
++    fprintf(f, "# samples %u load 0x%llx slide 0x%llx\n", n, (unsigned long long)(uintptr_t)_dyld_get_image_header(0),
++            (unsigned long long)_dyld_get_image_vmaddr_slide(0));
++    for (uint32_t i = 0; i < n; ) {
++        uint32_t j = i; while (j < n && s_pcprof[j] == s_pcprof[i]) j++;
++        fprintf(f, "%u 0x%llx\n", j - i, (unsigned long long)s_pcprof[i]);
++        i = j;
++    }
++    fclose(f);
++    fprintf(stderr, "[pcprof] %u samples -> %s\n", n, path);
++    return NULL;
++}
++__attribute__((constructor)) static void pcprof_start(void)
++{
++    const char* e = getenv("DSR_PCPROF");
++    if (!e || !*e) return;
++    pthread_t t; pthread_create(&t, NULL, pcprof_thread, (void*)e); pthread_detach(t);
++}
++#endif
 diff --git a/libs/spurs/spurs_taskset.c b/libs/spurs/spurs_taskset.c
 index d626d4aa..a23d44ff 100644
 --- a/libs/spurs/spurs_taskset.c
@@ -855,7 +1015,7 @@ index d626d4aa..a23d44ff 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..d8a827c5 100644
+index 99f5da2d..702a3d40 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1010,6 +1010,66 @@ static u32 gcm_io2ea(u32 io)
@@ -925,7 +1085,15 @@ index 99f5da2d..d8a827c5 100644
  /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
   * recycle path teleports these when it resets a ring without a JUMP command. */
  /* Milliseconds on a monotonic clock, for the runtime's own timeouts and rate
-@@ -1345,6 +1405,22 @@ static void nv3089_blit(void)
+@@ -1029,6 +1089,7 @@ unsigned long long ps3_ms_now(void)
+ static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
+ static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
+ static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
++volatile int g_gcm_walker_parked;      /* the last drain stopped on a park: a job filling a hole should kick */
+ /* The park the walker is waiting on (0 = none), the `put` it saw there, and
+  * since when it has stood with that put: the jump-park grace in the walker. */
+ static u32 park_off, park_put;
+@@ -1345,6 +1406,22 @@ static void nv3089_blit(void)
      u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
               : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
      u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
@@ -948,7 +1116,7 @@ index 99f5da2d..d8a827c5 100644
      if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
      /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
       * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
-@@ -1585,7 +1661,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+@@ -1585,7 +1662,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
   * chain that led there rather than raw memory around it. */
  #define GCM_TRACE_N 64
  static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
@@ -958,7 +1126,7 @@ index 99f5da2d..d8a827c5 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -1888,6 +1965,39 @@ void* cellGcm_fifo_kick_event(void)
+@@ -1888,6 +1966,39 @@ void* cellGcm_fifo_kick_event(void)
      return (void*)s_gcm_kick_ev;
  }
  
@@ -998,7 +1166,15 @@ index 99f5da2d..d8a827c5 100644
  /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
   * the kick above was created, signalled -- and waited on by nobody, so a
   * starved guest still paid the full tick. Waiting here instead costs nothing
-@@ -2518,8 +2628,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2370,6 +2481,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+     }
+ 
+     u32 start_off = s_fifo_getoff;
++    g_gcm_walker_parked = 0;   /* set again if this drain stops on a park */
+     /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
+     static int s_drain_every = -1;
+     if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
+@@ -2518,8 +2630,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -1011,7 +1187,7 @@ index 99f5da2d..d8a827c5 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,6 +2808,14 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2696,12 +2810,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -1026,7 +1202,14 @@ index 99f5da2d..d8a827c5 100644
                            gcm_fifo_dump_around(s_fifo_getoff);
                            gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                        }
-@@ -4569,14 +4689,29 @@ u32 cellGcmGetVBlankCount(void)
+                   }
+                   why = "parked";
+                   s_park_pass = 1;
++                  g_gcm_walker_parked = 1;
+                   break;
+               }
+               if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
+@@ -4569,14 +4692,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -1672,7 +1855,7 @@ index f44e444c..27259c3f 100644
  #define VMX_FAST2(name)
  #define VMX_FAST3(name)
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index e8928cd7..541fcf43 100644
+index e8928cd7..9399ee08 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
@@ -1710,7 +1893,27 @@ index e8928cd7..541fcf43 100644
      /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
       * gave cellGame, else a neutral name. It used to fall back to a specific
       * other title, so every port announced itself as that game. */
-@@ -1410,6 +1423,9 @@ static void pgo_dump_start(void)
+@@ -774,7 +787,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+          * it's never posted (producer signals a condvar, never enqueues). Inject a q3
+          * event periodically to test whether delivering the completion advances the
+          * game's state machine to instantiate + display the (force-parsed) menu movie. */
+-        if (getenv("YDKJ_INJECT_Q3")) {
++        static const int inject_q3 = getenv("YDKJ_INJECT_Q3") != NULL;   /* once: getenv locks */
++        if (inject_q3) {
+             static int s_q3=0; const char* qe=getenv("YDKJ_INJECT_Q3"); uint32_t qid=(uint32_t)strtoul(qe,0,0); if(qid==0||qid==1) qid=3;
+             if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
+               static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
+@@ -790,7 +804,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+ #else
+             if (rsx_pump_messages() != 0) ps3_host_quit("window closed");
+ #endif
+-            if (getenv("YDKJ_PACETRACE")) {
++            static const int pacetrace = getenv("YDKJ_PACETRACE") != NULL;
++            if (pacetrace) {
+                 static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
+                 s_pf += fired; s_pres++;
+                 ULONGLONG t0=GetTickCount64(); rsx_present_frame(); ULONGLONG t1=GetTickCount64();
+@@ -1410,6 +1425,9 @@ static void pgo_dump_start(void)
  
  int main(int argc, char** argv)
  {
@@ -1781,7 +1984,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..79bb256b 100644
+index b2cb61eb..a2c1ba33 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -1814,7 +2017,23 @@ index b2cb61eb..79bb256b 100644
          __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
      }
      if (!on) return ~0ull;
-@@ -530,6 +537,16 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -469,7 +476,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+ #else
+ static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
+ #endif
++static inline mfc_engine* mfc_for_cached_lookup(spu_context* ctx);
+ static inline mfc_engine* mfc_for(spu_context* ctx)
++{
++    if (__builtin_expect(ctx->mfc_engine_cache != NULL, 1)) return (mfc_engine*)ctx->mfc_engine_cache;
++    mfc_engine* e = mfc_for_cached_lookup(ctx);
++    ctx->mfc_engine_cache = e;
++    return e;
++}
++static inline mfc_engine* mfc_for_cached_lookup(spu_context* ctx)
+ {
+     uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
+     if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
+@@ -530,9 +545,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -1831,7 +2050,11 @@ index b2cb61eb..79bb256b 100644
  void spu_mfc_release(spu_context* ctx)
  {
      if (!ctx) return;
-@@ -933,6 +950,7 @@ static int spu_mfc_light_on(void)
++    ctx->mfc_engine_cache = NULL;
+     AcquireSRWLockExclusive(&s_mfc_claim_lock);
+     for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
+         if ((*link)->ctx != ctx) continue;
+@@ -933,6 +959,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -1839,7 +2062,7 @@ index b2cb61eb..79bb256b 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1157,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1166,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -1848,7 +2071,7 @@ index b2cb61eb..79bb256b 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1211,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1220,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -1857,7 +2080,7 @@ index b2cb61eb..79bb256b 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1495,6 +1517,47 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1526,47 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -1905,7 +2128,7 @@ index b2cb61eb..79bb256b 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2705,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2714,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -1950,7 +2173,7 @@ index b2cb61eb..79bb256b 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3723,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3732,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -1962,7 +2185,7 @@ index b2cb61eb..79bb256b 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3831,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3840,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -1998,6 +2221,22 @@ index b2cb61eb..79bb256b 100644
                spu_interp_run(ctx, p);
                return;
            } }
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+index d2bc7bbf..84d67d04 100644
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -442,6 +442,11 @@ typedef struct spu_context {
+     volatile int      lr_waiting;
+     volatile long     lr_seq;
+     volatile uint64_t lr_notify_ns;
++    /* This context's MFC engine (spu_channels.c mfc_for), cached here: an engine is freed only by
++     * spu_mfc_release of this same context, which clears it, so no lock or generation check is needed.
++     * The thread-local cache it replaces was invalidated by every other context's release, and each miss
++     * took the registry's rwlock -- with ~9k Edge jobs/s, contended on every DMA. */
++    void*             mfc_engine_cache;
+ } spu_context;
+ 
+ /* event_status is written from more than one host thread: the SPU's own
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
 index 3b291330..9eae4962 100644
 --- a/runtime/spu/spu_dma.h
@@ -2385,7 +2624,7 @@ index 38f2b29f..c5e473c0 100644
 +    }
 +}
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 60a452cf..490f5653 100644
+index 60a452cf..8a4d6ca0 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -42,6 +42,7 @@
@@ -2478,7 +2717,38 @@ index 60a452cf..490f5653 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 4))
            fprintf(stderr,
-@@ -400,10 +458,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -335,7 +393,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * its DMA and atomic EAs from these words, so when a job spins on a
+      * lock-line address that is not backed, this is what to read first. */
+     { static int _d = 0;
+-      if (getenv("SPURS_JOB_DESCDUMP") && PS3_LOG_FIRST(_d, 4)) {
++      static int descdump = -1;   /* getenv takes the process's environment lock: once, not per job */
++      if (descdump < 0) { const char* e = getenv("SPURS_JOB_DESCDUMP"); descdump = e ? (atoi(e) > 0 ? atoi(e) : 1) : 0; }
++      if (descdump && PS3_LOG_FIRST(_d, 4)) {
+           fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
+           for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
+               if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
+@@ -346,7 +406,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+            * data (past JH_SIZE) and dump what they point at. The job reads its
+            * parameters from there, so a wild DMA/atomic address usually
+            * originates in one of these blocks. */
+-          if (atoi(getenv("SPURS_JOB_DESCDUMP")) >= 2) {
++          if (descdump >= 2) {
+               for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
+                   uint32_t v = g32(job_ea + o);
+                   if (v < 0x10000u || v >= 0xD0000000u) continue;
+@@ -365,7 +425,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+      * The header's input-DMA-list/io fields are legitimately zero for it. Dump
+      * the user data + that command block so the bail path is attributable. */
+     uint32_t dump_cmd = 0;
+-    if (getenv("SPURS_JOB_DUMP")) {
++    static int jobdump = -1;
++    if (jobdump < 0) jobdump = getenv("SPURS_JOB_DUMP") ? 1 : 0;
++    if (jobdump) {
+         uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
+         uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
+         fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
+@@ -400,10 +462,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -2491,7 +2761,7 @@ index 60a452cf..490f5653 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -411,18 +467,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -411,18 +471,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -2515,7 +2785,7 @@ index 60a452cf..490f5653 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -430,7 +486,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -430,7 +490,11 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -2528,7 +2798,7 @@ index 60a452cf..490f5653 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -438,29 +498,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -438,29 +502,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -2568,16 +2838,19 @@ index 60a452cf..490f5653 100644
      g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
      if (dsz >= 0x50) {
          const uint32_t cb = g32(job_ea + 0x4C);
-@@ -474,7 +536,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -472,9 +538,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+           fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
+                   job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
  
-     if (getenv("SPURS_JOB_DUMP")) {
+-    if (getenv("SPURS_JOB_DUMP")) {
++    if (jobdump) {
          fprintf(stderr, "[spurs-job] job 0x%08X exit: status=0x%X stop=0x%X pc=0x%05X\n",
 -                job_ea, ctx.status, ctx.stop_code, ctx.pc);
 +                job_ea, c->status, c->stop_code, c->pc);
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -489,9 +551,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -489,9 +555,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
