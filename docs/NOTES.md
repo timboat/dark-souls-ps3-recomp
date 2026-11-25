@@ -285,6 +285,43 @@ Metal) or the 3070 PC.
       - Seen once, not reproduced: after warps Blighttown -> Blighttown -> Burg the game sat at 8-9 fps
         (frames ~115 ms) and ignored further warps; no hang dump, no cut jobs. The same sequence ran normally
         before and after.
+      - Blighttown to 60 (2026-11-25). Measured standing at the Blighttown bonfire, 30 s, no frame dump (the test
+        scripts' PS3RECOMP_METAL_FRAME_DUMP itself cost ~1-1.5 fps: a fence wait and 921,600 fwrite calls every
+        120 frames; mac/play.sh never sets it). Same script, A/B: 52.3 fps / Edge 95.5 us/job before.
+        - Edge job code (exact): 77.5 us/job, 55.0 fps.
+          - LS accessors without the debug-probe gate in the Edge job (SPU_LS_NODIAG, spu_context.h; set by
+            patch_lifted_regions.py). The gate was a reload and a branch per access, and its never-taken call made
+            clang keep ~80 live vectors around a call (only v8-v15's low halves survive one): 84B8's static spill
+            loads 5966 -> 3560.
+          - Regions load ctx->ls once and evaluate the SPU_DIRECT guard once at entry (rg_fast); per edge only
+            when it is false (interrupts enabled ...).
+          - NEON shli/shlhi/rotmi/rotmhi (scalar loops: inside regions SROA split the operands into i64 pieces,
+            ~10 general-register instructions each); constant shlqbyi/rotqbyi by whole words as EXT, by 0 as a move.
+          - Lean RZ fa/fm/fma flush a zero result with an FADD of +0 (under RZ + FZ: -0 + +0 = +0) instead of
+            compare + mask.
+          Tests: test_spu_int_neon.c (the four shifts), test_spu_float_rz_exact.c (an FADD of -0 instead is caught),
+          the constant shifts against their _ref forms.
+        - Cores given back (59.6 fps):
+          - FMOD's SPURS mixer (image 10, spu_0009, the 100%-busy "spu job" thread -- not the Edge dispatcher)
+            polls two job counters alternately, GETLLAR each in turn; the single-line backoff never saw a repeat.
+            spu_channels.c spu_llar_pollset: up to 4 lines polled in turn, unchanged, reads < 20 us apart = idle;
+            after 200 us yield, after 2 ms sleep 50 us. Single-line loops (the Edge dispatcher) unchanged: the
+            Asylum walk holds 60 (corridor 60.0, middle 60.0).
+          - The audio mix pacer (cellAudio.c, a real-time thread) yielded through the last 1.5 ms of each 5.33 ms
+            block and spun the last 0.2 ms: it sleeps to the deadline now. AUDIO_RATE: 187.5 blocks/s, 0
+            underruns, worst gap 5.7 ms; the 200 s walk's recording 58.1% non-silent (57.5% before), 0 dropouts.
+          - Pool-thread stack trim: madvise(MADV_FREE) of the whole ~240 MB below the kept part, every 250 ms per
+            thread, took ~35 ms a call under the VM map lock. Now only [lowest used page, top) found with mincore
+            (bisection), and nothing when the top trimmable page is untouched.
+        - Also (59.8 fps, min 59.0): NEON PPU vector compares (vcmpequ*/vcmpgt*/vcmp*fp/vcmpbfp; 13 ops, 3M
+          vectors, runtime/ppu/tests/test_ppu_vmx_cmp.c), and a fragment program the memo cannot hold no longer
+          evicts a valid entry before finding out (it runs twice per draw).
+        Standing tour (20 s each, as in the RPCS3 comparison; that run had the frame dump on): Blighttown
+        55.4 -> 60.0, Burg 53.0 -> 55.8, Izalith 50.3 -> 54.6, Anor Londo 59.8 -> 60.0, Firelink 58.4 -> 60.0,
+        Kiln 48.0 -> 56.9. Burg, Izalith and Kiln are still below 60.
+        Not done (from the same analysis): the window fast path for indexed Edge draws in rsx_vertex_fetch_many,
+        constants patched in place defeating the fragment-program memo, TLS in ps3_indirect_call (7 thread-locals
+        per call), parking pollers on a coherence-watch wake instead of a 50 us sleep, merging 84B8/86A8.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code

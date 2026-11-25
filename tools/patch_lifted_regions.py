@@ -22,6 +22,11 @@ transfers as a goto. The semantics are SPU_DIRECT's, exactly:
 Every block keeps its own function (the function table, indirect branches and the slow path use them), and a
 region keeps its entry block's symbol. Storing back is always safe (the locals stay valid), so the rules can
 only cost time, not change results.
+Also, per region: ctx->ls is loaded once at entry (LS accesses use spu_ls_read128_b/write128_b on it), and the
+edge guard is evaluated once at entry as rg_fast (g_spu_direct, steps, no interrupts enabled, no stack-reset
+hint on any internal target), falling back to RG_DIRECT_OK per edge when it is false. A hint or g_spu_direct
+changed by another thread is then seen at the next region entry. The file gets SPU_LS_NODIAG: the LS debug
+probes (SPU_LS_WATCH, SPU_SMC_WATCH, SPU_LS_LOWREAD) do not see this job's accesses.
 
     python tools/patch_lifted_regions.py port/spu/job_F78892CDA94E44F0/spu_recomp.c   # idempotent
 """
@@ -101,7 +106,15 @@ def region(prefix, entry, comp, bodies):
     flush = " ".join(f"ctx->gpr[{n}] = r{n};" for n in wr)
     load = " ".join(f"r{n} = ctx->gpr[{n}];" for n in regs)
     inside = set(comp)
-    out = [f"        u128 {', '.join(f'r{n}' for n in regs)}; {MARK}", f"        {load}"]
+    targets = sorted({int(m.group(1), 16) for b in comp for ln in bodies[b] for m in DIRECT_RE.finditer(ln)
+                      if m.group(3) in inside})
+    hints = " | ".join(f"g_spu_stack_reset_hint[{(t >> 2) & 1023}u]" for t in targets) or "0"
+    out = [f"        u128 {', '.join(f'r{n}' for n in regs)}; {MARK}", f"        {load}",
+           "        uint8_t* const rg_ls = ctx->ls; (void)rg_ls;",
+           # what RG_DIRECT_OK checks on every internal edge, once: none of it changes inside a region (steps and
+           # ctx->ls belong to the drain loop; int_enable changes only in bie/bid/iret, barriers that a region
+           # never contains). With interrupts enabled every edge still reads the event word.
+           f"        const int rg_fast = g_spu_direct > 0 && ctx->steps && !ctx->int_enable && !({hints}); (void)rg_fast;"]
     order = [entry] + sorted(b for b in comp if b != entry)
     for b in order:
         out.append(f"rg_{b}: ;")
@@ -116,10 +129,12 @@ def region(prefix, entry, comp, bodies):
             def edge(m):
                 pc, fn, tgt = m.group(1), m.group(2), m.group(3)
                 if tgt in inside:
-                    return (f"{{ ctx->pc = {pc}; if (__builtin_expect(RG_DIRECT_OK(ctx, {pc}), 1)) goto rg_{tgt}; "
+                    return (f"{{ ctx->pc = {pc}; if (__builtin_expect(rg_fast || RG_DIRECT_OK(ctx, {pc}), 1)) goto rg_{tgt}; "
                             f"{flush} SPU_DIRECT(ctx, {pc}, {fn}); }}")
                 return f"{{ {flush} SPU_DIRECT(ctx, {pc}, {fn}); }}"
             st = DIRECT_RE.sub(edge, st)
+            st = st.replace("spu_ls_read128(ctx, ", "spu_ls_read128_b(ctx, rg_ls, ")
+            st = st.replace("spu_ls_write128(ctx, ", "spu_ls_write128_b(ctx, rg_ls, ")
             st = RET_RE.sub(lambda m: f"{{ {flush} {m.group(0)} }}", st)
             if barrier:
                 out.append(f"        {flush}")
@@ -191,6 +206,9 @@ def main() -> int:
            "!((ctx)->int_enable && (__atomic_load_n(&(ctx)->event_status, __ATOMIC_RELAXED) & (ctx)->event_mask)))\n")
     text = "\n".join(out)
     text = text.replace('#include "spu_helpers.h"\n', '#include "spu_helpers.h"\n' + MARK + hdr, 1)
+    # the LS diagnostics only log; their never-taken calls cost the register regions spills (spu_context.h)
+    text = ("#define SPU_LS_NODIAG   /* patch_lifted_regions: no SPU_LS_WATCH / SPU_SMC_WATCH in this job */\n"
+            + text)
     src.write_text(text)
     print(f"patch_lifted_regions: {len(replace)} region function(s)")
     return 0
