@@ -22,6 +22,9 @@ transfers as a goto. The semantics are SPU_DIRECT's, exactly:
 Every block keeps its own function (the function table, indirect branches and the slow path use them), and a
 region keeps its entry block's symbol. Storing back is always safe (the locals stay valid), so the rules can
 only cost time, not change results.
+A self-loop block with a barrier outside its loop (a call or an indirect branch after it) gets the same
+treatment for the loop part alone (loop_span_regions), when that part has no barrier, no exit and no other
+control flow and nothing outside it jumps into it; the converted loops are printed (stdout and stderr).
 Also, per region: ctx->ls is loaded once at entry (LS accesses use spu_ls_read128_b/write128_b on it), and the
 edge guard is evaluated once at entry as rg_fast (g_spu_direct, steps, no interrupts enabled, no stack-reset
 hint on any internal target), falling back to RG_DIRECT_OK per edge when it is false. A hint or g_spu_direct
@@ -41,6 +44,7 @@ GPR_RE = re.compile(r"ctx->gpr\[(\d+)\]")
 LS_CALL_RE = re.compile(r"\bspu_ls_(read128|write128)\(ctx,")
 DIRECT_RE = re.compile(r"SPU_DIRECT\(ctx, (0x[0-9A-Fa-f]+), (\w+_spu_func_([0-9A-F]+))\);")
 RET_RE = re.compile(r"\bSPU_RET\(ctx\);|\bSPU_RET_REG\(ctx, \d+\);")
+COMMENT_LINE_RE = re.compile(r"/\*(?:(?!\*/).)*\*/;?")   # a line that is one comment and nothing else
 LABEL_RE = re.compile(r"\bloc_([0-9A-F]+)\b")
 
 
@@ -120,7 +124,7 @@ def region(prefix, entry, comp, bodies):
         out.append(f"rg_{b}: ;")
         for ln in bodies[b]:
             st = ln.strip()
-            if re.fullmatch(r"/\*.*\*/;?", st):
+            if COMMENT_LINE_RE.fullmatch(st):
                 out.append(ln); continue
             st = LABEL_RE.sub(lambda m: f"rg_{b}_loc_{m.group(1)}", st)
             barrier = is_barrier(ln)
@@ -146,6 +150,97 @@ def region(prefix, entry, comp, bodies):
         if not re.search(r"SPU_DIRECT|SPU_RET|return", bodies[b][-1]):
             out.append(f"        {flush} return;")
     return out
+
+
+GPR_USE_RE = re.compile(r"(&\s*)?ctx->gpr(\[(\d+)\])?((?:\.\w+)*)(\[\d+\])?")
+WRITE_AFTER_RE = re.compile(r"\s*=(?!=)")
+BAD_AFTER_RE = re.compile(r"\s*(?:[-+*/%&|^]=|<<=|>>=|\+\+|--)")
+
+
+def gpr_uses_ok(ln):
+    """Every ctx->gpr use in ln is a plain read or a plain assignment to one register (or one indexed element
+    of it): -> (read set, written set), or None for anything else (an address taken, a compound assignment or
+    increment, an unindexed or partly indexed member, ctx->gpr without a register number) -- fail closed."""
+    rd, wr = set(), set()
+    for m in GPR_USE_RE.finditer(ln):
+        amp, idx, n, members, elem = m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+        if amp or idx is None:
+            return None
+        if members and not elem:
+            return None                        # ctx->gpr[N]._u32 (an array: a pointer once passed on)
+        if members.count(".") > 1:
+            return None
+        before = ln[:m.start()].rstrip()
+        if before.endswith("++") or before.endswith("--"):
+            return None
+        if re.search(r"&\s*\(*\s*$", before):   # &(ctx->gpr[N]...): an address, however parenthesised
+            return None
+        after = ln[m.end():]
+        if BAD_AFTER_RE.match(after):
+            return None
+        (wr if WRITE_AFTER_RE.match(after) else rd).add(int(n))
+    return rd, wr
+
+
+def loop_span_regions(b, lines_b):
+    """A self-loop block whose loop part (its label .. the last backward goto to it) is barrier-free but whose
+    other code is not (a call, an indirect branch, a channel op after the loop): only the loop part gets the
+    registers in locals -- '{ u128 r..; load; loc_X: ... goto loc_X; flush }' -- and the rest is left as it is.
+    Rejected (left as emitted) unless all of these hold for the span:
+      - nothing in the span is a barrier, an SPU_DIRECT, an SPU_RET, a return/break/continue/switch;
+      - it contains no other label and no goto other than to its own label;
+      - no goto to its label lies outside it (C would let it jump into the block, past the loads);
+      - every ctx->gpr use in it is one gpr_uses_ok understands (so the written set, which is flushed, is right);
+      - its braces balance.
+    -> (new body lines, [labels converted])"""
+    out, done, pos = [], [], 0
+    labs = [i for i, ln in enumerate(lines_b) if re.match(r"\s*loc_[0-9A-F]+:\s*$", ln)]
+    for lab in labs:
+        if lab < pos:
+            continue
+        name = lines_b[lab].strip()[:-1]
+        go_re = re.compile(r"\bgoto %s;" % name)
+        g = next((i for i in range(len(lines_b) - 1, lab, -1) if go_re.search(lines_b[i])), None)
+        if g is None:
+            continue
+        span = lines_b[lab:g + 1]
+        code = [ln for ln in span if not COMMENT_LINE_RE.fullmatch(ln.strip())]
+        if any(is_barrier(ln) or DIRECT_RE.search(ln) or RET_RE.search(ln) for ln in code):
+            continue
+        if any(re.search(r"\b(return|break|continue|switch|case|default)\b", ln) for ln in code):
+            continue
+        if any(re.search(r"\bgoto (?!%s;)" % name, ln) or re.search(r"\b\w+:(?!:)\s*$", ln) for ln in code[1:]):
+            continue
+        if any(go_re.search(ln) for i, ln in enumerate(lines_b) if i < lab or i > g):
+            continue                           # a jump into the span from outside it
+        uses = [gpr_uses_ok(ln) for ln in code]
+        if any(u is None for u in uses):
+            continue
+        depth, ok = 0, True
+        for ln in code:
+            for ch in ln:
+                depth += (ch == "{") - (ch == "}")
+                ok = ok and depth >= 0
+        if not ok or depth:
+            continue
+        rd = set().union(*(u[0] for u in uses)); wr = set().union(*(u[1] for u in uses))
+        regs, wrs = sorted(rd | wr), sorted(wr)
+        if not regs:
+            continue
+        out.extend(lines_b[pos:lab])
+        out.append(f"        {{ u128 {', '.join(f'r{n}' for n in regs)}; {MARK}")
+        out.append("        " + " ".join(f"r{n} = ctx->gpr[{n}];" for n in regs))
+        out.append("        uint8_t* const rg_ls = ctx->ls; (void)rg_ls;")
+        for ln in span:
+            ln = GPR_RE.sub(lambda m: f"r{m.group(1)}", ln)
+            ln = ln.replace("spu_ls_read128(ctx, ", "spu_ls_read128_b(ctx, rg_ls, ")
+            ln = ln.replace("spu_ls_write128(ctx, ", "spu_ls_write128_b(ctx, rg_ls, ")
+            out.append(ln)
+        out.append("        " + " ".join(f"ctx->gpr[{n}] = r{n};" for n in wrs) + " }")
+        pos = g + 1
+        done.append(f"{name}[{g - lab + 1} lines, {len(regs)} regs, {len(wrs)} written]")
+    out.extend(lines_b[pos:])
+    return out, done
 
 
 def main() -> int:
@@ -176,6 +271,13 @@ def main() -> int:
             if not (SELF_LOOPS and any(re.search(r"\bgoto loc_", ln) for ln in bodies[b])):
                 continue
             if any(is_barrier(ln) for ln in bodies[b]):
+                # the loop part only, when the barrier is outside it
+                nb, done = loop_span_regions(b, bodies[b])
+                if done:
+                    replace[b] = nb
+                    msg = f"patch_lifted_regions: loop part of {b}: {', '.join(done)}"
+                    print(msg)
+                    print(msg, file=sys.stderr)
                 continue
             replace[b] = region(prefix, b, comp, bodies)
             print(f"patch_lifted_regions: loop {b}")

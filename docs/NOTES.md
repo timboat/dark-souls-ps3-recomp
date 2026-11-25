@@ -319,9 +319,39 @@ Metal) or the 3070 PC.
         Standing tour (20 s each, as in the RPCS3 comparison; that run had the frame dump on): Blighttown
         55.4 -> 60.0, Burg 53.0 -> 55.8, Izalith 50.3 -> 54.6, Anor Londo 59.8 -> 60.0, Firelink 58.4 -> 60.0,
         Kiln 48.0 -> 56.9. Burg, Izalith and Kiln are still below 60.
-        Not done (from the same analysis): the window fast path for indexed Edge draws in rsx_vertex_fetch_many,
-        constants patched in place defeating the fragment-program memo, TLS in ps3_indirect_call (7 thread-locals
-        per call), parking pollers on a coherence-watch wake instead of a 50 us sleep, merging 84B8/86A8.
+        Not done (from the same analysis): constants patched in place defeating the fragment-program memo, parking
+        pollers on a coherence-watch wake instead of a 50 us sleep, merging 84B8/86A8.
+      - Burg / Izalith / Kiln (2026-11-25, second round). Izalith with `sample`: the RSX thread ~94% busy (sample
+        itself slows the game; proportions only). PS3RECOMP_METAL_GPU_TIME=1 (new: GPU execution time of the
+        frames' command buffers every 2 s): Izalith 12.9 ms a frame, the GPU ~70% busy -- not the limit; the
+        whole CPU is (Edge, RSX, PPU threads, ~9.5 of 10 cores).
+        - RSX vertex fetch "window" path (rsx_draw_engine.c dc_fetch_window, rsx_vertex_compact.c
+          rsx_vertex_fetch_window): an indexed triangle list whose index range is compact decodes the range in order
+          and rebases the indices instead of the ref list + remap. Bails on restart indices, wrap, non-plain
+          attributes, <= 8 indices (vertex-cache must-draw counts), span > count * R/8 + 64
+          (PS3RECOMP_ENG_WINDOW_RATIO=R, default 4), and any rebased index outside the window (the guest may rewrite
+          the indices during the three reads). Checked with PS3RECOMP_ENG_WINDOW_CHECK=1 (runs both paths, compares
+          the vertex at every index position, the indices, the must-draw answer): Izalith / Burg / Blighttown ~3.4M
+          draws, 0 mismatches. Only ~1/3 of draws qualify (Edge keeps the original vertex numbering after culling,
+          so most windows are sparse); R 4..32 all 55.3-55.6 fps vs 54.7 off. PS3RECOMP_ENG_WINDOW=0 turns it off.
+        - Fragment-program memo: copy / constants on the heap, so programs up to ENG_FP_MAX_BYTES are memoised
+          (87 of 374 shaders were over the old 4 KB, re-derived every draw).
+        - ps3_indirect_call's five file-static thread-locals in one struct (each __thread is its own _tlv_get_addr
+          on Mach-O): 7 -> 2 lookups per call.
+        - Edge, round 2 (63.8 us/job from 67.3, all exact; tests extended, planted bugs caught, the conversions and
+          estimates checked over all 2^32 inputs by the reviewer):
+          - NEON frest/frsqest (were scalar _ref on arm64): ~1.2 us.
+          - patch_lifted_regions.py loop spans: a self-loop whose block also has a barrier gets just the loop span
+            in locals (93D8, 55D8, 6D98, 75C0): ~0.7 us. Fails closed on any other gpr use form, jumps into the span.
+          - tools/patch_lifted_zp.py: branch-free zero-product forms (spu_fm_zp / spu_fnms_zp) at the 9 sites
+            where Edge's fix-ups fired (CF8's eight fm of a 0 x rsqrt(0) splat, 4D68's masked fnms): ~0.3 us.
+          - Native cflts/cfltu/csflt/cuflt in the RZ-only build (~0.1 us). Under an empty asm, as are the lean
+            fa/fm/fma operands now: LLVM folds constant float ops in round-to-nearest, not the RZ + FZ they run in.
+          Blighttown stays at the cap; Izalith and Kiln did not move (not Edge-bound).
+        Standing tour after this round: Blighttown 59.7, Burg 58.0, Izalith 56.8, Anor Londo 60.0, Firelink 60.0,
+        Kiln 57.5 (first round: 60.0 / 55.8 / 54.6 / 60.0 / 60.0 / 56.9). The 200 s walk: corridor and middle
+        60.0, late 55.7 (57.1 in the first round; that short stretch varies run to run), 0 freezes; audio 58.1%
+        non-silent, 0 dropouts.
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code

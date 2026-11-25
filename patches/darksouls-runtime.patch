@@ -1277,7 +1277,7 @@ index eab83e18..2b6cf449 100644
  
  /* Display info by index */
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index f4fe14d0..5005626c 100644
+index f4fe14d0..17f3992d 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -122,6 +122,9 @@ typedef struct {
@@ -1290,7 +1290,17 @@ index f4fe14d0..5005626c 100644
  } eng_surface;
  
  typedef struct {
-@@ -873,6 +876,88 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+@@ -261,6 +264,9 @@ static struct {
+     rsx_vertex_layout_plan layout;
+     rsx_vertex_fetch_plan fetch_plan;
+     int fetch_ok;
++    /* dc_fetch_window took the draw: verts are the element window in order and
++     * g.indices already holds the rebased triangle list. */
++    int window;
+ 
+     /* INLINE_ARRAY stream for this group, when the vertices came down the
+      * FIFO rather than from a vertex array. */
+@@ -873,6 +879,88 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
      }
  }
  
@@ -1379,7 +1389,33 @@ index f4fe14d0..5005626c 100644
  void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
  {
      if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
-@@ -2575,13 +2660,19 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
+@@ -2482,7 +2570,11 @@ static u32 eng_cube_mask(void)
+                                                  * title that writes several
+                                                  * programs to one address in
+                                                  * turn keeps each of them */
+-#define ENG_FPM_MAX_BYTES 4096u                 /* larger programs: per draw */
++/* Programs up to ENG_FP_MAX_BYTES are memoised: the copy and the constants
++ * are heap buffers grown on refill (an inline constant takes the 16 bytes
++ * after its instruction, so size / 32 slots always hold them). Dark Souls has
++ * ~90 programs over 4 KB (up to ~9 KB, 146 constants) that the old fixed
++ * 4096-byte / 128-constant entry re-derived on every draw. */
+ typedef struct {
+     u32 loc, off;           /* SET_SHADER_PROGRAM's program               */
+     const u8* uc;           /* its bytes, as resolved for `size` of them   */
+@@ -2492,8 +2584,10 @@ typedef struct {
+     u32 expand_cand;        /* rsx_fp_texture_expand_units, every mask set */
+     u64 shash;              /* rsx_fp_structural_hash, FNV-basis seeded    */
+     int nconst;             /* rsx_fp_collect_constants' answer            */
+-    u8 copy[ENG_FPM_MAX_BYTES];
+-    u32 consts[ENG_FPM_MAX_BYTES / 32u][4];
++    u8* copy;               /* `size` bytes of `copy_cap`                  */
++    u32 copy_cap;
++    u32 (*consts)[4];       /* `nconst` of `consts_cap`                    */
++    u32 consts_cap;
+ } eng_fp_memo;
+ static eng_fp_memo* s_fpm;                      /* SETS x WAYS, on first use */
+ static u8 s_fpm_next[ENG_FPM_SETS];             /* each set's next way to refill */
+@@ -2575,13 +2669,35 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
              eng_guest_ptr(NULL, loc, off, e->size) == e->uc && !memcmp(e->copy, e->uc, e->size))
              return e;
      }
@@ -1390,19 +1426,36 @@ index f4fe14d0..5005626c 100644
 +     * constants) used to evict a valid entry first, and this runs twice per draw, so every draw with such a
 +     * program destroyed two cached ones in its set. */
      const u32 size = rsx_fp_program_size(fp16, ENG_FP_MAX_BYTES);
-     if (!size || size > ENG_FPM_MAX_BYTES) return NULL;
+-    if (!size || size > ENG_FPM_MAX_BYTES) return NULL;
++    if (!size || size > ENG_FP_MAX_BYTES) return NULL;
      const u8* uc = eng_guest_ptr(NULL, loc, off, size);
      if (!uc || uc != fp16) return NULL;
 +    static rsx_fp_constant_block scratch;
 +    const int nconst = rsx_fp_collect_constants(uc, size, &scratch);
-+    if (nconst > (int)(ENG_FPM_MAX_BYTES / 32u)) return NULL;
-+    eng_fp_memo* e = &ways[s_fpm_next[set]++ % ENG_FPM_WAYS];
++    const u32 const_cap = size / 32u ? size / 32u : 1u;
++    if (nconst > (int)const_cap) return NULL;
++    eng_fp_memo* e = &ways[s_fpm_next[set] % ENG_FPM_WAYS];
++    /* Grow the victim's buffers first: realloc keeps their contents, so if
++     * either fails the victim is still a valid entry and is kept. */
++    if (e->copy_cap < size) {
++        u8* c = (u8*)realloc(e->copy, size);
++        if (!c) return NULL;
++        e->copy = c;
++        e->copy_cap = size;
++    }
++    if (nconst > 0 && e->consts_cap < (u32)nconst) {
++        u32 (*k)[4] = (u32 (*)[4])realloc(e->consts, (size_t)const_cap * 16u);
++        if (!k) return NULL;
++        e->consts = k;
++        e->consts_cap = const_cap;
++    }
++    s_fpm_next[set]++;
 +    /* Derive everything once, exactly as the per-draw path does. */
 +    e->size = 0;
      static const u8 all[RSX_DSP_NUM_TEXTURES] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
      e->loc = loc; e->off = off; e->uc = uc;
      memcpy(e->copy, uc, size);
-@@ -2589,9 +2680,7 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
+@@ -2589,9 +2705,7 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
      e->gamma_cand = rsx_fp_texture_gamma_units(uc, size, all);
      e->expand_cand = rsx_fp_texture_expand_units(uc, size, all);
      e->shash = rsx_fp_structural_hash(uc, size, 1469598103934665603ull);
@@ -1413,7 +1466,410 @@ index f4fe14d0..5005626c 100644
      if (e->nconst > 0) memcpy(e->consts, scratch.values, (size_t)e->nconst * 16u);
      e->size = size;
      return e;
-@@ -4069,6 +4158,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -3183,6 +3297,7 @@ static void dc_reset(void)
+     dc.n_arr = dc.n_idx = dc.n_packets = 0;
+     dc.n_refs = dc.n_source_refs = dc.n_verts = dc.n_cuts = 0;
+     dc.refs_remapped = 0;
++    dc.window = 0;
+     dc.fetch_ok = 1;
+     dc.inl = NULL;
+     dc.inl_bytes = 0;
+@@ -3772,12 +3887,392 @@ static void eng_vc_frame(void)
+ }
+ #endif /* ENG_VCACHE */
+ 
++/* ---- the window fast path (indexed triangle lists) -----------------------
++ * An indexed triangle list (Edge's output: every Dark Souls skinned or culled
++ * mesh) normally becomes a reference per index, a remap collapsing repeats, a
++ * decode of each unique vertex, and the remap's occurrence list as the index
++ * buffer. When the indices cover a dense window [lo, hi] of plain attributes,
++ * decoding the window in element order and rebasing the indices (idx - lo)
++ * yields, at every index position, the same vertex bytes and the same
++ * triangle order, so the same draw; only unreferenced in-window vertices and
++ * the vertex buffer order differ. Taken only when:
++ *  - one or more index runs, no array runs, no inline or immediate vertices,
++ *    no restart index in the runs (while restart is on), at least 3 indices;
++ *  - the element window does not wrap at 2^20 and is at most count/2 + 64
++ *    vertices (a sparser window decodes more than the remap saves);
++ *  - eng_draw_must_draw's "nverts <= 6" answers the same: the window is <= 6
++ *    vertices, or at least 7 distinct indices appear (the remap's count);
++ *  - every enabled used attribute is plain and its stable range (prepared
++ *    from the window's two ends, so the same range the reference list gives)
++ *    covers it.
++ * PS3RECOMP_ENG_WINDOW=0 turns it off. PS3RECOMP_ENG_WINDOW_CHECK=1 also runs
++ * the reference path into scratch buffers for every window draw and compares
++ * the 16-byte-per-attribute vertex at every index position, logging any
++ * difference; PS3RECOMP_ENG_WINDOW_STATS=1 (implied by the check) logs the
++ * counters every few seconds; PS3RECOMP_ENG_WINDOW_HIST=1 adds a histogram
++ * of window / indices and window / unique over eligible draws. */
++static int s_win_mode = -1, s_win_check, s_win_stats, s_win_hist;
++static struct {
++    u64 fetches, tri, taken, b_shape, b_restart, b_wrap, b_ratio, b_distinct, b_plan, b_fail;
++    u64 checked, mismatches, idx_taken, verts_taken;
++    u64 h_sc[18], h_su[18], h_n;
++    time_t last;
++} ws;
++static const u8* s_win_runs[ENG_MAX_BATCHES];
++
++static u32 s_win_ratio8 = 4;   /* PS3RECOMP_ENG_WINDOW_RATIO */
++static int eng_window_mode(void)
++{
++    if (s_win_mode < 0) {
++        const char* e = getenv("PS3RECOMP_ENG_WINDOW");
++        s_win_mode = (e && *e) ? atoi(e) != 0 : 1;
++        e = getenv("PS3RECOMP_ENG_WINDOW_CHECK");
++        s_win_check = e && *e && atoi(e) != 0;
++        e = getenv("PS3RECOMP_ENG_WINDOW_STATS");
++        s_win_stats = s_win_check || (e && *e && atoi(e) != 0);
++        e = getenv("PS3RECOMP_ENG_WINDOW_RATIO");   /* take a draw while span <= count * R/8 + 64 */
++        if (e && *e) s_win_ratio8 = (u32)atoi(e);
++        e = getenv("PS3RECOMP_ENG_WINDOW_HIST");
++        s_win_hist = e && *e && atoi(e) != 0;
++        if (s_win_hist) s_win_stats = 1;
++        if (s_win_check || s_win_stats || !s_win_mode)
++            fprintf(stderr, "[rsx engine] window fetch %s%s%s\n", s_win_mode ? "on" : "OFF",
++                    s_win_check ? ", check mode" : "", s_win_hist ? ", histogram" : "");
++    }
++    return s_win_mode;
++}
++
++static void eng_window_report(void)
++{
++    if (!s_win_stats) return;
++    const time_t now = time(NULL);
++    if (!ws.last) ws.last = now;
++    if (now - ws.last < 5) return;
++    ws.last = now;
++    fprintf(stderr, "[rsx engine] window: fetches %llu tri-indexed %llu taken %llu (%.1f%% of fetches, "
++                    "%.1f%% of tri-indexed; %llu indices, %llu verts decoded) bail shape %llu restart %llu "
++                    "wrap %llu ratio %llu distinct %llu plan %llu fail %llu | checked %llu mismatches %llu\n",
++            (unsigned long long)ws.fetches, (unsigned long long)ws.tri, (unsigned long long)ws.taken,
++            ws.fetches ? 100.0 * (double)ws.taken / (double)ws.fetches : 0.0,
++            ws.tri ? 100.0 * (double)ws.taken / (double)ws.tri : 0.0,
++            (unsigned long long)ws.idx_taken, (unsigned long long)ws.verts_taken,
++            (unsigned long long)ws.b_shape, (unsigned long long)ws.b_restart,
++            (unsigned long long)ws.b_wrap, (unsigned long long)ws.b_ratio,
++            (unsigned long long)ws.b_distinct, (unsigned long long)ws.b_plan,
++            (unsigned long long)ws.b_fail, (unsigned long long)ws.checked,
++            (unsigned long long)ws.mismatches);
++    if (s_win_hist && ws.h_n) {
++        char a[512], b[512];
++        int na = 0, nb = 0;
++        for (u32 i = 0; i < 18; i++) {
++            na += snprintf(a + na, sizeof a - (size_t)na, " %llu", (unsigned long long)ws.h_sc[i]);
++            nb += snprintf(b + nb, sizeof b - (size_t)nb, " %llu", (unsigned long long)ws.h_su[i]);
++        }
++        fprintf(stderr, "[rsx engine] window hist (%llu draws) span/count by 1/8 (last: >=17/8):%s\n",
++                (unsigned long long)ws.h_n, a);
++        fprintf(stderr, "[rsx engine] window hist span/unique-1 by 1/8 (last: >=17/8):%s\n", b);
++    }
++}
++
++/* Index i of a big-endian index run. */
++static inline u32 dc_win_index(const u8* run, u32 i, int is_u32)
++{
++    if (is_u32) {
++        const u8* p = run + (size_t)i * 4u;
++        return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | p[3];
++    }
++    return (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
++}
++
++/* The reference path's unique count for this draw's indices (histogram) or
++ * its vertices at every position (check). Scratch state only: dc, the plan
++ * and the vertex cache are untouched. Returns the unique count, 0 on failure.
++ * With `layout`, also decodes into *out_verts (unique * stride) and leaves
++ * the occurrence map (NULL = identity) in *out_map, the plan in *out_plan. */
++static u32 dc_window_reference(const rsx_vertex_layout_plan* layout, u32 total, int is_u32,
++                               u32 base_index, u8** out_verts, const u32** out_map,
++                               rsx_vertex_fetch_plan* out_plan)
++{
++    static rsx_vertex_ref* refs;
++    static u32 cap_refs;
++    static rsx_vertex_remap remap;
++    static u8* verts;
++    static u64 cap_verts;
++    if (total > cap_refs) {
++        rsx_vertex_ref* r = (rsx_vertex_ref*)realloc(refs, (size_t)total * sizeof *r);
++        if (!r) return 0;
++        refs = r;
++        cap_refs = total;
++    }
++    u32 n = 0;
++    for (u32 b = 0; b < dc.n_idx; b++) {
++        const u32 count = dc.idx[b].count;
++        for (u32 i = 0; i < count; i++) {
++            refs[n].vertex_id = dc_win_index(s_win_runs[b], i, is_u32);
++            refs[n].base_index = base_index;
++            n++;
++        }
++    }
++    u32 unique = n;
++    const u32* map = NULL;
++    if (n > 1 && rsx_vertex_remap_build(&remap, refs, n, &unique) && unique < n)
++        map = remap.occurrence_to_unique;
++    if (!layout) return unique;
++    rsx_vertex_fetch_plan_init(out_plan, &g.rsx, layout, eng_guest_ptr, NULL);
++    rsx_vertex_fetch_plan_set_inline(out_plan, &g.rsx, NULL, 0);
++    rsx_vertex_fetch_plan_prepare(out_plan, refs, unique);
++    const u64 need = (u64)unique * layout->stride;
++    if (need > cap_verts) {
++        u8* v = (u8*)realloc(verts, (size_t)need);
++        if (!v) return 0;
++        verts = v;
++        cap_verts = need;
++    }
++    if (!rsx_vertex_fetch_many(out_plan, refs, unique, layout->stride ? verts : NULL)) return 0;
++    *out_verts = verts;
++    *out_map = map;
++    return unique;
++}
++
++static void dc_window_mismatch(const char* what, u32 k, u32 a, u32 b)
++{
++    ws.mismatches++;
++    static u32 said;
++    if (PS3_LOG_FIRST(said, 24))
++        fprintf(stderr, "[rsx engine] window MISMATCH %s at %u: %u vs %u (draw %llu)\n",
++                what, k, a, b, (unsigned long long)ws.taken);
++}
++
++/* PS3RECOMP_ENG_WINDOW_CHECK: the reference path's vertex at every index
++ * position against the window's. */
++static void dc_window_check(const rsx_vertex_layout_plan* layout, u32 total, int is_u32,
++                            u32 base_index, u32 lo, u32 span)
++{
++    static rsx_vertex_fetch_plan plan;
++    u8* rv = NULL;
++    const u32* map = NULL;
++    const u32 unique = dc_window_reference(layout, total, is_u32, base_index, &rv, &map, &plan);
++    ws.checked++;
++    if (!unique) { dc_window_mismatch("reference path failed", 0, 0, 0); return; }
++    /* eng_draw_must_draw's nverts <= 6 */
++    if ((unique <= 6u) != (span <= 6u)) dc_window_mismatch("must-draw nverts", 0, unique, span);
++    /* the stable ranges the vertex cache hashes */
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const u32 attr = layout->attrs[slot];
++        const rsx_vertex_fetch_attr* a = &plan.attr[attr];
++        const rsx_vertex_fetch_attr* w = &dc.fetch_plan.attr[attr];
++        if (a->stable_base != w->stable_base || a->stable_first != w->stable_first ||
++            a->stable_last != w->stable_last)
++            dc_window_mismatch("stable range", attr, a->stable_first, w->stable_first);
++    }
++    const u32 stride = layout->stride;
++    const u32 n_draw = total - total % 3u;
++    u32 k = 0, bad = 0;
++    for (u32 b = 0; b < dc.n_idx; b++) {
++        const u32 count = dc.idx[b].count;
++        for (u32 i = 0; i < count; i++, k++) {
++            const u32 at = dc_win_index(s_win_runs[b], i, is_u32) - lo;
++            const u32 old = map ? map[k] : k;
++            if (k < n_draw && g.indices[k] != at) {
++                if (bad++ < 4) dc_window_mismatch("index", k, g.indices[k], at);
++                continue;
++            }
++            if (at >= span || memcmp(rv + (size_t)old * stride, dc.verts + (size_t)at * stride, stride)) {
++                if (bad++ < 4) {
++                    dc_window_mismatch("vertex", k, old, at);
++                    static u32 dumps;
++                    if (at < span && PS3_LOG_FIRST(dumps, 8))
++                        for (u32 s = 0; s < layout->count; s++) {
++                            const float* x = (const float*)(rv + (size_t)old * stride + s * 16u);
++                            const float* y = (const float*)(dc.verts + (size_t)at * stride + s * 16u);
++                            fprintf(stderr, "    attr %u: ref %.9g %.9g %.9g %.9g  win %.9g %.9g %.9g %.9g\n",
++                                    layout->attrs[s], x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]);
++                        }
++                }
++            }
++        }
++    }
++}
++
++static int dc_fetch_window(const rsx_vertex_layout_plan* layout)
++{
++    if (dc.n_arr || !dc.n_idx || dc.n_immediate || dc.inl || dc.inl_bytes || !layout->count ||
++        !layout->stride) {
++        ws.b_shape++;
++        return 0;
++    }
++    const u32 base_index = rsx_dsp_vertex_data_base_index(&g.rsx);
++    rsx_dsp_index_array ia;
++    rsx_dsp_get_index_array(&g.rsx, &ia);
++    const int is_u32 = ia.is_u32 != 0;
++    const u32 esz = is_u32 ? 4u : 2u;
++    const int restart_en = rsx_dsp_restart_index_enabled(&g.rsx, ia.is_u32);
++    const u32 restart_val = rsx_dsp_restart_index(&g.rsx);
++    const u32 ia_loc = ia.location ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
++
++    /* One pass: resolve every run (as dc_fetch does), find lo / hi, and stop
++     * at a restart index. */
++    u64 total = 0;
++    u32 lo = 0xFFFFFFFFu, hi = 0;
++    for (u32 b = 0; b < dc.n_idx; b++) {
++        const u32 first = dc.idx[b].first, count = dc.idx[b].count;
++        s_win_runs[b] = NULL;
++        if (!count) continue;
++        const u64 start = (u64)ia.offset + (u64)first * esz;
++        const u64 bytes = (u64)count * esz;
++        if (start > 0xFFFFFFFFull || bytes > 0xFFFFFFFFull || start + bytes > 0x100000000ull) {
++            ws.b_shape++;
++            return 0;
++        }
++        const u8* run = eng_guest_ptr(NULL, ia_loc, (u32)start, (u32)bytes);
++        if (!run) { ws.b_shape++; return 0; }
++        s_win_runs[b] = run;
++        u32 rlo = 0xFFFFFFFFu, rhi = 0;
++        if (is_u32) {
++            for (u32 i = 0; i < count; i++) {
++                const u32 v = dc_win_index(run, i, 1);
++                if (restart_en && v == restart_val) { ws.b_restart++; return 0; }
++                rlo = v < rlo ? v : rlo;
++                rhi = v > rhi ? v : rhi;
++            }
++        } else {
++            u32 rmin = 0xFFFFu, rmax = 0;
++            int hit = 0;
++            for (u32 i = 0; i < count; i++) {
++                const u32 v = (u32)((run[2u * i] << 8) | run[2u * i + 1u]);
++                hit |= v == restart_val;
++                rmin = v < rmin ? v : rmin;
++                rmax = v > rmax ? v : rmax;
++            }
++            if (restart_en && hit) { ws.b_restart++; return 0; }
++            rlo = rmin;
++            rhi = rmax;
++        }
++        lo = rlo < lo ? rlo : lo;
++        hi = rhi > hi ? rhi : hi;
++        total += count;
++    }
++    /* <= 8: a list of 7 or 8 distinct indices draws non-indexed on the old path and caches uploaded = 6, which
++     * eng_draw_must_draw reads on vertex-cache hits; keep those on the old path. */
++    if (total <= 8u || total > 0x7FFFFFFFull || hi < lo || hi - lo >= (1u << 20)) {
++        ws.b_shape++;
++        return 0;
++    }
++    const u32 n_total = (u32)total;
++    const u32 span = hi - lo + 1u;
++    const u32 e_lo = (lo + base_index) & 0x000FFFFFu;
++    if (e_lo + (hi - lo) > 0x000FFFFFu) { ws.b_wrap++; return 0; }
++
++    if (s_win_hist) {
++        u8* unused_v = NULL;
++        const u32* unused_m = NULL;
++        const u32 unique = dc_window_reference(NULL, n_total, is_u32, base_index,
++                                               &unused_v, &unused_m, NULL);
++        if (unique) {
++            u64 r = (u64)span * 8u / n_total;
++            ws.h_sc[r > 17u ? 17u : r]++;
++            r = (u64)(span - unique) * 8u / unique;
++            ws.h_su[r > 17u ? 17u : r]++;
++            ws.h_n++;
++        }
++    }
++
++    if ((u64)span > (u64)n_total * s_win_ratio8 / 8u + 64u) { ws.b_ratio++; return 0; }
++
++    /* eng_draw_must_draw compares the uploaded count with 6; the reference
++     * path uploads the unique count. Same answer when the window is <= 6, or
++     * when at least 7 distinct indices appear (then both are > 6). */
++    if (span > 6u) {
++        u32 seen[7], n_seen = 0;
++        for (u32 b = 0; b < dc.n_idx && n_seen < 7u; b++) {
++            const u32 count = dc.idx[b].count;
++            for (u32 i = 0; i < count && n_seen < 7u; i++) {
++                const u32 v = dc_win_index(s_win_runs[b], i, is_u32);
++                u32 j = 0;
++                while (j < n_seen && seen[j] != v) j++;
++                if (j == n_seen) seen[n_seen++] = v;
++            }
++        }
++        if (n_seen < 7u) { ws.b_distinct++; return 0; }
++    }
++
++    /* The plan prepared from the window's two ends: the same stable ranges
++     * the reference list (whose min and max these are) gives. */
++    const rsx_vertex_ref ends[2] = { { lo, base_index }, { hi, base_index } };
++    dc.layout = *layout;
++    rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, layout, eng_guest_ptr, NULL);
++    rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, NULL, 0);
++    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, ends, 2);
++    for (u32 slot = 0; slot < layout->count; slot++) {
++        const u32 attr = layout->attrs[slot];
++        const rsx_vertex_fetch_attr* f = &dc.fetch_plan.attr[attr];
++        if (!f->desc.type || !f->desc.size) continue;
++        if (!f->elem_size || !f->stable_base || f->stable_first != e_lo ||
++            f->stable_last != e_lo + (hi - lo) ||
++            !rsx_vertex_freq_plain(f->desc.frequency, (dc.fetch_plan.divider_mask >> attr) & 1u)) {
++            ws.b_plan++;
++            return 0;
++        }
++    }
++    const u32 n_draw = n_total - n_total % 3u;
++    if (!dc_reserve_verts((u64)span * layout->stride) || !dc_reserve_indices(n_draw) ||
++        !rsx_vertex_fetch_window(&dc.fetch_plan, e_lo, span, dc.verts)) {
++        ws.b_fail++;
++        return 0;
++    }
++    /* The rebased triangle list: rsx_draw_engine_write_topology_indices's
++     * TRIANGLES case with the window standing in for the remap. */
++    {
++        u32* out = g.indices;
++        u32 k = 0, oob = 0;
++        for (u32 b = 0; b < dc.n_idx && k < n_draw; b++) {
++            const u8* run = s_win_runs[b];
++            const u32 count = dc.idx[b].count;
++            const u32 m = count < n_draw - k ? count : n_draw - k;
++            /* The guest may rewrite the indices while this runs (this is their third read): an index outside
++             * [lo, hi] now would reach the GPU past the uploaded window, so then take the old path. */
++            if (is_u32) {
++                for (u32 i = 0; i < m; i++) { const u32 r = dc_win_index(run, i, 1) - lo; out[k + i] = r; oob |= r >= span; }
++            } else {
++                for (u32 i = 0; i < m; i++) {
++                    const u32 r = (u32)((run[2u * i] << 8) | run[2u * i + 1u]) - lo; out[k + i] = r; oob |= r >= span;
++                }
++            }
++            k += m;
++        }
++        if (oob) { ws.b_fail++; return 0; }
++    }
++#ifdef ENG_VCACHE
++    if (vc.want && !vc.have) eng_vc_prehash();
++#endif
++    dc.n_source_refs = n_total;
++    dc.n_refs = 0;
++    dc.refs_remapped = 1;         /* eng_topology_rebuild: drawn indexed */
++    dc.n_verts = span;
++    dc.window = 1;
++    ws.taken++;
++    ws.idx_taken += n_total;
++    ws.verts_taken += span;
++    if (s_win_check) dc_window_check(layout, n_total, is_u32, base_index, lo, span);
++    return 1;
++}
++
+ /* Turn this group's batches into a reference list, recording a CUT rather
+  * than fetching a phantom vertex wherever the restart sentinel appears, then
+  * collapse repeated references and fetch each unique vertex once.
+  * rsx_live_draw.c's fetch_batches_hoisted (4165-4292). */
+-static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+-{
++static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap, u32 prim)
++{
++    dc.window = 0;
++    if (!dc.n_immediate) {
++        const int win = eng_window_mode();
++        ws.fetches++;
++        eng_window_report();
++        if (allow_remap && prim == RSX_PRIMITIVE_TRIANGLES && dc.n_idx && !dc.n_arr) {
++            ws.tri++;
++            if (win && dc.fetch_ok && dc_fetch_window(layout)) return;
++        }
++    }
+     if (dc.n_immediate) {
+         dc.n_source_refs = dc.n_immediate;
+         if (!dc_reserve_verts((u64)dc.n_immediate * layout->stride)) {
+@@ -4069,6 +4564,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                  continue;
              }
          }
@@ -1428,7 +1884,7 @@ index f4fe14d0..5005626c 100644
          if (own && zsrc < 0 && g.be->color_snapshot) {
              eng_surface* s = &g.surfaces[surface_at];
              rsx_dsp_surface sf;
-@@ -4105,6 +4202,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -4105,6 +4608,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                         (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
              continue;
          }
@@ -1458,7 +1914,7 @@ index f4fe14d0..5005626c 100644
          if (sampled >= 0) {
              const u32 view = g.be->surface_view
                  ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
-@@ -4113,6 +4233,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -4113,6 +4639,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              textures[u] = view ? view : g.surfaces[sampled].handle;
              continue;
          }
@@ -1472,7 +1928,7 @@ index f4fe14d0..5005626c 100644
          if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
-@@ -4472,6 +4599,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+@@ -4472,6 +5005,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
  static void pd_present(u32 presented)
  {
      if (s_pd.state == 0) pd_capturing();
@@ -1495,6 +1951,36 @@ index f4fe14d0..5005626c 100644
      if (s_pd.state == 1 && !s_pd.after_s && g.guest_draws >= s_pd.min_draws) {
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
+@@ -4658,7 +5207,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+         vc_hit = eng_vc_find(vc_key);
+     if (!vc_hit)
+ #endif
+-    dc_fetch(&layout, rebuild);
++    dc_fetch(&layout, rebuild, prim);
+ #ifdef ENG_VCACHE
+     if (!vc_hit)
+ #endif
+@@ -4737,9 +5286,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                                     vsamplers);
+ 
+ #ifdef ENG_VCACHE
+-    if (indexed && !vc_hit) {
++    if (indexed && !vc_hit && !dc.window) {
+ #else
+-    if (indexed) {
++    if (indexed && !dc.window) {
+ #endif
+         if (!dc_reserve_indices(n_draw)) return;
+         rsx_draw_engine_write_topology_indices(
+@@ -5147,6 +5696,8 @@ void rsx_draw_engine_shutdown(void)
+     eng_vc_shutdown();
+ #endif
+     free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
++    if (s_fpm)
++        for (u32 i = 0; i < ENG_FPM_SETS * ENG_FPM_WAYS; i++) { free(s_fpm[i].copy); free(s_fpm[i].consts); }
+     free(s_fpm); s_fpm = NULL; s_fpm_cur = NULL; memset(s_fpm_next, 0, sizeof s_fpm_next);
+     free(s_vpp); s_vpp = NULL; s_vpc = NULL; s_vpp_next = 0;
+     const rsx_draw_backend* be = g.be;
 diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
 index 675adacd..e1a9bab2 100644
 --- a/libs/video/rsx_draw_engine.h
@@ -1528,10 +2014,18 @@ index 675adacd..e1a9bab2 100644
  
  /* --- test hooks ---------------------------------------------------------- */
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
-index fda600ed..a512eb22 100644
+index fda600ed..93b885da 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
-@@ -2970,6 +2970,7 @@ static void release_surfaces(void)
+@@ -528,6 +528,7 @@ void rsx_metal_backend_note_guest_frame(void) {}
+  * finished frame -- there the stall is the point. */
+ #define MTL_MAX_INFLIGHT 3
+ static dispatch_semaphore_t s_inflight;
++static int s_gpu_time_log = -1;   /* PS3RECOMP_METAL_GPU_TIME */
+ 
+ /* RSX clear colour, ARGB8888, as written by NV4097_SET_COLOR_CLEAR_VALUE. */
+ static u32 s_clear_argb = 0xFF000000u;
+@@ -2970,6 +2971,7 @@ static void release_surfaces(void)
      float clear_depth;
      u8    clear_stencil;
      u32   resolve_dst;          /* snapshot/resolve destination texture */
@@ -1539,7 +2033,7 @@ index fda600ed..a512eb22 100644
      /* Polygon offset in Metal's terms (setDepthBias:slopeScale:clamp:),
       * dynamic encoder state like the stencil reference. */
      float depth_bias, depth_slope;
-@@ -4144,6 +4145,56 @@ static u32 eng_color_snapshot(void* user, u32 surface)
+@@ -4144,6 +4146,56 @@ static u32 eng_color_snapshot(void* user, u32 surface)
      return copy;
  }
  
@@ -1596,7 +2090,7 @@ index fda600ed..a512eb22 100644
  static u32 eng_depth_target_create(void* user, u32 w, u32 h)
  {
      (void)user;
-@@ -5040,18 +5091,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5040,18 +5092,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              const EngRecord* r = &s_eng_rec[i++];
              id<MTLTexture> src = eng_obj(r->rt[0]);
              id<MTLTexture> dst = eng_obj(r->resolve_dst);
@@ -1625,7 +2119,30 @@ index fda600ed..a512eb22 100644
              [copy endEncoding];
              continue;
          }
-@@ -6156,6 +6212,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -5704,10 +5761,22 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+         if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
+         if (windowed_present) {
+             dispatch_semaphore_t sem = s_inflight;
++            if (s_gpu_time_log < 0) s_gpu_time_log = getenv("PS3RECOMP_METAL_GPU_TIME") ? 1 : 0;
+             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                 if (host_slot >= 0)
+                     host_frame_done(host_slot, host_gen,
+                                     [done status] == MTLCommandBufferStatusCompleted);
++                if (s_gpu_time_log) {   /* PS3RECOMP_METAL_GPU_TIME=1: GPU execution time of the frames */
++                    static double sum, mx, t0; static unsigned n;
++                    const double g = [done GPUEndTime] - [done GPUStartTime], now = CACurrentMediaTime();
++                    if (g > 0) { sum += g; n++; if (g > mx) mx = g; }
++                    if (!t0) t0 = now;
++                    if (now - t0 >= 2.0 && n) {
++                        fprintf(stderr, "[gpu time] %u command buffers in %.1f s, mean %.2f ms, max %.2f ms, busy %.0f%%\n",
++                                n, now - t0, sum / n * 1e3, mx * 1e3, sum / (now - t0) * 100);
++                        sum = mx = 0; n = 0; t0 = now;
++                    }
++                }
+                 dispatch_semaphore_signal(sem);
+             }];
+             eng_stage_hand_off(cb, stage);
+@@ -6156,6 +6225,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
@@ -1634,7 +2151,7 @@ index fda600ed..a512eb22 100644
      .depth_as_color       = eng_depth_as_color,
      .pipeline_create      = eng_pipeline_create,
      .pipeline_release     = eng_pipeline_release,
-@@ -6446,11 +6504,27 @@ int rsx_metal_backend_pump_messages(void)
+@@ -6446,11 +6517,27 @@ int rsx_metal_backend_pump_messages(void)
  #if !TARGET_OS_IPHONE
      if ([NSThread isMainThread])
          return pump_messages_impl();
@@ -1667,6 +2184,128 @@ index fda600ed..a512eb22 100644
  #else
      return pump_messages_impl();
  #endif
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+index 81e7e565..4dad3f17 100644
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -469,6 +469,97 @@ int rsx_vertex_fetch_many(
+ #undef RSX_FETCH_LOOP_NEON
+ #endif
+ 
++/* rsx_vertex_fetch_many for the consecutive elements e0 .. e0+count-1 (every
++ * used attribute plain, with a stable range covering them -- the caller checks
++ * that), in element order. One loop per (type, component count), and no
++ * per-vertex element arithmetic or range test. Same conversions, bit for bit:
++ * FLOAT / UNORM8 / UINT8 / SINT16 are fetch_many's NEON forms; SNORM16 is
++ * ((float)c * 2 + 1) / 65535 (or c / 32767 under PS3_S1_D3D) per lane, where
++ * c * 2 and the + 1 are exact and the divide is correctly rounded, so it equals
++ * rsx_s1_to_float; HALF and CMP32 take the per-vertex helper. */
++#if defined(__aarch64__)
++#define RSX_WIN_LOOP(N, ...)                                                    \
++    for (u32 i = 0; i < count; i++) {                                           \
++        const u8* s = src + (size_t)i * fs;                                     \
++        float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
++        float32x4_t got;                                                        \
++        __VA_ARGS__;                                                            \
++        vst1q_f32(v, vbslq_f32(keep, got, dflt));                               \
++    }
++#define RSX_WIN_CASES(M) \
++    switch (n) { case 1: M(1); break; case 2: M(2); break; case 3: M(3); break; default: M(4); break; }
++#define RSX_WIN_F32(N)  RSX_WIN_LOOP(N, { u32 t[4] = {0, 0, 0, 0}; __builtin_memcpy(t, s, (N) * 4u); \
++    got = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8((const u8*)t))); })
++#define RSX_WIN_UN8(N)  RSX_WIN_LOOP(N, { u8 t[8] = {0}; __builtin_memcpy(t, s, (N)); \
++    got = vdivq_f32(vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(t))))), vdupq_n_f32(255.0f)); })
++#define RSX_WIN_U8(N)   RSX_WIN_LOOP(N, { u8 t[8] = {0}; __builtin_memcpy(t, s, (N)); \
++    got = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(vld1_u8(t))))); })
++#define RSX_WIN_S16(N)  RSX_WIN_LOOP(N, { u16 t[4] = {0, 0, 0, 0}; __builtin_memcpy(t, s, (N) * 2u); \
++    got = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u16(vld1_u16(t)))))); })
++#define RSX_WIN_SN16(N) RSX_WIN_LOOP(N, { u16 t[4] = {0, 0, 0, 0}; __builtin_memcpy(t, s, (N) * 2u); \
++    const float32x4_t c = vcvtq_f32_s32(vmovl_s16(vreinterpret_s16_u8(vrev16_u8(vreinterpret_u8_u16(vld1_u16(t)))))); \
++    got = d3d ? vdivq_f32(c, vdupq_n_f32(32767.0f))                                                 \
++              : vdivq_f32(vaddq_f32(vmulq_f32(c, vdupq_n_f32(2.0f)), vdupq_n_f32(1.0f)), vdupq_n_f32(65535.0f)); })
++#endif
++
++int rsx_vertex_fetch_window(
++    const rsx_vertex_fetch_plan* plan, u32 e0, u32 count, u8* out)
++{
++    if (!plan || (!out && plan->layout.stride && count))
++        return 0;
++    const u32 stride = plan->layout.stride;
++    for (u32 slot = 0; slot < plan->layout.count; slot++) {
++        const u32 attr = plan->layout.attrs[slot];
++        const rsx_vertex_fetch_attr* f = &plan->attr[attr];
++        if (!f->desc.type || !f->desc.size) {
++            for (u32 i = 0; i < count; i++)
++                memcpy(out + (size_t)i * stride + slot * 16u, f->default_value, 16);
++            continue;
++        }
++        if (!f->stable_base || e0 < f->stable_first ||
++            (u64)e0 + count - 1u > f->stable_last ||
++            !rsx_vertex_freq_plain(f->desc.frequency, (plan->divider_mask >> attr) & 1u))
++            return 0;
++#if defined(__aarch64__)
++        const u8* src = f->stable_base + (size_t)(e0 - f->stable_first) * f->stride;
++        const u32 fs = f->stride, n = f->desc.size < 4 ? f->desc.size : 4;
++        const uint32x4_t keep = vld1q_u32(rsx_fetch_keep[n]);
++        const float32x4_t dflt = {0.0f, 0.0f, 0.0f, 1.0f};
++        switch (f->desc.type) {
++        case RSX_VTX_TYPE_FLOAT:  RSX_WIN_CASES(RSX_WIN_F32)  continue;
++        case RSX_VTX_TYPE_UNORM8: RSX_WIN_CASES(RSX_WIN_UN8)  continue;
++        case RSX_VTX_TYPE_UINT8:  RSX_WIN_CASES(RSX_WIN_U8)   continue;
++        case RSX_VTX_TYPE_SINT16: RSX_WIN_CASES(RSX_WIN_S16)  continue;
++        case RSX_VTX_TYPE_SNORM16: {
++            const int d3d = rsx_s1_to_float(0) == 0.0f;   /* this file's PS3_S1_D3D answer */
++            RSX_WIN_CASES(RSX_WIN_SN16)
++            continue;
++        }
++        default:
++            break;
++        }
++#endif
++        /* HALF, CMP32 (and every type off aarch64): the per-vertex helper,
++         * which reads the same stable range. */
++        for (u32 i = 0; i < count; i++) {
++            const rsx_vertex_ref r = { e0 + i, 0 };
++            if (!rsx_vertex_fetch_attr_value(plan, attr, &r,
++                    (float*)(out + (size_t)i * stride + slot * 16u)))
++                return 0;
++        }
++    }
++    return 1;
++}
++#if defined(__aarch64__)
++#undef RSX_WIN_LOOP
++#undef RSX_WIN_CASES
++#undef RSX_WIN_F32
++#undef RSX_WIN_UN8
++#undef RSX_WIN_U8
++#undef RSX_WIN_S16
++#undef RSX_WIN_SN16
++#endif
++
+ static u64 rsx_vertex_remap_hash(u64 value)
+ {
+     value ^= value >> 33;
+diff --git a/libs/video/rsx_vertex_compact.h b/libs/video/rsx_vertex_compact.h
+index 929b33ad..2928add8 100644
+--- a/libs/video/rsx_vertex_compact.h
++++ b/libs/video/rsx_vertex_compact.h
+@@ -128,6 +128,15 @@ int rsx_vertex_fetch_many(
+     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+     u8* out);
+ 
++/* The compact vertices of the consecutive elements e0 .. e0+count-1, in
++ * order, at out (layout.stride apart): the values rsx_vertex_fetch_many
++ * gives a reference to each of them, bit for bit. Every enabled used
++ * attribute must be plain (one element per vertex) with a stable range
++ * covering the window, as _prepare leaves it for refs spanning it; 0 when
++ * one is not (nothing to fall back to here) or an ATTR0 decode fails. */
++int rsx_vertex_fetch_window(
++    const rsx_vertex_fetch_plan* plan, u32 e0, u32 count, u8* out);
++
+ /* Collapse repeated (vertex_id, base_index) references in first-use order.
+  * refs is rewritten in place with the unique prefix.  The occurrence map
+  * remains valid until the next call using the same remap object. */
 diff --git a/libs/video/tests/test_gcm_fifo_user_command.c b/libs/video/tests/test_gcm_fifo_user_command.c
 index c1ef1854..6ddab3fc 100644
 --- a/libs/video/tests/test_gcm_fifo_user_command.c
@@ -1816,10 +2455,96 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 46a1ead0..d16aa55e 100644
+index 46a1ead0..4ffc33ba 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
-@@ -3165,8 +3165,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -1582,8 +1582,23 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
+ #endif
+ /* Stack of currently-executing indirect-call (vtable) targets on this thread, so a
+  * write hook can name the virtual method that is running when it writes a value. */
+-static PPU_THREAD_LOCAL uint32_t g_vcall_stk[128];
+-static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
++/* The per-thread state of ps3_indirect_call's fast path in one thread-local: on Mach-O every __thread variable
++ * is its own _tlv_get_addr call, and the fast path touched five of them per call (~1.5-2% of the PPU render
++ * and main threads). The old names stay as macros. */
++static PPU_THREAD_LOCAL struct ppu_icall_tls {
++    uint32_t vcall_stk[128];
++    int      vcall_sp;
++    int      dispatch_depth;
++    uint32_t icall_target;
++    int      icall_target_set;
++    struct { uint32_t a; void (*f)(ppu_context*); } icache[1024];
++} g_icall_tls;
++#define g_vcall_stk        (g_icall_tls.vcall_stk)
++#define g_vcall_sp         (g_icall_tls.vcall_sp)
++#define g_dispatch_depth   (g_icall_tls.dispatch_depth)
++#define g_icall_target     (g_icall_tls.icall_target)
++#define g_icall_target_set (g_icall_tls.icall_target_set)
++#define g_icache           (g_icall_tls.icache)
+ /* Nesting depth of ps3_indirect_call on this host thread (the recursion guard
+  * in ps3_indirect_call_impl). A host coroutine that runs guest code and ends by
+  * switching away from inside an indirect call never unwinds its frames, so one
+@@ -1593,7 +1608,6 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
+  * switches away and restoring it when it switches back; threads that never
+  * switch keep using their thread-local count. The vcall stack pointer leaks
+  * the same way. */
+-static PPU_THREAD_LOCAL int      g_dispatch_depth = 0;
+ extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
+ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
+ 
+@@ -2595,8 +2609,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+ 
+ /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
+  * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
+-static PPU_THREAD_LOCAL uint32_t g_icall_target;
+-static PPU_THREAD_LOCAL int      g_icall_target_set;
+ extern "C" void ps3_indirect_call(ppu_context* ctx);
+ extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
+ {
+@@ -2625,29 +2637,30 @@ static int ps3_icall_fast_on(void)
+     }
+     return on;
+ }
+-enum { ICACHE_N = 1024 };
+-static PPU_THREAD_LOCAL struct { uint32_t a; ppu_fn f; } g_icache[ICACHE_N];
++enum { ICACHE_N = 1024 };   /* g_icall_tls.icache's size */
+ 
+ extern "C" void ps3_indirect_call(ppu_context* ctx)
+ {
+-    if (!g_icall_target_set && ps3_icall_fast_on()) {
++    ppu_icall_tls& T = g_icall_tls;
++    if (!T.icall_target_set && ps3_icall_fast_on()) {
+         const uint32_t addr = (uint32_t)ctx->ctr;
+         const uint32_t ci = (addr >> 2) & (ICACHE_N - 1);
+-        ppu_fn fn = (g_icache[ci].a == addr && addr) ? g_icache[ci].f : nullptr;
+-        if (!fn && addr) { fn = ppu_lookup(addr); if (fn) { g_icache[ci].a = addr; g_icache[ci].f = fn; } }
+-        int& depth = g_dispatch_depth;
++        ppu_fn fn = (T.icache[ci].a == addr && addr) ? T.icache[ci].f : nullptr;
++        if (!fn && addr) { fn = ppu_lookup(addr); if (fn) { T.icache[ci].a = addr; T.icache[ci].f = fn; } }
++        int& depth = T.dispatch_depth;
+         if (fn && depth <= 4000) {
+             g_active_ctx = ctx;
+             depth++;
+-            if (g_vcall_sp < 128) g_vcall_stk[g_vcall_sp] = addr;
+-            g_vcall_sp++;
++            if (T.vcall_sp < 128) T.vcall_stk[T.vcall_sp] = addr;
++            T.vcall_sp++;
+             fn(ctx);
+-            while (g_trampoline_fn) {
+-                void (*tf)(void*) = g_trampoline_fn;
+-                g_trampoline_fn = 0;
++            void (*&tramp)(void*) = g_trampoline_fn;
++            while (tramp) {
++                void (*tf)(void*) = tramp;
++                tramp = 0;
+                 tf(ctx);
+             }
+-            if (g_vcall_sp > 0) g_vcall_sp--;
++            if (T.vcall_sp > 0) T.vcall_sp--;
+             depth--;
+             return;
+         }
+@@ -3165,8 +3178,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
              {
                  uint32_t sp = (uint32_t)ctx->gpr[1];
                  /* Raw stack dump (16 words) so we can see the frame layout. */
@@ -1833,7 +2558,7 @@ index 46a1ead0..d16aa55e 100644
                        rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
                    fprintf(stderr, "%s\n", rd); }
                  /* Scan the stack for saved return addresses: any word that lands
-@@ -3175,7 +3179,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3175,7 +3192,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                   * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
                  char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
                  uint32_t last = 0;
@@ -2575,7 +3300,7 @@ index 49bc2b94..e3823826 100644
  
  void spu_task_launch_check(spu_context* ctx, void* fn)
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 5a808252..c82c232f 100644
+index 5a808252..a8674177 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -486,21 +486,23 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
@@ -2743,7 +3468,7 @@ index 5a808252..c82c232f 100644
  }
  SPU__NV_INLINE u128 spu__nv_u128(uint32x4_t v) { u128 r; vst1q_u32(r._u32, v); return r; }
  /* s = RN(x + y), checked with Fast2Sum on the operands ordered by magnitude: t = s - big is exact
-@@ -952,7 +1021,105 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
+@@ -952,7 +1021,133 @@ SPU__NV_INLINE u128 spu__nv_fa(u128 a, u128 b, uint32_t negb) {
   * being a plain asm with no memory effects, is hoisted and shared by the compiler; it changes only
   * in spu_run_with_halt, outside generated code. */
  #define SPU_FPCR_RZFZ 0x01C00000ull   /* FZ (bit 24), RMode = 0b11 round toward zero (bits 22-23) */
@@ -2820,9 +3545,13 @@ index 5a808252..c82c232f 100644
 + * signed zero, and adding +0 makes it +0 -- (-0) + (+0) is +0 in every rounding mode but toward -inf -- and
 + * leaves every other value as it is. One FADD instead of the |r| < 2^-126 compare and the mask. Lanes outside
 + * the range (Inf, NaN) are recomputed by the fix-up, whatever this gives them. */
++/* One operand of each lean form goes through an empty asm: LLVM folds float arithmetic on compile-time constants
++ * in the default environment (round to nearest, no flush), not the RZ + FZ this code runs under, so an il / ilhu
++ * constant reaching both operands would silently compile to a different result. Costs no instruction. */
++SPU__NV_INLINE uint32x4_t spu__rzl_ld(u128 v) { uint32x4_t r = vld1q_u32(v._u32); __asm__("" : "+w"(r)); return r; }
 +SPU__NV_INLINE uint32x4_t spu__rzl_flush(float32x4_t s) { return spu__nv_u(vaddq_f32(s, vdupq_n_f32(0.0f))); }
 +SPU__NV_INLINE u128 spu__rzl_fa(u128 a, u128 b, uint32_t negb) {
-+    const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32);
++    const uint32x4_t x = vld1q_u32(a._u32), yb = spu__rzl_ld(b);
 +    const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(veorq_u32(yb, vdupq_n_u32(negb))));
 +    const uint32x4_t ok = spu__nv_inrange(s);
 +    uint32x4_t r = spu__rzl_flush(s);
@@ -2830,7 +3559,7 @@ index 5a808252..c82c232f 100644
 +    return spu__nv_u128(r);
 +}
 +SPU__NV_INLINE u128 spu__rzl_fm(u128 a, u128 b) {
-+    const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
++    const uint32x4_t x = vld1q_u32(a._u32), y = spu__rzl_ld(b);
 +    const float32x4_t s = vmulq_f32(spu__nv_f(x), spu__nv_f(y));
 +    const uint32x4_t ok = spu__nv_inrange(s);
 +    uint32x4_t r = spu__rzl_flush(s);
@@ -2838,7 +3567,7 @@ index 5a808252..c82c232f 100644
 +    return spu__nv_u128(r);
 +}
 +SPU__NV_INLINE u128 spu__rzl_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
-+    const uint32x4_t xa = vld1q_u32(a._u32), y = vld1q_u32(b._u32), zc = vld1q_u32(c._u32);
++    const uint32x4_t xa = vld1q_u32(a._u32), y = spu__rzl_ld(b), zc = vld1q_u32(c._u32);
 +    const float32x4_t s = vfmaq_f32(spu__nv_f(veorq_u32(zc, vdupq_n_u32(negc))),
 +                                    spu__nv_f(veorq_u32(xa, vdupq_n_u32(negp))), spu__nv_f(y));
 +    const uint32x4_t ok = spu__nv_inrange(s);
@@ -2846,10 +3575,34 @@ index 5a808252..c82c232f 100644
 +    if (__builtin_expect(!spu__nv_all4(ok), 0)) { r = spu__rzl_fix(r, ok, xa, y, zc, negp, negc); }
 +    return spu__nv_u128(r);
 +}
++/* Zero-product forms of the lean fm/fma, for the few lifted sites where a zero factor is common (Edge Geometry's
++ * 0 x rsqrt(0) = 0 x extended-range word, which sends the lean form down its fix-up nearly every time there): the
++ * zero-product lanes are given in line, as tier 1 of spu__rzl_fix gives them (fm: +0; fma: the addend
++ * sign-adjusted, +0 if it is a zero too), without the branch. Only tools/patch_lifted_zp.py emits them, at chosen sites:
++ * on fix-free data they cost about two instructions more than the lean forms. */
++SPU__NV_INLINE u128 spu__rzl_fm_zp(u128 a, u128 b) {
++    const uint32x4_t x = vld1q_u32(a._u32), y = spu__rzl_ld(b);
++    const float32x4_t s = vmulq_f32(spu__nv_f(x), spu__nv_f(y));
++    const uint32x4_t zp = vorrq_u32(spu__nv_z(x), spu__nv_z(y));                         /* zero product */
++    const uint32x4_t ok = vorrq_u32(spu__nv_inrange(s), zp);
++    uint32x4_t r = vbicq_u32(spu__rzl_flush(s), zp);
++    if (__builtin_expect(!spu__nv_all4(ok), 0)) { r = spu__rzl_fix(r, ok, x, y, vdupq_n_u32(0), 0, 0); }
++    return spu__nv_u128(r);
++}
++SPU__NV_INLINE u128 spu__rzl_fma_zp(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
++    const uint32x4_t xa = vld1q_u32(a._u32), y = spu__rzl_ld(b), zc = vld1q_u32(c._u32);
++    const uint32x4_t zp = vorrq_u32(spu__nv_z(xa), spu__nv_z(y));                        /* zero product */
++    const uint32x4_t zi = vbicq_u32(veorq_u32(zc, vdupq_n_u32(negc)), spu__nv_z(zc));    /* its result: the addend, or +0 */
++    const float32x4_t s = vfmaq_f32(spu__nv_f(zi), spu__nv_f(veorq_u32(xa, vdupq_n_u32(negp))), spu__nv_f(y));
++    const uint32x4_t ok = vorrq_u32(spu__nv_inrange(s), zp);
++    uint32x4_t r = vbslq_u32(zp, zi, spu__rzl_flush(s));
++    if (__builtin_expect(!spu__nv_all4(ok), 0)) { r = spu__rzl_fix(r, ok, xa, y, zc, negp, negc); }
++    return spu__nv_u128(r);
++}
  SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
      const uint32x4_t x = vld1q_u32(a._u32), yb = vld1q_u32(b._u32), y = veorq_u32(yb, vdupq_n_u32(negb));
      const float32x4_t s = vaddq_f32(spu__nv_f(x), spu__nv_f(y));
-@@ -961,6 +1128,9 @@ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
+@@ -961,6 +1156,9 @@ SPU__NV_INLINE u128 spu__rz_fa(u128 a, u128 b, uint32_t negb) {
      if (!spu__nv_all4(ok)) r = spu__fa_fix(r, ok, x, yb, negb);
      return spu__nv_u128(r);
  }
@@ -2859,7 +3612,7 @@ index 5a808252..c82c232f 100644
  SPU__NV_INLINE u128 spu__rz_fm(u128 a, u128 b) {
      const uint32x4_t x = vld1q_u32(a._u32), y = vld1q_u32(b._u32);
      const uint32x4_t zp = vorrq_u32(spu__nv_z(x), spu__nv_z(y));         /* zero product */
-@@ -981,8 +1151,18 @@ SPU__NV_INLINE u128 spu__rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+@@ -981,8 +1179,23 @@ SPU__NV_INLINE u128 spu__rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
      if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, y, zc, negp, negc);
      return spu__nv_u128(r);
  }
@@ -2870,6 +3623,11 @@ index 5a808252..c82c232f 100644
 +SPU__NV_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__rzl_fma(a, b, c, 0, 0); }
 +SPU__NV_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__rzl_fma(a, b, c, 0, 0x80000000u); }
 +SPU__NV_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__rzl_fma(a, b, c, 0x80000000u, 0); }
++SPU__NV_INLINE u128 spu_fm_zp(u128 a, u128 b) { return spu__rzl_fm_zp(a, b); }
++SPU__NV_INLINE u128 spu_fma_zp(u128 a, u128 b, u128 c)  { return spu__rzl_fma_zp(a, b, c, 0, 0); }
++SPU__NV_INLINE u128 spu_fms_zp(u128 a, u128 b, u128 c)  { return spu__rzl_fma_zp(a, b, c, 0, 0x80000000u); }
++SPU__NV_INLINE u128 spu_fnms_zp(u128 a, u128 b, u128 c) { return spu__rzl_fma_zp(a, b, c, 0x80000000u, 0); }
++#define SPU__ZP_DEFINED 1
 +#define SPU__RZL_DEFINED 1
 +#else
  SPU__NV_INLINE u128 spu_fa(u128 a, u128 b) { return spu__nv_rz() ? spu__rz_fa(a, b, 0) : spu__nv_fa(a, b, 0); }
@@ -2878,7 +3636,7 @@ index 5a808252..c82c232f 100644
  /* s = RN(x * y); |x||y| - |s| by fma is exact or, if it underflows, keeps its sign, and its sign
   * bit set means s was rounded away from zero: one step toward zero (s + (em >> 31)). A zero
   * factor is applied to the result, off the multiply's path: those lanes are +0 whatever the
-@@ -1030,11 +1210,13 @@ SPU__NV_INLINE u128 spu__nv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+@@ -1030,11 +1243,13 @@ SPU__NV_INLINE u128 spu__nv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
      if (!spu__nv_all4(ok)) r = spu__fma_fix(r, ok, xa, yb, zc, negp, negc);
      return spu__nv_u128(r);
  }
@@ -2892,7 +3650,21 @@ index 5a808252..c82c232f 100644
  #elif defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
  /* The NEON fast path above, on x86 with AVX2: the four lanes widened to one f64x4 (exact),
   * the operation, the 29 low significand bits cleared, narrowed (exact). Same lane rules: an
-@@ -1334,6 +1516,26 @@ SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
+@@ -1293,6 +1508,13 @@ static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__fma_s(a, b, c)
+ static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__fms_s(a, b, c); }
+ static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__fnms_s(a, b, c); }
+ #endif
++#ifndef SPU__ZP_DEFINED
++/* the zero-product site forms (see spu__rzl_fm_zp) are only special in the RZ-only NEON build */
++static inline u128 spu_fm_zp(u128 a, u128 b) { return spu_fm(a, b); }
++static inline u128 spu_fma_zp(u128 a, u128 b, u128 c)  { return spu_fma(a, b, c); }
++static inline u128 spu_fms_zp(u128 a, u128 b, u128 c)  { return spu_fms(a, b, c); }
++static inline u128 spu_fnms_zp(u128 a, u128 b, u128 c) { return spu_fnms(a, b, c); }
++#endif
+ /* The exact path alone, for tests that check the fast path against it. */
+ SPU__SF_V2(spu_fa_ref, spu__fa_lane(x, y))
+ SPU__SF_V2(spu_fs_ref, spu__fa_lane(x, y ^ 0x80000000u))
+@@ -1334,6 +1556,26 @@ SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
  SPU__SSE_CMP(spu_fcmeq, _mm_cmpeq_epi32, spu__sse_mag)
  SPU__SSE_CMP(spu_fcmgt, _mm_cmpgt_epi32, spu__sse_mag)
  #undef SPU__SSE_CMP
@@ -2919,6 +3691,124 @@ index 5a808252..c82c232f 100644
  #else
  static inline u128 spu_fceq(u128 a, u128 b)  { return spu_fceq_ref(a, b); }
  static inline u128 spu_fcgt(u128 a, u128 b)  { return spu_fcgt_ref(a, b); }
+@@ -1867,6 +2109,42 @@ static inline int spu__cfl_fast_ok(uint32x4_t x, int scale, uint32x4_t* zero_mas
+     *zero_mask = vceqq_u32(e, vdupq_n_u32(0));
+     return 1;
+ }
++#if defined(SPU_FLOAT_RZ_ONLY) && !defined(SPU_CV_GENERAL)
++/* RZ-only build: FPCR is round toward zero + flush to zero whenever this code runs (see spu__nv_rz), so the host
++ * conversions are the SPU's, in line and without a branch.
++ *  - cflts/cfltu: FZ reads an exponent-0 word (the SPU's zero) as 0; x * 2^scale is exact or overflows to
++ *    FLT_MAX (RZ); FCVTZS/FCVTZU truncate and saturate as the SPU does (cfltu: negatives -> 0). Only a word of
++ *    biased exponent 255 (extended range: Inf/NaN to the host, and NaN would convert to 0) needs the SPU's
++ *    saturation, chosen from its sign. That test is on the integer bits: a NaN pattern fails any float compare.
++ *  - cuflt/csflt: UCVTF/SCVTF round toward zero like the SPU (SCVTF on the magnitude: truncation of a
++ *    sign-magnitude value) and never give -0; for 0 <= 155 - i8 <= 32 the result is 0 or at least 2^-32 and
++ *    below 2^32, so nothing is flushed or saturated, and the fixed-point form (#fbits) scales exactly.
++ * spu__cv_opaque: an empty asm on the input. Without it LLVM constant-folds a conversion (or the cflts multiply)
++ * of a known operand -- an il/ilhu constant reaching it inside a region -- in the default environment: round to
++ * nearest (cuflt of 0x1000003 gave 0x4B800002, the SPU's is 0x4B800001) and no flush to zero.
++ * -DSPU_CV_GENERAL keeps the FPCR-independent forms below (for comparison). */
++#define spu__cv_opaque(v) __asm__("" : "+w"(v))
++static inline uint32x4_t spu__cv_ext(uint32x4_t x) {                  /* biased exponent 255 */
++    return vcgeq_u32(vshlq_n_u32(x, 1), vdupq_n_u32(0xFF000000u));
++}
++static inline u128 spu_cflts(u128 a, int i8) {
++    const int scale = 173 - (i8 & 0xFF);
++    if (scale < 0 || scale > 127) return spu_cflts_ref(a, i8);
++    uint32x4_t x = vld1q_u32(a._u32); spu__cv_opaque(x);
++    const float32x4_t f = vmulq_f32(vreinterpretq_f32_u32(x), vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
++    const uint32x4_t sat = veorq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(x), 31)), vdupq_n_u32(0x7FFFFFFFu));
++    u128 r; vst1q_u32(r._u32, vbslq_u32(spu__cv_ext(x), sat, vreinterpretq_u32_s32(vcvtq_s32_f32(f)))); return r;
++}
++static inline u128 spu_cfltu(u128 a, int i8) {
++    const int scale = 173 - (i8 & 0xFF);
++    if (scale < 0 || scale > 127) return spu_cfltu_ref(a, i8);
++    uint32x4_t x = vld1q_u32(a._u32); spu__cv_opaque(x);
++    const float32x4_t f = vmulq_f32(vreinterpretq_f32_u32(x), vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
++    const uint32x4_t sat = vmvnq_u32(vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_u32(x), 31)));   /* +: all ones, -: 0 */
++    u128 r; vst1q_u32(r._u32, vbslq_u32(spu__cv_ext(x), sat, vcvtq_u32_f32(f))); return r;
++}
++#define SPU__CV_RZ 1
++#else
+ static inline u128 spu_cflts(u128 a, int i8) {
+     const int scale = 173 - (i8 & 0xFF);
+     const uint32x4_t x = vld1q_u32(a._u32); uint32x4_t z;
+@@ -1883,8 +2161,30 @@ static inline u128 spu_cfltu(u128 a, int i8) {
+                                     vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
+     u128 r; vst1q_u32(r._u32, vbicq_u32(vcvtq_u32_f32(f), z)); return r;
+ }
+-static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
+-static inline u128 spu_frsqest(u128 a)         { return spu_frsqest_ref(a); }
++#endif
++/* frest/frsqest four lanes at a time: the _ref exponent rule in vector form (frsqest: 190 - (e + 1) / 2, sign
++ * dropped; frest: 253 - e, 0 from 253 up, sign kept; both 255 for e = 0), the fraction gathered from the same
++ * hardware tables with four scalar loads (a tbl/tbx byte-plane lookup was slower in Edge's CF8). */
++#define SPU__FRX_FRAC(lut, idx) ((uint32x4_t){ lut[vgetq_lane_u32(idx, 0)], lut[vgetq_lane_u32(idx, 1)], \
++                                               lut[vgetq_lane_u32(idx, 2)], lut[vgetq_lane_u32(idx, 3)] })
++static inline u128 spu_frsqest(u128 a) {
++    const uint32x4_t x = vld1q_u32(a._u32);
++    const uint32x4_t e = vandq_u32(vshrq_n_u32(x, 23), vdupq_n_u32(0xFFu));
++    const uint32x4_t idx = vandq_u32(vshrq_n_u32(x, 18), vdupq_n_u32(0x3Fu));
++    const uint32x4_t frac = vandq_u32(SPU__FRX_FRAC(spu_frsqest_fraction_lut, idx), vdupq_n_u32(0x7FFFFFu));
++    uint32x4_t rexp = vsubq_u32(vdupq_n_u32(190u), vshrq_n_u32(vaddq_u32(e, vdupq_n_u32(1u)), 1));
++    rexp = vbslq_u32(vceqzq_u32(e), vdupq_n_u32(255u), rexp);
++    u128 r; vst1q_u32(r._u32, vsliq_n_u32(frac, rexp, 23)); return r;
++}
++static inline u128 spu_frest(u128 a) {
++    const uint32x4_t x = vld1q_u32(a._u32);
++    const uint32x4_t e = vandq_u32(vshrq_n_u32(x, 23), vdupq_n_u32(0xFFu));
++    const uint32x4_t idx = vandq_u32(vshrq_n_u32(x, 18), vdupq_n_u32(0x1Fu));
++    const uint32x4_t frac = vandq_u32(SPU__FRX_FRAC(spu_frest_fraction_lut, idx), vdupq_n_u32(0x7FFFFFu));
++    uint32x4_t rexp = vbicq_u32(vsubq_u32(vdupq_n_u32(253u), e), vcgtq_u32(e, vdupq_n_u32(252u)));
++    rexp = vbslq_u32(vceqzq_u32(e), vdupq_n_u32(255u), rexp);
++    u128 r; vst1q_u32(r._u32, vorrq_u32(vandq_u32(x, vdupq_n_u32(0x80000000u)), vsliq_n_u32(frac, rexp, 23))); return r;
++}
+ /* Build the extended-range SPU float directly from integer bits. Native
+  * integer-to-float conversion rounds instead of truncating and cannot represent
+  * exponent 255. Integer NEON also keeps results independent of host FPCR. */
+@@ -1901,6 +2201,33 @@ static inline u128 spu__int_float_neon(uint32x4_t magnitude, uint32x4_t sign, in
+                                      vcltq_s32(exponent, vdupq_n_s32(1))));
+     u128 r; vst1q_u32(r._u32, bits); return r;
+ }
++#ifdef SPU__CV_RZ
++/* see spu_cflts above; n = 155 - i8 in 1..32 is the fixed-point immediate, a constant at every lifted site */
++#define SPU__CV_N(conv, convn, v, n) ((n) == 0 ? conv(v) : ({ float32x4_t _r; switch (n) { \
++    case 1: _r = convn(v, 1); break; case 2: _r = convn(v, 2); break; case 3: _r = convn(v, 3); break; \
++    case 4: _r = convn(v, 4); break; case 5: _r = convn(v, 5); break; case 6: _r = convn(v, 6); break; \
++    case 7: _r = convn(v, 7); break; case 8: _r = convn(v, 8); break; case 9: _r = convn(v, 9); break; \
++    case 10: _r = convn(v, 10); break; case 11: _r = convn(v, 11); break; case 12: _r = convn(v, 12); break; \
++    case 13: _r = convn(v, 13); break; case 14: _r = convn(v, 14); break; case 15: _r = convn(v, 15); break; \
++    case 16: _r = convn(v, 16); break; case 17: _r = convn(v, 17); break; case 18: _r = convn(v, 18); break; \
++    case 19: _r = convn(v, 19); break; case 20: _r = convn(v, 20); break; case 21: _r = convn(v, 21); break; \
++    case 22: _r = convn(v, 22); break; case 23: _r = convn(v, 23); break; case 24: _r = convn(v, 24); break; \
++    case 25: _r = convn(v, 25); break; case 26: _r = convn(v, 26); break; case 27: _r = convn(v, 27); break; \
++    case 28: _r = convn(v, 28); break; case 29: _r = convn(v, 29); break; case 30: _r = convn(v, 30); break; \
++    case 31: _r = convn(v, 31); break; default: _r = convn(v, 32); break; } _r; }))
++static inline u128 spu_csflt(u128 a, int i8) {
++    const int n = 155 - (i8 & 0xFF);
++    if (n < 0 || n > 32) return spu_csflt_ref(a, i8);
++    int32x4_t v = vld1q_s32(a._s32); spu__cv_opaque(v);
++    u128 r; vst1q_u32(r._u32, vreinterpretq_u32_f32(SPU__CV_N(vcvtq_f32_s32, vcvtq_n_f32_s32, v, n))); return r;
++}
++static inline u128 spu_cuflt(u128 a, int i8) {
++    const int n = 155 - (i8 & 0xFF);
++    if (n < 0 || n > 32) return spu_cuflt_ref(a, i8);
++    uint32x4_t v = vld1q_u32(a._u32); spu__cv_opaque(v);
++    u128 r; vst1q_u32(r._u32, vreinterpretq_u32_f32(SPU__CV_N(vcvtq_f32_u32, vcvtq_n_f32_u32, v, n))); return r;
++}
++#else
+ static inline u128 spu_csflt(u128 a, int i8) {
+     const uint32x4_t x = vld1q_u32(a._u32);
+     return spu__int_float_neon(vreinterpretq_u32_s32(vabsq_s32(vreinterpretq_s32_u32(x))),
+@@ -1909,6 +2236,7 @@ static inline u128 spu_csflt(u128 a, int i8) {
+ static inline u128 spu_cuflt(u128 a, int i8) {
+     return spu__int_float_neon(vld1q_u32(a._u32), vdupq_n_u32(0), i8);
+ }
++#endif
+ #else
+ static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
+ static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index 38f2b29f..f8110417 100644
 --- a/runtime/spu/spu_workload.c
@@ -3321,18 +4211,67 @@ index 60a452cf..225b495a 100644
 +    if (own_ctx) free(ctxp);
      return 0;
  }
+diff --git a/runtime/spu/tests/test_spu_float_est.c b/runtime/spu/tests/test_spu_float_est.c
+index 46820ef1..7e6883ef 100644
+--- a/runtime/spu/tests/test_spu_float_est.c
++++ b/runtime/spu/tests/test_spu_float_est.c
+@@ -1,8 +1,10 @@
+ /* The vector spu_fi/frest/frsqest/cflts/cfltu/csflt/cuflt (AVX2 on x86) must be bit-identical
+  * to the scalar references (spu_*_ref) for every input: random words, ordinary floats, the
+  * normal/extended-range boundaries, zeros and denormals, integers of every magnitude, and every
+- * scale immediate. Prints a rough speed comparison too. On arm64 it checks the NEON fi/cflts/cfltu
+- * (the other four are the references there). Build on x86 with AVX2:
++ * scale immediate, plus frest/frsqest exhaustively over sign x biased exponent x table index. Prints a
++ * rough speed comparison too. On arm64 it checks the NEON fi/frest/frsqest/cflts/cfltu/csflt/cuflt; with
++ * -DSPU_FLOAT_RZ_ONLY (the conversions' native forms) it runs under FPCR = RZ + FZ as that code does.
++ * Build on x86 with AVX2:
+  *   cc -O2 -mavx2 -mfma -I../../../include -I.. test_spu_float_est.c -o t && ./t */
+ #include "../spu_helpers.h"
+ #include <stdio.h>
+@@ -41,6 +43,9 @@ static uint32_t rnd_int(void)
+     }
+ }
+ 
++#ifdef SPU_FLOAT_RZ_ONLY
++int g_spu_float_rz_force;   /* referenced by spu_helpers.h under SPU_FLOAT_RZ_ONLY */
++#endif
+ static int same(u128 a, u128 b) { return !memcmp(a._u32, b._u32, 16); }
+ 
+ static long s_bad;
+@@ -68,6 +73,19 @@ int main(void)
+     puts("test_spu_float_est: no AVX2 or NEON forms, nothing to compare");
+     return 0;
+ #else
++#if defined(SPU_FLOAT_RZ_ONLY) && defined(__aarch64__)
++    __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
++#endif
++    /* frest/frsqest: every sign x biased exponent x table index (frest uses 5 index bits, frsqest 6), the
++     * other 18 fraction bits spread over the lanes */
++    for (uint32_t se = 0; se < 512; se++) for (uint32_t ix = 0; ix < 64; ix++) for (int t = 0; t < 8; t++) {
++        u128 f;
++        for (int k = 0; k < 4; k++)
++            f._u32[k] = (se << 23) | (ix << 18) | (t == 0 ? 0 : t == 1 ? 0x3FFFFu : rnd32() & 0x3FFFFu);
++        CHECK1(frest, f);
++        CHECK1(frsqest, f);
++    }
++    { u128 f; for (int k = 0; k < 4; k++) f._u32[k] = 0x80000000u >> k; CHECK1(frest, f); CHECK1(frsqest, f); }
+     const long N = 2000000;
+     for (long it = 0; it < N; it++) {
+         u128 f, g, n;
 diff --git a/runtime/spu/tests/test_spu_float_rz_exact.c b/runtime/spu/tests/test_spu_float_rz_exact.c
 new file mode 100644
-index 00000000..04d0d454
+index 00000000..586673e4
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_float_rz_exact.c
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,131 @@
 +/* SPU_FLOAT_RZ's helpers (spu__rz_fa / fm / fma, taken when FPCR is round toward zero with flush to zero) and
-+ * the float compares (fceq / fcgt / fcmeq / fcmgt, NEON forms)
++ * the float compares (fceq / fcgt / fcmeq / fcmgt, NEON forms), the zero-product site forms (spu__rzl_fm_zp /
++ * spu__rzl_fma_zp) and the conversions (cflts / cfltu / csflt / cuflt: with -DSPU_FLOAT_RZ_ONLY the native forms,
++ * which are only right under this FPCR; otherwise the FPCR-independent ones), run under FPCR = RZ + FZ,
 + * must be bit-identical to the scalar references (spu_*_ref) for every input, like the round-to-nearest
 + * forms test_spu_float_neon.c checks: random words, ordinary floats, the normal/extended-range boundaries,
 + * zeros and denormals, mixed per lane. arm64 only.
-+ *   cc -O2 -I.. -I../.. -I../../.. test_spu_float_rz_exact.c -o t && ./t */
++ *   cc -O2 [-DSPU_FLOAT_RZ_ONLY] -I.. -I../.. -I../../.. test_spu_float_rz_exact.c -o t && ./t */
 +#include "../spu_helpers.h"
 +#include <stdio.h>
 +#include <stdlib.h>
@@ -3360,6 +4299,49 @@ index 00000000..04d0d454
 +}
 +static u128 rv(void) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = rnd_float(); return r; }
 +
++/* conversions: got vs the reference, every lane */
++static long s_cbad;
++#define CV(op, a, i8) do { const u128 g_ = spu_##op(a, i8), w_ = spu_##op##_ref(a, i8); \
++    for (int l_ = 0; l_ < 4; l_++) if (g_._u32[l_] != w_._u32[l_] && s_cbad++ < 10) \
++        fprintf(stderr, #op " i8=%d lane %d: x=%08X got %08X want %08X\n", (int)(i8), l_, a._u32[l_], g_._u32[l_], w_._u32[l_]); } while (0)
++#define CV4(a, i8) do { CV(cflts, a, i8); CV(cfltu, a, i8); CV(csflt, a, i8); CV(cuflt, a, i8); } while (0)
++static __attribute__((noinline)) void check_conversions(void)
++{
++    /* every biased exponent x sign x fraction spread, every scale immediate (cflts/cfltu scale = 173 - i8:
++     * 0..127 native, the rest the reference; csflt/cuflt n = 155 - i8: 0 and 1..32 native) */
++    for (uint32_t e = 0; e < 256; e++) for (uint32_t sg = 0; sg < 2; sg++) for (uint32_t f = 0; f < 48; f++) {
++        u128 a;
++        for (int l = 0; l < 4; l++)
++            a._u32[l] = (sg << 31) | (e << 23) | (f == 0 ? 0 : f == 1 ? 0x7FFFFFu : f == 2 ? 1u : (rnd32() + l) & 0x7FFFFFu);
++        for (int i8 = 0; i8 < 256; i8++) CV4(a, i8);
++    }
++    /* integers of every bit length (the conversions' "exponent"), both signs, low bits spread, every i8 */
++    for (int k = 0; k < 32; k++) for (int t = 0; t < 64; t++) {
++        u128 a;
++        for (int l = 0; l < 4; l++) {
++            const uint32_t top = 1u << k, low = t == 0 ? 0 : t == 1 ? top - 1 : rnd32() & (top - 1);
++            const uint32_t v = top | low;
++            a._u32[l] = (l & 1) ? 0u - v : v;
++        }
++        for (int i8 = 0; i8 < 256; i8++) CV4(a, i8);
++    }
++    { const u128 a = { ._u32 = { 0, 0x80000000u, 0x7FFFFFFFu, 0xFFFFFFFFu } }; for (int i8 = 0; i8 < 256; i8++) CV4(a, i8); }
++    /* random words and floats, random immediates biased to the native ranges */
++    for (long n = 0; n < 4000000; n++) {
++        u128 a; for (int l = 0; l < 4; l++) a._u32[l] = (n & 1) ? rnd32() : rnd_float();
++        const int i8 = (n & 2) ? (int)(rnd32() & 0xFF) : (n & 4) ? 123 + (int)(rnd32() % 33) : 46 + (int)(rnd32() % 128);
++        CV4(a, i8);
++    }
++    /* compile-time-constant operands (an il/ilhu value reaching a conversion): the compiler must not fold them in
++     * the default (round-to-nearest, no flush) environment */
++    { const u128 a = { ._u32 = { 0x1000003u, 0xFFFFFFFFu, 0x7FFFFFC1u, 0x80000041u } };
++      CV(cuflt, a, 155); CV(csflt, a, 155); CV(cuflt, a, 154); CV(csflt, a, 150); }
++    { const u128 a = { ._u32 = { 0x00400000u, 0x80000001u, 0x7F800000u, 0xFFC00000u } };
++      CV(cflts, a, 173); CV(cfltu, a, 173); CV(cflts, a, 46); CV(cfltu, a, 46); }
++    { const u128 a = { ._u32 = { 0x4EFFFFFFu, 0x3F7FFFFFu, 0xBF7FFFFFu, 0x7F7FFFFFu } };
++      CV(cflts, a, 173); CV(cfltu, a, 173); CV(cflts, a, 150); CV(cfltu, a, 160); }
++}
++
 +int main(void)
 +{
 +    uint64_t saved; __asm__ volatile("mrs %0, fpcr" : "=r"(saved));
@@ -3379,15 +4361,35 @@ index 00000000..04d0d454
 +        r[3] = spu_fma(a, b, c);  ref[3] = spu_fma_ref(a, b, c);
 +        r[4] = spu_fms(a, b, c);  ref[4] = spu_fms_ref(a, b, c);
 +        r[5] = spu_fnms(a, b, c); ref[5] = spu_fnms_ref(a, b, c);
++        {   /* zero-product site forms, against the same references */
++            const u128 zp[4] = { spu__rzl_fm_zp(a, b), spu__rzl_fma_zp(a, b, c, 0, 0),
++                                 spu__rzl_fma_zp(a, b, c, 0, 0x80000000u), spu__rzl_fma_zp(a, b, c, 0x80000000u, 0) };
++            static const char* const zn[4] = { "fm_zp", "fma_zp", "fms_zp", "fnms_zp" };
++            for (int k = 0; k < 4; k++) for (int i = 0; i < 4; i++)
++                if (zp[k]._u32[i] != ref[2 + k]._u32[i] && bad++ < 10)
++                    fprintf(stderr, "%s lane %d: a=%08X b=%08X c=%08X got %08X want %08X\n", zn[k], i,
++                            a._u32[i], b._u32[i], c._u32[i], zp[k]._u32[i], ref[2 + k]._u32[i]);
++            const u128 pz[4] = { spu_fm_zp(a, b), spu_fma_zp(a, b, c), spu_fms_zp(a, b, c), spu_fnms_zp(a, b, c) };
++            for (int k = 0; k < 4; k++) for (int i = 0; i < 4; i++)
++                if (pz[k]._u32[i] != ref[2 + k]._u32[i] && bad++ < 10)
++                    fprintf(stderr, "spu_%s lane %d: got %08X want %08X\n", zn[k], i, pz[k]._u32[i], ref[2 + k]._u32[i]);
++        }
 +        static const char* const nm[10] = { "fa", "fs", "fm", "fma", "fms", "fnms", "fceq", "fcgt", "fcmeq", "fcmgt" };
 +        for (int k = 0; k < 10; k++) for (int i = 0; i < 4; i++)
 +            if (r[k]._u32[i] != ref[k]._u32[i] && bad++ < 10)
 +                fprintf(stderr, "%s lane %d: a=%08X b=%08X c=%08X got %08X want %08X\n", nm[k], i,
 +                        a._u32[i], b._u32[i], c._u32[i], r[k]._u32[i], ref[k]._u32[i]);
 +    }
++    check_conversions();
++    bad += s_cbad;
 +    __asm__ volatile("msr fpcr, %0" :: "r"(saved));
 +    if (bad) { printf("test_spu_float_rz_exact: FAILED (%ld mismatches)\n", bad); return 1; }
-+    printf("test_spu_float_rz_exact: ok (%ld vectors x 10 ops x 4 lanes)\n", N);
++    printf("test_spu_float_rz_exact: ok (%ld vectors x 18 ops x 4 lanes; conversions %s)\n", N,
++#ifdef SPU__CV_RZ
++           "native RZ forms");
++#else
++           "general forms");
++#endif
 +    return 0;
 +}
 +#else
