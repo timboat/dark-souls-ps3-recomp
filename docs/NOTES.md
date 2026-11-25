@@ -268,6 +268,14 @@ Metal) or the 3070 PC.
         command). Ours (60 cap) vs RPCS3: Blighttown 55.4 vs 35.2, Burg 53.0 vs 28.8, Izalith 50.3 vs 27.2,
         Anor Londo 59.8 vs 47.4, Firelink 58.4 vs 34.8, Kiln 48.0 vs 28.1 (1.3-1.8x). RPCS3 ran its first visit to
         each area (shader caches cold, 30 s settle). OneDrive held one core busy through both runs.
+        That run used RPCS3's defaults. Rerun 2026-11-25 with the RPCS3 wiki's Dark Souls settings (page edited
+        2025-12-08): Write Color Buffers on (the defaults render too dark), Accurate RSX reservation access on,
+        Asynchronous Texture Streaming on, ZCULL "Relaxed" -- except that on MoltenVK `Relaxed ZCULL Sync: true`
+        kills the shader-precompile workers ("Invalid input structure. Some input bindings were not declared!",
+        VKProgramPipeline.cpp:690) and boot hangs at "precompiling shaders"; ZCULL "Approximate" (`Accurate ZCULL
+        stats: false`) instead. RPCS3: Blighttown 47.8, Burg 39.8, Izalith 40.6, Anor Londo 60.0, Firelink 50.5,
+        Kiln 36.8 (ours stays ahead 1.0-1.3x; Anor Londo now ties at the 60 cap). Shader cache cold again (the first run's
+        cache moved aside), same OneDrive load: the gain is the settings.
       - Audio on the Mac (2026-11-24): music missing (no dev_flash: flashMP3.pic failed to open) and the rest
         choppy (FMOD's DSP plugins in the SPU interpreter, ~161 entries/s). dev_flash from the disc's firmware PUP
         (installed in RPCS3), then two rounds of `DSR_DIAG=1` + `mac/setup.sh lift build` (5 overlays incl.
