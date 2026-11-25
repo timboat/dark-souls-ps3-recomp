@@ -414,10 +414,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..3a82c60c 100644
+index ffb6e54e..df9ff53a 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,595 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,656 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -522,9 +522,72 @@ index ffb6e54e..3a82c60c 100644
 + * read another job's descriptor, corrupted its own stack and ended without filling its command-buffer
 + * hole: the RSX parked there, the frame fence (label 0xFF) stopped, and the game froze.
 + * The port sync waits for every queued job. */
++/* Portability: Win32 primitives on Windows, the pthread calls the Mac build was tuned with elsewhere. */
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <process.h>
++typedef SRWLOCK dsjq_mutex_t;
++typedef CONDITION_VARIABLE dsjq_cond_t;
++#define DSJQ_MUTEX_INIT SRWLOCK_INIT
++#define DSJQ_COND_INIT CONDITION_VARIABLE_INIT
++#define dsjq_lock(m)      AcquireSRWLockExclusive(m)
++#define dsjq_unlock(m)    ReleaseSRWLockExclusive(m)
++#define dsjq_wait(c, m)   SleepConditionVariableSRW((c), (m), INFINITE, 0)
++#define dsjq_signal(c)    WakeConditionVariable(c)
++#define dsjq_broadcast(c) WakeAllConditionVariable(c)
++typedef struct { void* (*fn)(void*); void* arg; } dsjq_start;
++static unsigned __stdcall dsjq_thread_main(void* p)
++{
++    dsjq_start s = *(dsjq_start*)p; free(p);
++    s.fn(s.arg);
++    return 0;
++}
++static void dsjq_spawn(void* (*fn)(void*), void* arg)
++{
++    dsjq_start* s = (dsjq_start*)malloc(sizeof *s);
++    if (!s) return;
++    s->fn = fn; s->arg = arg;
++    const uintptr_t h = _beginthreadex(NULL, 0, dsjq_thread_main, s, 0, NULL);
++    if (h) CloseHandle((HANDLE)h); else free(s);
++}
++static void dsjq_sleep_ms(unsigned ms) { Sleep(ms); }
++static double dsjq_now_s(void)
++{
++    static LARGE_INTEGER f; LARGE_INTEGER c;
++    if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&c);
++    return (double)c.QuadPart / (double)f.QuadPart;
++}
++#else
 +#include <pthread.h>
 +#if defined(__APPLE__)
 +#include <pthread/qos.h>
++#endif
++#include <unistd.h>
++#include <time.h>
++typedef pthread_mutex_t dsjq_mutex_t;
++typedef pthread_cond_t dsjq_cond_t;
++#define DSJQ_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
++#define DSJQ_COND_INIT PTHREAD_COND_INITIALIZER
++#define dsjq_lock(m)      pthread_mutex_lock(m)
++#define dsjq_unlock(m)    pthread_mutex_unlock(m)
++#define dsjq_wait(c, m)   pthread_cond_wait((c), (m))
++#define dsjq_signal(c)    pthread_cond_signal(c)
++#define dsjq_broadcast(c) pthread_cond_broadcast(c)
++static void dsjq_spawn(void* (*fn)(void*), void* arg)
++{
++    pthread_t t;
++    if (pthread_create(&t, NULL, fn, arg) == 0) pthread_detach(t);
++}
++static void dsjq_sleep_ms(unsigned ms) { usleep((useconds_t)ms * 1000u); }
++static double dsjq_now_s(void)
++{
++    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
 +#endif
 +#include <stdatomic.h>
 +typedef struct { u32 slot_ea, ea_bin, size_bin, size, n, slot_idx, copy_idx; } dsjq_job;
@@ -555,8 +618,8 @@ index ffb6e54e..3a82c60c 100644
 +static unsigned s_jq_copy_next;
 +static int s_jq_private = -1;
 +static _Atomic unsigned s_jq_head, s_jq_tail, s_jq_outstanding;
-+static pthread_mutex_t s_jq_mu = PTHREAD_MUTEX_INITIALIZER;
-+static pthread_cond_t s_jq_cv_work = PTHREAD_COND_INITIALIZER, s_jq_cv_done = PTHREAD_COND_INITIALIZER;
++static dsjq_mutex_t s_jq_mu = DSJQ_MUTEX_INIT;
++static dsjq_cond_t s_jq_cv_work = DSJQ_COND_INIT, s_jq_cv_done = DSJQ_COND_INIT;
 +static int s_jq_workers = -1;
 +static unsigned long long s_jq_pushes, s_jq_syncs;
 +static u32 s_jq_cur[6];            /* slot each worker is running (0 = idle), for DSR_HANGDUMP */
@@ -610,12 +673,12 @@ index ffb6e54e..3a82c60c 100644
 +#endif
 +            continue;
 +        }
-+        pthread_mutex_lock(&s_jq_mu);
++        dsjq_lock(&s_jq_mu);
 +        atomic_fetch_add(&s_jq_done_waiters, 1);
 +        atomic_thread_fence(memory_order_seq_cst);
-+        if (!cond(arg)) pthread_cond_wait(&s_jq_cv_done, &s_jq_mu);
++        if (!cond(arg)) dsjq_wait(&s_jq_cv_done, &s_jq_mu);
 +        atomic_fetch_sub(&s_jq_done_waiters, 1);
-+        pthread_mutex_unlock(&s_jq_mu);
++        dsjq_unlock(&s_jq_mu);
 +        spin = 0;
 +    }
 +}
@@ -645,6 +708,8 @@ index ffb6e54e..3a82c60c 100644
 +      if (q && *q == '1') pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); }
 +#elif defined(__linux__)
 +    pthread_setname_np(pthread_self(), "spu edge job");
++#elif defined(_WIN32)
++    SetThreadDescription(GetCurrentThread(), L"spu edge job");
 +#endif
 +    for (;;) {
 +        dsjq_job j;
@@ -657,12 +722,12 @@ index ffb6e54e..3a82c60c 100644
 +                continue;
 +            }
 +            /* sleep until a push (Dekker with the producer: sleepers++ then re-check, fenced) */
-+            pthread_mutex_lock(&s_jq_mu);
++            dsjq_lock(&s_jq_mu);
 +            atomic_fetch_add(&s_jq_sleepers, 1);
 +            atomic_thread_fence(memory_order_seq_cst);
-+            if (!dsjq_nonempty()) pthread_cond_wait(&s_jq_cv_work, &s_jq_mu);
++            if (!dsjq_nonempty()) dsjq_wait(&s_jq_cv_work, &s_jq_mu);
 +            atomic_fetch_sub(&s_jq_sleepers, 1);
-+            pthread_mutex_unlock(&s_jq_mu);
++            dsjq_unlock(&s_jq_mu);
 +            spin = 0;
 +        }
 +        s_jq_cur[(uintptr_t)arg % 6] = j.slot_ea;
@@ -684,7 +749,7 @@ index ffb6e54e..3a82c60c 100644
 +        atomic_fetch_sub_explicit(&s_jq_outstanding, 1, memory_order_release);
 +        atomic_thread_fence(memory_order_seq_cst);
 +        if (atomic_load_explicit(&s_jq_done_waiters, memory_order_relaxed)) {
-+            pthread_mutex_lock(&s_jq_mu); pthread_cond_broadcast(&s_jq_cv_done); pthread_mutex_unlock(&s_jq_mu);
++            dsjq_lock(&s_jq_mu); dsjq_broadcast(&s_jq_cv_done); dsjq_unlock(&s_jq_mu);
 +        }
 +    }
 +    return NULL;
@@ -698,7 +763,7 @@ index ffb6e54e..3a82c60c 100644
 +    s_jq_workers = e ? atoi(e) : 2;
 +    if (s_jq_workers < 0) s_jq_workers = 0;
 +    if (s_jq_workers > 6) s_jq_workers = 6;   /* SPU numbers 0..5 (the PS3 gives games six SPUs) */
-+    for (int i = 0; i < s_jq_workers; i++) { pthread_t t; pthread_create(&t, NULL, dsjq_worker, (void*)(uintptr_t)i); pthread_detach(t); }
++    for (int i = 0; i < s_jq_workers; i++) dsjq_spawn(dsjq_worker, (void*)(uintptr_t)i);
 +    fprintf(stderr, "[dsjq] Edge jobs on %d worker thread(s)%s\n", s_jq_workers, s_jq_workers ? "" : " (inline)");
 +}
 +
@@ -780,7 +845,7 @@ index ffb6e54e..3a82c60c 100644
 +            atomic_store_explicit(&s_jq_tail, t + 1u, memory_order_relaxed);
 +            atomic_thread_fence(memory_order_seq_cst);
 +            if (atomic_load_explicit(&s_jq_sleepers, memory_order_relaxed)) {
-+                pthread_mutex_lock(&s_jq_mu); pthread_cond_signal(&s_jq_cv_work); pthread_mutex_unlock(&s_jq_mu);
++                dsjq_lock(&s_jq_mu); dsjq_signal(&s_jq_cv_work); dsjq_unlock(&s_jq_mu);
 +            }
 +        } else {
 +            spu_workload_dispatch_job(vm_base + ea_bin, size_bin, slot_ea, size);
@@ -800,8 +865,6 @@ index ffb6e54e..3a82c60c 100644
 +
 +/* PS3_MEMWATCH=<ea>:<len>[,<ea>:<len>...]: a host thread dumps those guest ranges (non-zero rows) every
 + * PS3_MEMWATCH_SECS (20) seconds -- what a stalled title's shared state looks like, without stopping it. */
-+#include <pthread.h>
-+#include <unistd.h>
 +static void* memwatch_thread(void* arg)
 +{
 +    (void)arg;
@@ -809,7 +872,7 @@ index ffb6e54e..3a82c60c 100644
 +    const char* s = getenv("PS3_MEMWATCH_SECS");
 +    unsigned secs = s ? (unsigned)atoi(s) : 20u; if (!secs) secs = 20;
 +    for (unsigned pass = 1;; pass++) {
-+        sleep(secs);
++        dsjq_sleep_ms(secs * 1000u);
 +        { extern void spu_taskset_debug_dump(void); spu_taskset_debug_dump(); }
 +        const char* p = e;
 +        while (p && *p) {
@@ -846,7 +909,7 @@ index ffb6e54e..3a82c60c 100644
 +    extern void gcm_hang_dump(void);
 +    u32 last = 0; unsigned still = 0; int dumped = 0;
 +    for (;;) {
-+        usleep(250000);
++        dsjq_sleep_ms(250);
 +        const u32 f = cellGcm_flip_request_count();
 +        if (f != last) { last = f; still = 0; dumped = 0; continue; }
 +        if (f < 200 || dumped || ++still < 8) continue;
@@ -912,12 +975,12 @@ index ffb6e54e..3a82c60c 100644
 +{
 +    const char* e = getenv("DSR_HANGDUMP");
 +    if (!e || *e == '0') return;
-+    pthread_t t; pthread_create(&t, NULL, hangdump_thread, NULL); pthread_detach(t);
++    dsjq_spawn(hangdump_thread, NULL);
 +}
 +__attribute__((constructor)) static void memwatch_start(void)
 +{
 +    if (!getenv("PS3_MEMWATCH")) return;
-+    pthread_t t; pthread_create(&t, NULL, memwatch_thread, NULL); pthread_detach(t);
++    dsjq_spawn(memwatch_thread, NULL);
 +}
 +
 +/* ---------------------------------------------------------------------------
@@ -927,7 +990,6 @@ index ffb6e54e..3a82c60c 100644
 + *   0x001423E8: the fixed per-frame step (lfs f31,-0x7F54(r30) = 1/30 s) becomes the measured frame time,
 + *               capped at 0.05 s, so game logic runs at the right speed at any frame rate.
 + * ---------------------------------------------------------------------------*/
-+#include <time.h>
 +int ds_fps_unlock(void)
 +{
 +    static int on = -1;
@@ -938,8 +1000,7 @@ index ffb6e54e..3a82c60c 100644
 +double ds_frame_dt(void)
 +{
 +    static double prev = 0.0;
-+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
-+    const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++    const double now = dsjq_now_s();
 +    double dt = prev > 0.0 ? now - prev : 1.0 / 60.0;
 +    prev = now;
 +    if (dt > 0.05) dt = 0.05;           /* the patch's maximum step (20 fps) */
@@ -1014,20 +1075,25 @@ index ffb6e54e..3a82c60c 100644
 +}
 +#endif
 diff --git a/libs/spurs/spurs_taskset.c b/libs/spurs/spurs_taskset.c
-index d626d4aa..a23d44ff 100644
+index d626d4aa..0f1eef1e 100644
 --- a/libs/spurs/spurs_taskset.c
 +++ b/libs/spurs/spurs_taskset.c
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,6 @@
++#ifndef _WIN32
 +#include <pthread.h>
++#endif
  /* spurs_taskset.c -- build the real CellSpursTaskset shared-memory layout (Option B,
   * phase B2). These functions write the BE structures that the reimplemented PM (B3)
   * and the real lifted leaf task read. ALL writes go through the byte-swapping
-@@ -72,7 +73,8 @@ uint32_t spurs_taskset_take_slot(uint32_t taskset_ea, uint32_t max_tasks)
+@@ -72,7 +75,11 @@ uint32_t spurs_taskset_take_slot(uint32_t taskset_ea, uint32_t max_tasks)
      { static uint32_t dbg = 1; if (dbg == 1) { const char* e = getenv("TS_SLOT_DBG");
            dbg = e ? (uint32_t)strtoul(e, 0, 16) : 0; }
        if (dbg && dbg == taskset_ea) {
 -          fprintf(stderr, "[ts-slot] take slot=%u enabled=", slot);
-+          { char tn[64] = ""; pthread_getname_np(pthread_self(), tn, sizeof tn);
++          { char tn[64] = "";
++#ifndef _WIN32
++            pthread_getname_np(pthread_self(), tn, sizeof tn);
++#endif
 +            fprintf(stderr, "[ts-slot] (%s) take slot=%u enabled=", tn, slot); }
            for (int b = 0; b < 16; b++) fprintf(stderr, "%02X", en[b]);
            fprintf(stderr, "\n"); } }
@@ -2017,7 +2083,7 @@ diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
 index fda600ed..93b885da 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
-@@ -528,6 +528,7 @@ void rsx_metal_backend_note_guest_frame(void) {}
+@@ -528,6 +528,7 @@ static u32 s_tex_staging_cap;
   * finished frame -- there the stall is the point. */
  #define MTL_MAX_INFLIGHT 3
  static dispatch_semaphore_t s_inflight;
@@ -2025,7 +2091,7 @@ index fda600ed..93b885da 100644
  
  /* RSX clear colour, ARGB8888, as written by NV4097_SET_COLOR_CLEAR_VALUE. */
  static u32 s_clear_argb = 0xFF000000u;
-@@ -2970,6 +2971,7 @@ static void release_surfaces(void)
+@@ -2970,6 +2971,7 @@ typedef struct {
      float clear_depth;
      u8    clear_stencil;
      u32   resolve_dst;          /* snapshot/resolve destination texture */
@@ -2142,7 +2208,7 @@ index fda600ed..93b885da 100644
                  dispatch_semaphore_signal(sem);
              }];
              eng_stage_hand_off(cb, stage);
-@@ -6156,6 +6225,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -6156,6 +6225,8 @@ static const rsx_draw_backend s_engine_backend = {
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
@@ -2698,7 +2764,7 @@ index f44e444c..7dcc2813 100644
  }
  #endif
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index e8928cd7..9399ee08 100644
+index cdc53d9e..6885877b 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
 @@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
@@ -2862,7 +2928,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..36a2424a 100644
+index b2cb61eb..e1bcca30 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -2876,15 +2942,21 @@ index b2cb61eb..36a2424a 100644
  #include <stdlib.h>
  #include <setjmp.h>
  /* setjmp/longjmp also save and restore the signal mask on POSIX: one
-@@ -246,6 +250,7 @@ void spu_stop(spu_context* ctx)
+@@ -246,6 +250,13 @@ void spu_stop(spu_context* ctx)
   * lifted floating point must keep round to nearest with denormals. Double precision restores
   * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
   * Returns the FPCR to restore, or ~0 when nothing was changed. */
 +int g_spu_float_rz_force;   /* set by lifted code built with SPU_FLOAT_RZ_ONLY (spu_helpers.h) */
++int g_spu_float_rz_on;      /* x86: the lean forms are selected (spu_x86_rz.h); set once by spu_float_mode_enter */
++int g_spu_float_rz_avail;   /* x86: set by every translation unit built with the lean forms (AVX2 + FMA3) */
++#if (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++#include <xmmintrin.h>
++#define SPU__X86_MXCSR_RZFZ 0xFFC0u   /* as SPU_MXCSR_RZFZ in spu_x86_rz.h */
++#endif
  static uint64_t spu_float_mode_enter(void)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
-@@ -253,7 +258,9 @@ static uint64_t spu_float_mode_enter(void)
+@@ -253,7 +264,9 @@ static uint64_t spu_float_mode_enter(void)
      int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
      if (on < 0) {
          const char* e = getenv("SPU_FLOAT_RZ");
@@ -2895,7 +2967,51 @@ index b2cb61eb..36a2424a 100644
          __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
      }
      if (!on) return ~0ull;
-@@ -469,7 +476,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+@@ -262,6 +275,34 @@ static uint64_t spu_float_mode_enter(void)
+     if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
+     __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
+     return v;
++#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++    /* x86 (spu_x86_rz.h): MXCSR round toward zero + FTZ + DAZ. Decided once, under a lock, before any SPU
++     * code runs: g_spu_float_rz_on selects the lean forms in every lifted function, so it must never change
++     * while a run is in flight. Only honoured when the lean forms were compiled (AVX2 + FMA3). */
++    static int s_on = -1;
++    int on = __atomic_load_n(&s_on, __ATOMIC_ACQUIRE);
++    if (on < 0) {
++        static SRWLOCK s_lk = SRWLOCK_INIT;
++        AcquireSRWLockExclusive(&s_lk);
++        on = s_on;
++        if (on < 0) {
++            const char* e = getenv("SPU_FLOAT_RZ");
++            on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
++            if (on && !g_spu_float_rz_avail) {
++                fprintf(stderr, "[spu] SPU_FLOAT_RZ=1 ignored: the SPU code was built without the x86 lean forms (AVX2 + FMA)\n");
++                on = 0;
++            }
++            if (on) fprintf(stderr, "[spu] SPU_FLOAT_RZ=1: SPU single precision runs with MXCSR round toward zero + FTZ + DAZ\n");
++            g_spu_float_rz_on = on;
++            __atomic_store_n(&s_on, on, __ATOMIC_RELEASE);
++        }
++        ReleaseSRWLockExclusive(&s_lk);
++    }
++    if (!on) return ~0ull;
++    const unsigned v = _mm_getcsr();
++    if ((v & ~0x3Fu) == SPU__X86_MXCSR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
++    _mm_setcsr(SPU__X86_MXCSR_RZFZ);
++    return v;
+ #else
+     return ~0ull;
+ #endif
+@@ -270,6 +311,8 @@ static void spu_float_mode_leave(uint64_t outer)
+ {
+ #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
+     if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
++#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++    if (outer != ~0ull) _mm_setcsr((unsigned)outer);
+ #else
+     (void)outer;
+ #endif
+@@ -469,7 +512,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
  #else
  static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
  #endif
@@ -2911,7 +3027,7 @@ index b2cb61eb..36a2424a 100644
  {
      uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
      if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
-@@ -530,9 +545,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -530,9 +581,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -2932,7 +3048,7 @@ index b2cb61eb..36a2424a 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
-@@ -933,6 +959,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +995,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -2940,7 +3056,7 @@ index b2cb61eb..36a2424a 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1166,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1202,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -2949,7 +3065,7 @@ index b2cb61eb..36a2424a 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1220,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1256,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -2958,7 +3074,7 @@ index b2cb61eb..36a2424a 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1518,53 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1554,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -2978,6 +3094,14 @@ index b2cb61eb..36a2424a 100644
 +    return us * 1000u * tb.denom / tb.numer;
 +}
 +#define SPU_LLAR_NOW() mach_absolute_time()
++#elif defined(_WIN32)
++static uint64_t spu_llar_ticks_us(uint64_t us)
++{
++    static LARGE_INTEGER f; if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    return us * (uint64_t)f.QuadPart / 1000000u;
++}
++static uint64_t spu_llar_now_qpc(void) { LARGE_INTEGER c; QueryPerformanceCounter(&c); return (uint64_t)c.QuadPart; }
++#define SPU_LLAR_NOW() spu_llar_now_qpc()
 +#else
 +static uint64_t spu_llar_ticks_us(uint64_t us) { return us * 1000u; }
 +static uint64_t spu_llar_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
@@ -3012,7 +3136,7 @@ index b2cb61eb..36a2424a 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1573,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1617,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -3061,7 +3185,7 @@ index b2cb61eb..36a2424a 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2762,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2806,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -3106,7 +3230,7 @@ index b2cb61eb..36a2424a 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3780,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3824,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -3118,7 +3242,7 @@ index b2cb61eb..36a2424a 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3888,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3932,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -3300,7 +3424,7 @@ index 49bc2b94..e3823826 100644
  
  void spu_task_launch_check(spu_context* ctx, void* fn)
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
-index 5a808252..a8674177 100644
+index 5a808252..d913f94d 100644
 --- a/runtime/spu/spu_helpers.h
 +++ b/runtime/spu/spu_helpers.h
 @@ -486,21 +486,23 @@ static inline u128 spu_shufb(u128 a, u128 b, u128 c) {
@@ -3650,7 +3774,54 @@ index 5a808252..a8674177 100644
  #elif defined(__AVX2__) && !defined(SPU_SCALAR_HELPERS)
  /* The NEON fast path above, on x86 with AVX2: the four lanes widened to one f64x4 (exact),
   * the operation, the 29 low significand bits cleared, narrowed (exact). Same lane rules: an
-@@ -1293,6 +1508,13 @@ static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__fma_s(a, b, c)
+@@ -1135,11 +1350,11 @@ SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t ne
+     /* exact in double unless both terms are nonzero and 30+ binades apart (one zero: the other) */
+     __m128i s = spu__x8_m_pack(_mm256_add_pd(spu__x8_m_wide(x), spu__x8_m_wide(y)), NULL, NULL);
+     const __m128i ex = spu__x8_bexp(x), ey = spu__x8_bexp(y);
+-    const __m128i far = _mm_andnot_si128(_mm_or_si128(spu__x8_zero(x), spu__x8_zero(y)),
++    const __m128i far_ = _mm_andnot_si128(_mm_or_si128(spu__x8_zero(x), spu__x8_zero(y)),
+                                          _mm_cmpgt_epi32(_mm_abs_epi32(_mm_sub_epi32(ex, ey)), _mm_set1_epi32(29)));
+     const __m128i big = _mm_blendv_epi8(y, x, _mm_cmpgt_epi32(ex, ey));
+     const __m128i away = _mm_add_epi32(big, _mm_srai_epi32(_mm_xor_si128(x, y), 31));   /* signs differ: -1 */
+-    s = _mm_blendv_epi8(s, away, far);
++    s = _mm_blendv_epi8(s, away, far_);
+     return spu__x8_st(_mm_blendv_epi8(s, spu__x8_ld(r), ok));
+ }
+ SPU__X8_SLOW u128 spu__x8_fm_fix(u128 r, __m128i ok, u128 a, u128 b) {
+@@ -1227,9 +1442,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+     ok = _mm_and_si128(ok, pre);
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
+ }
+-SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
+-SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+-SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
++SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
+     const __m128i x = spu__x8_z0(spu__x8_ld(a)), y = spu__x8_z0(spu__x8_ld(b));
+     __m128i ok;
+     const __m128i r = spu__x8_trunc1(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, NULL);
+@@ -1260,9 +1473,7 @@ SPU__X8_INLINE u128 spu__x8_fa(u128 a, u128 b, uint32_t negb) {
+     ok = _mm_and_si128(ok, pre);
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fa_fix(spu__x8_st(r), ok, a, b, negb);
+ }
+-SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
+-SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
+-SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) {
++SPU__X8_INLINE u128 spu__x8_fm(u128 a, u128 b) {
+     const __m128i x = spu__x8_ld(a), y = spu__x8_ld(b);
+     __m128i ok, zm;
+     const __m128i r = spu__x8_trunc0(_mm256_mul_pd(spu__x8_wide(x), spu__x8_wide(y)), &ok, &zm, NULL);
+@@ -1282,9 +1493,7 @@ SPU__X8_INLINE u128 spu__x8_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t
+     return spu__x8_all4(ok) ? spu__x8_st(r) : spu__x8_fma_fix(spu__x8_st(r), ok, a, b, c, negp, negc);
+ }
+ #endif
+-SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
+-SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
+-SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++#include "spu_x86_rz.h"   /* SPU_FLOAT_RZ on x86: lean forms + the public spu_fa..spu_fnms */
+ #else
+ static inline u128 spu_fa(u128 a, u128 b) { return spu__fa_s(a, b); }
+ static inline u128 spu_fs(u128 a, u128 b) { return spu__fs_s(a, b); }
+@@ -1293,6 +1502,13 @@ static inline u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__fma_s(a, b, c)
  static inline u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__fms_s(a, b, c); }
  static inline u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__fnms_s(a, b, c); }
  #endif
@@ -3664,7 +3835,7 @@ index 5a808252..a8674177 100644
  /* The exact path alone, for tests that check the fast path against it. */
  SPU__SF_V2(spu_fa_ref, spu__fa_lane(x, y))
  SPU__SF_V2(spu_fs_ref, spu__fa_lane(x, y ^ 0x80000000u))
-@@ -1334,6 +1556,26 @@ SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
+@@ -1334,6 +1550,26 @@ SPU__SSE_CMP(spu_fcgt,  _mm_cmpgt_epi32, spu__sse_key)
  SPU__SSE_CMP(spu_fcmeq, _mm_cmpeq_epi32, spu__sse_mag)
  SPU__SSE_CMP(spu_fcmgt, _mm_cmpgt_epi32, spu__sse_mag)
  #undef SPU__SSE_CMP
@@ -3691,7 +3862,31 @@ index 5a808252..a8674177 100644
  #else
  static inline u128 spu_fceq(u128 a, u128 b)  { return spu_fceq_ref(a, b); }
  static inline u128 spu_fcgt(u128 a, u128 b)  { return spu_fcgt_ref(a, b); }
-@@ -1867,6 +2109,42 @@ static inline int spu__cfl_fast_ok(uint32x4_t x, int scale, uint32x4_t* zero_mas
+@@ -1525,6 +1761,23 @@ static inline void spu__fpcr_put(uint64_t v) { __asm__ volatile("msr fpcr, %0" :
+     if (__builtin_expect(m == 0, 1)) return f##_h_(a, b, c); \
+     spu__fpcr_put(0); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
+     __asm__ volatile("" : "+m"(r)); spu__fpcr_put(m); return r; }
++#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(SPU_SCALAR_HELPERS)
++/* x86 with SPU_FLOAT_RZ (spu_x86_rz.h): MXCSR has RC / FTZ / DAZ set inside a run; double precision clears them
++ * around itself the same way (stmxcsr is a couple of cycles; the switch only happens on such a thread). */
++#include <xmmintrin.h>
++#define SPU__MXCSR_MODE 0xE040u   /* RC (0x6000) | FTZ (0x8000) | DAZ (0x0040) */
++#define SPU__DP_RN1(f) static inline u128 f(u128 a) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect((m & SPU__MXCSR_MODE) == 0, 1)) return f##_h_(a); \
++    _mm_setcsr(m & ~SPU__MXCSR_MODE); __asm__ volatile("" : "+m"(a)); u128 r = f##_h_(a); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
++#define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect((m & SPU__MXCSR_MODE) == 0, 1)) return f##_h_(a, b); \
++    _mm_setcsr(m & ~SPU__MXCSR_MODE); __asm__ volatile("" : "+m"(a), "+m"(b)); u128 r = f##_h_(a, b); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
++#define SPU__DP_RN3(f) static inline u128 f(u128 a, u128 b, u128 c) { const unsigned m = _mm_getcsr(); \
++    if (__builtin_expect((m & SPU__MXCSR_MODE) == 0, 1)) return f##_h_(a, b, c); \
++    _mm_setcsr(m & ~SPU__MXCSR_MODE); __asm__ volatile("" : "+m"(a), "+m"(b), "+m"(c)); u128 r = f##_h_(a, b, c); \
++    __asm__ volatile("" : "+m"(r)); _mm_setcsr(m); return r; }
+ #else
+ #define SPU__DP_RN1(f) static inline u128 f(u128 a) { return f##_h_(a); }
+ #define SPU__DP_RN2(f) static inline u128 f(u128 a, u128 b) { return f##_h_(a, b); }
+@@ -1867,6 +2120,42 @@ static inline int spu__cfl_fast_ok(uint32x4_t x, int scale, uint32x4_t* zero_mas
      *zero_mask = vceqq_u32(e, vdupq_n_u32(0));
      return 1;
  }
@@ -3734,7 +3929,7 @@ index 5a808252..a8674177 100644
  static inline u128 spu_cflts(u128 a, int i8) {
      const int scale = 173 - (i8 & 0xFF);
      const uint32x4_t x = vld1q_u32(a._u32); uint32x4_t z;
-@@ -1883,8 +2161,30 @@ static inline u128 spu_cfltu(u128 a, int i8) {
+@@ -1883,8 +2172,30 @@ static inline u128 spu_cfltu(u128 a, int i8) {
                                      vreinterpretq_f32_u32(vdupq_n_u32((uint32_t)(127 + scale) << 23)));
      u128 r; vst1q_u32(r._u32, vbicq_u32(vcvtq_u32_f32(f), z)); return r;
  }
@@ -3767,7 +3962,7 @@ index 5a808252..a8674177 100644
  /* Build the extended-range SPU float directly from integer bits. Native
   * integer-to-float conversion rounds instead of truncating and cannot represent
   * exponent 255. Integer NEON also keeps results independent of host FPCR. */
-@@ -1901,6 +2201,33 @@ static inline u128 spu__int_float_neon(uint32x4_t magnitude, uint32x4_t sign, in
+@@ -1901,6 +2212,33 @@ static inline u128 spu__int_float_neon(uint32x4_t magnitude, uint32x4_t sign, in
                                       vcltq_s32(exponent, vdupq_n_s32(1))));
      u128 r; vst1q_u32(r._u32, bits); return r;
  }
@@ -3801,7 +3996,7 @@ index 5a808252..a8674177 100644
  static inline u128 spu_csflt(u128 a, int i8) {
      const uint32x4_t x = vld1q_u32(a._u32);
      return spu__int_float_neon(vreinterpretq_u32_s32(vabsq_s32(vreinterpretq_s32_u32(x))),
-@@ -1909,6 +2236,7 @@ static inline u128 spu_csflt(u128 a, int i8) {
+@@ -1909,6 +2247,7 @@ static inline u128 spu_csflt(u128 a, int i8) {
  static inline u128 spu_cuflt(u128 a, int i8) {
      return spu__int_float_neon(vld1q_u32(a._u32), vdupq_n_u32(0), i8);
  }
@@ -3943,19 +4138,177 @@ index 38f2b29f..f8110417 100644
 +                (uint32_t)(ts[0xB0+0x14]<<24|ts[0xB0+0x15]<<16|ts[0xB0+0x16]<<8|ts[0xB0+0x17]));
 +    }
 +}
+diff --git a/runtime/spu/spu_x86_rz.h b/runtime/spu/spu_x86_rz.h
+new file mode 100644
+index 00000000..f079711f
+--- /dev/null
++++ b/runtime/spu/spu_x86_rz.h
+@@ -0,0 +1,138 @@
++/* spu_x86_rz.h -- SPU single precision on x86 with MXCSR at round toward zero + flush to zero + denormals are
++ * zero (SPU_FLOAT_RZ=1): the x86 counterpart of the NEON lean RZ forms above (the Mac's Edge Geometry speed-up).
++ *
++ * Included by spu_helpers.h inside its AVX2 block, after the exact spu__x8_* forms, which stay the default.
++ * With FMA3 (-mfma) the public spu_fa / fs / fm / fma / fms / fnms (and the _zp site forms) pick the lean form
++ * while g_spu_float_rz_on is set. spu_channels.c sets that flag once, before any SPU code runs, and every run
++ * (spu_run_with_halt) then holds MXCSR at SPU_MXCSR_RZFZ, restoring the caller's on the way out.
++ *
++ * With RZ + FTZ + DAZ the host op is the SPU op for every lane whose result magnitude is below FLT_MAX, once a
++ * zero result is made +0:
++ *  - an SPU zero operand (biased exponent 0, any fraction) is a denormal to the host, read as zero (DAZ);
++ *  - an extended-range operand (biased exponent 255: Inf / NaN to the host) makes the result Inf or NaN, and a
++ *    result past the host range comes out as FLT_MAX (RZ): one integer compare, |s| < FLT_MAX, sends those
++ *    lanes to the fix-up;
++ *  - a result below 2^-126 is flushed to +-0 (FTZ) and made +0 by adding +0 (exact in RZ: (-0) + (+0) = +0).
++ * Fix-up, as the NEON spu__rzl_fix: a zero product gives the addend (sign-adjusted; +0 if it is a zero too), two
++ * extended factors saturate with the product's sign, both in vector form; whatever is left runs the exact AVX2
++ * form with MXCSR at round to nearest for the call (noinline, so no FP op is scheduled across the switch).
++ * One operand of each lean op passes an empty asm: LLVM folds float constants in the default environment (round
++ * to nearest, no flush), not this one. Bit-identical to the exact forms: tests/test_spu_float_rz_x86.c. */
++#ifndef SPU_X86_RZ_H
++#define SPU_X86_RZ_H
++#define SPU_MXCSR_RZFZ 0xFFC0u   /* exceptions masked 0x1F80 | RC toward zero 0x6000 | FTZ 0x8000 | DAZ 0x0040 */
++#define SPU_MXCSR_RN   0x1F80u   /* the default: exceptions masked, round to nearest, no FTZ / DAZ */
++extern int g_spu_float_rz_on;    /* runtime/spu/spu_channels.c */
++#if defined(__FMA__) && !defined(SPU_X86_RZ_OFF)
++extern int g_spu_float_rz_avail; /* this code exists: SPU_FLOAT_RZ=1 may be honoured */
++__attribute__((constructor, unused)) static void spu__x86rz_avail(void) { g_spu_float_rz_avail = 1; }
++
++SPU__X8_INLINE __m128i spu__x8rz_bexp_is(__m128i x, int e) {
++    return _mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7F800000)), _mm_set1_epi32(e));
++}
++SPU__X8_INLINE __m128i spu__x8rz_zero(__m128i x) { return spu__x8rz_bexp_is(x, 0); }
++SPU__X8_INLINE __m128i spu__x8rz_ext(__m128i x)  { return spu__x8rz_bexp_is(x, 0x7F800000); }
++/* |s| < FLT_MAX on the bits: Inf / NaN patterns and FLT_MAX itself fail */
++SPU__X8_INLINE __m128i spu__x8rz_inrange(__m128 s) {
++    return _mm_cmplt_epi32(_mm_and_si128(_mm_castps_si128(s), _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F7FFFFF));
++}
++SPU__X8_INLINE __m128i spu__x8rz_flush(__m128 s) { return _mm_castps_si128(_mm_add_ps(s, _mm_setzero_ps())); }
++SPU__X8_INLINE __m128i spu__x8rz_opq(__m128i v) { __asm__("" : "+x"(v)); return v; }
++SPU__X8_INLINE __m128 spu__x8rz_f(__m128i v) { return _mm_castsi128_ps(v); }
++
++/* the exact forms, out of line, called with MXCSR at round to nearest */
++static __attribute__((noinline, unused)) u128 spu__x8rz_ex_fa(u128 a, u128 b, uint32_t negb) { return spu__x8_fa(a, b, negb); }
++static __attribute__((noinline, unused)) u128 spu__x8rz_ex_fm(u128 a, u128 b) { return spu__x8_fm(a, b); }
++static __attribute__((noinline, unused)) u128 spu__x8rz_ex_fma(u128 a, u128 b, u128 c, uint32_t np, uint32_t nc) {
++    return spu__x8_fma(a, b, c, np, nc);
++}
++/* op 0 fa (nc = negb), 1 fm, 2 fma: the exact result for the lanes not in ok */
++SPU__X8_SLOW __m128i spu__x8rz_rn(int op, __m128i r, __m128i ok, u128 a, u128 b, u128 c, uint32_t np, uint32_t nc) {
++    const unsigned m = _mm_getcsr();
++    _mm_setcsr(SPU_MXCSR_RN);
++    const u128 e = op == 0 ? spu__x8rz_ex_fa(a, b, nc) : op == 1 ? spu__x8rz_ex_fm(a, b) : spu__x8rz_ex_fma(a, b, c, np, nc);
++    _mm_setcsr(m);
++    return _mm_blendv_epi8(spu__x8_ld(e), r, ok);
++}
++/* fm / fma lanes the fast path could not give: zero products and extended x extended in vector form */
++SPU__X8_INLINE __m128i spu__x8rz_fix(__m128i r, __m128i ok, __m128i xa, __m128i y, __m128i zc,
++                                     uint32_t negp, uint32_t negc, int op, u128 a, u128 b, u128 c) {
++    const __m128i zp = _mm_or_si128(spu__x8rz_zero(xa), spu__x8rz_zero(y));
++    const __m128i ee = _mm_and_si128(spu__x8rz_ext(xa), spu__x8rz_ext(y));
++    const __m128i zres = _mm_andnot_si128(spu__x8rz_zero(zc), _mm_xor_si128(zc, _mm_set1_epi32((int)negc)));
++    const __m128i sat = _mm_or_si128(_mm_and_si128(_mm_xor_si128(_mm_xor_si128(xa, y), _mm_set1_epi32((int)negp)),
++                                                   _mm_set1_epi32((int)0x80000000u)), _mm_set1_epi32(0x7FFFFFFF));
++    r = _mm_blendv_epi8(r, sat, ee);
++    r = _mm_blendv_epi8(r, zres, zp);
++    const __m128i ok2 = _mm_or_si128(ok, _mm_or_si128(zp, ee));
++    if (__builtin_expect(!spu__x8_all4(ok2), 0)) r = spu__x8rz_rn(op, r, ok2, a, b, c, negp, negc);
++    return r;
++}
++SPU__X8_INLINE u128 spu__x8rz_fa(u128 a, u128 b, uint32_t negb) {
++    const __m128i x = spu__x8_ld(a), y = _mm_xor_si128(spu__x8rz_opq(spu__x8_ld(b)), _mm_set1_epi32((int)negb));
++    const __m128 s = _mm_add_ps(spu__x8rz_f(x), spu__x8rz_f(y));
++    const __m128i ok = spu__x8rz_inrange(s);
++    __m128i r = spu__x8rz_flush(s);
++    if (!spu__x8_all4(ok)) r = spu__x8rz_rn(0, r, ok, a, b, a, 0, negb);
++    return spu__x8_st(r);
++}
++SPU__X8_INLINE u128 spu__x8rz_fm(u128 a, u128 b) {
++    const __m128i x = spu__x8_ld(a), y = spu__x8rz_opq(spu__x8_ld(b));
++    const __m128 s = _mm_mul_ps(spu__x8rz_f(x), spu__x8rz_f(y));
++    const __m128i ok = spu__x8rz_inrange(s);
++    __m128i r = spu__x8rz_flush(s);
++    if (__builtin_expect(!spu__x8_all4(ok), 0)) r = spu__x8rz_fix(r, ok, x, y, _mm_setzero_si128(), 0, 0, 1, a, b, b);
++    return spu__x8_st(r);
++}
++SPU__X8_INLINE u128 spu__x8rz_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
++    const __m128i xa = spu__x8_ld(a), y = spu__x8rz_opq(spu__x8_ld(b)), zc = spu__x8_ld(c);
++    const __m128 s = _mm_fmadd_ps(spu__x8rz_f(_mm_xor_si128(xa, _mm_set1_epi32((int)negp))), spu__x8rz_f(y),
++                                  spu__x8rz_f(_mm_xor_si128(zc, _mm_set1_epi32((int)negc))));
++    const __m128i ok = spu__x8rz_inrange(s);
++    __m128i r = spu__x8rz_flush(s);
++    if (__builtin_expect(!spu__x8_all4(ok), 0)) r = spu__x8rz_fix(r, ok, xa, y, zc, negp, negc, 2, a, b, c);
++    return spu__x8_st(r);
++}
++/* zero-product site forms (tools/patch_lifted_zp.py): zero-product lanes in line, without the branch */
++SPU__X8_INLINE u128 spu__x8rz_fm_zp(u128 a, u128 b) {
++    const __m128i x = spu__x8_ld(a), y = spu__x8rz_opq(spu__x8_ld(b));
++    const __m128 s = _mm_mul_ps(spu__x8rz_f(x), spu__x8rz_f(y));
++    const __m128i zp = _mm_or_si128(spu__x8rz_zero(x), spu__x8rz_zero(y));
++    const __m128i ok = _mm_or_si128(spu__x8rz_inrange(s), zp);
++    __m128i r = _mm_andnot_si128(zp, spu__x8rz_flush(s));
++    if (__builtin_expect(!spu__x8_all4(ok), 0)) r = spu__x8rz_fix(r, ok, x, y, _mm_setzero_si128(), 0, 0, 1, a, b, b);
++    return spu__x8_st(r);
++}
++SPU__X8_INLINE u128 spu__x8rz_fma_zp(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
++    const __m128i xa = spu__x8_ld(a), y = spu__x8rz_opq(spu__x8_ld(b)), zc = spu__x8_ld(c);
++    const __m128i zp = _mm_or_si128(spu__x8rz_zero(xa), spu__x8rz_zero(y));
++    const __m128i zi = _mm_andnot_si128(spu__x8rz_zero(zc), _mm_xor_si128(zc, _mm_set1_epi32((int)negc)));
++    const __m128 s = _mm_fmadd_ps(spu__x8rz_f(_mm_xor_si128(xa, _mm_set1_epi32((int)negp))), spu__x8rz_f(y), spu__x8rz_f(zi));
++    const __m128i ok = _mm_or_si128(spu__x8rz_inrange(s), zp);
++    __m128i r = _mm_blendv_epi8(spu__x8rz_flush(s), zi, zp);
++    if (__builtin_expect(!spu__x8_all4(ok), 0)) r = spu__x8rz_fix(r, ok, xa, y, zc, negp, negc, 2, a, b, c);
++    return spu__x8_st(r);
++}
++#define SPU__RZ (g_spu_float_rz_on)
++SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fa(a, b, 0) : spu__x8_fa(a, b, 0); }
++SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fa(a, b, 0x80000000u) : spu__x8_fa(a, b, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fm(a, b) : spu__x8_fm(a, b); }
++SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return SPU__RZ ? spu__x8rz_fma(a, b, c, 0, 0) : spu__x8_fma(a, b, c, 0, 0); }
++SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return SPU__RZ ? spu__x8rz_fma(a, b, c, 0, 0x80000000u) : spu__x8_fma(a, b, c, 0, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return SPU__RZ ? spu__x8rz_fma(a, b, c, 0x80000000u, 0) : spu__x8_fma(a, b, c, 0x80000000u, 0); }
++SPU__X8_INLINE u128 spu_fm_zp(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fm_zp(a, b) : spu__x8_fm(a, b); }
++SPU__X8_INLINE u128 spu_fma_zp(u128 a, u128 b, u128 c)  { return SPU__RZ ? spu__x8rz_fma_zp(a, b, c, 0, 0) : spu__x8_fma(a, b, c, 0, 0); }
++SPU__X8_INLINE u128 spu_fms_zp(u128 a, u128 b, u128 c)  { return SPU__RZ ? spu__x8rz_fma_zp(a, b, c, 0, 0x80000000u) : spu__x8_fma(a, b, c, 0, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fnms_zp(u128 a, u128 b, u128 c) { return SPU__RZ ? spu__x8rz_fma_zp(a, b, c, 0x80000000u, 0) : spu__x8_fma(a, b, c, 0x80000000u, 0); }
++#undef SPU__RZ
++#define SPU__ZP_DEFINED 1
++#else
++/* no FMA3: the exact forms only (SPU_FLOAT_RZ=1 is ignored) */
++SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
++SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
++SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return spu__x8_fm(a, b); }
++SPU__X8_INLINE u128 spu_fma(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0); }            /* a*b + c */
++SPU__X8_INLINE u128 spu_fms(u128 a, u128 b, u128 c)  { return spu__x8_fma(a, b, c, 0, 0x80000000u); }  /* a*b - c */
++SPU__X8_INLINE u128 spu_fnms(u128 a, u128 b, u128 c) { return spu__x8_fma(a, b, c, 0x80000000u, 0); }  /* c - a*b */
++#endif
++#endif /* SPU_X86_RZ_H */
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 60a452cf..225b495a 100644
+index 60a452cf..d405b112 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
-@@ -42,8 +42,26 @@
+@@ -42,8 +42,40 @@
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
 +#include <stddef.h>
  #include "ps3emu/log_first.h"
  
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++static uint64_t spurs_job_now_ns(void)
++{
++    static LARGE_INTEGER f; LARGE_INTEGER c;
++    if (!f.QuadPart) QueryPerformanceFrequency(&f);
++    QueryPerformanceCounter(&c);
++    return (uint64_t)(c.QuadPart / f.QuadPart) * 1000000000ull + (uint64_t)(c.QuadPart % f.QuadPart) * 1000000000ull / (uint64_t)f.QuadPart;
++}
++#else
 +#include <time.h>
 +static uint64_t spurs_job_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC_RAW, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
++#endif
 +static void spurs_job_time_add(int image, uint64_t ns)
 +{
 +    static uint64_t sum[64], cnt[64], last;
@@ -3974,7 +4327,7 @@ index 60a452cf..225b495a 100644
  extern uint8_t* vm_base;
  extern uint32_t ppu_vm_size;
  
-@@ -161,6 +179,43 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -161,6 +193,43 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
@@ -4018,7 +4371,7 @@ index 60a452cf..225b495a 100644
  
  int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                        uint32_t job_ea, uint32_t job_desc_size)
-@@ -223,8 +278,26 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -223,8 +292,26 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          input_used += (size + 15u) & ~15u;
      }
  
@@ -4047,7 +4400,7 @@ index 60a452cf..225b495a 100644
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
      memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -321,6 +394,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -321,6 +408,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR,     0);
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR + 4, job_ea);
  
@@ -4056,7 +4409,7 @@ index 60a452cf..225b495a 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 4))
            fprintf(stderr,
-@@ -335,7 +410,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -335,7 +424,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * its DMA and atomic EAs from these words, so when a job spins on a
       * lock-line address that is not backed, this is what to read first. */
      { static int _d = 0;
@@ -4067,7 +4420,7 @@ index 60a452cf..225b495a 100644
            fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
            for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
                if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
-@@ -346,7 +423,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -346,7 +437,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
             * data (past JH_SIZE) and dump what they point at. The job reads its
             * parameters from there, so a wild DMA/atomic address usually
             * originates in one of these blocks. */
@@ -4076,7 +4429,7 @@ index 60a452cf..225b495a 100644
                for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
                    uint32_t v = g32(job_ea + o);
                    if (v < 0x10000u || v >= 0xD0000000u) continue;
-@@ -365,7 +442,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -365,7 +456,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * The header's input-DMA-list/io fields are legitimately zero for it. Dump
       * the user data + that command block so the bail path is attributable. */
      uint32_t dump_cmd = 0;
@@ -4087,7 +4440,7 @@ index 60a452cf..225b495a 100644
          uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
          uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
          fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
-@@ -400,10 +479,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -400,10 +493,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -4100,7 +4453,7 @@ index 60a452cf..225b495a 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -411,18 +488,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -411,18 +502,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -4124,7 +4477,7 @@ index 60a452cf..225b495a 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -430,7 +507,16 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -430,7 +521,16 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -4142,7 +4495,7 @@ index 60a452cf..225b495a 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -438,29 +524,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -438,29 +538,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -4182,7 +4535,7 @@ index 60a452cf..225b495a 100644
      g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
      if (dsz >= 0x50) {
          const uint32_t cb = g32(job_ea + 0x4C);
-@@ -472,9 +560,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -472,9 +574,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
            fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                    job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
  
@@ -4194,7 +4547,7 @@ index 60a452cf..225b495a 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -489,9 +577,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -489,9 +591,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
@@ -4395,6 +4748,127 @@ index 00000000..586673e4
 +#else
 +int main(void) { printf("test_spu_float_rz_exact: skipped (arm64 only)\n"); return 0; }
 +#endif
+diff --git a/runtime/spu/tests/test_spu_float_rz_x86.c b/runtime/spu/tests/test_spu_float_rz_x86.c
+new file mode 100644
+index 00000000..dbee83e8
+--- /dev/null
++++ b/runtime/spu/tests/test_spu_float_rz_x86.c
+@@ -0,0 +1,115 @@
++/* SPU_FLOAT_RZ on x86 (spu_x86_rz.h). Two checks, on the same random mix as test_spu_float_rz_exact.c (ordinary
++ * floats, the normal / extended-range boundaries, SPU zeros with fractions, all-ones mask words, anything):
++ *  1. the lean forms (g_spu_float_rz_on = 1, MXCSR round toward zero + FTZ + DAZ) are bit-identical to the
++ *     scalar exact references (spu__fa_s ..., computed with MXCSR at round to nearest), every lane;
++ *  2. every other SPU float helper a run can reach gives the same bits under both MXCSR settings (so nothing
++ *     else silently depends on the rounding mode): conversions, estimates, interpolate, compares, double precision.
++ * Build as the lifted SPU code is (x86-64, AVX2 + FMA3, no contraction), e.g. with clang-cl:
++ *   clang-cl /O2 -mavx2 -mfma /clang:-ffp-contract=off -I.. -I../.. -I../../.. -I../../../include test_spu_float_rz_x86.c
++ */
++#include "../spu_helpers.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <xmmintrin.h>
++
++int g_spu_float_rz_force, g_spu_float_rz_on, g_spu_float_rz_avail;
++
++#if (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__) && defined(__FMA__)
++static uint64_t s_rng = 0x2545F4914F6CDD1Dull;
++static uint32_t rnd32(void) { s_rng ^= s_rng << 13; s_rng ^= s_rng >> 7; s_rng ^= s_rng << 17; return (uint32_t)(s_rng >> 16); }
++static uint32_t rnd_float(void)
++{
++    const uint32_t sign = (rnd32() & 1u) << 31, man = rnd32() & 0x7FFFFFu;
++    uint32_t e;
++    switch (rnd32() % 13) {
++    case 10: return sign | 0x7F800000u | man;      /* extended range (Inf/NaN to the host) */
++    case 11: return 0xFFFFFFFFu;                   /* an all-ones mask word */
++    case 12: return sign | man;                    /* an SPU zero with a fraction */
++    case 0: e = 0; break;                          /* zero / denormal */
++    case 1: e = 1 + rnd32() % 4; break;            /* bottom of the normal range */
++    case 2: e = 248 + rnd32() % 8; break;          /* top, into extended range */
++    case 3: return rnd32();                        /* anything */
++    case 4: return sign;                           /* a true zero */
++    default: e = 100 + rnd32() % 56; break;        /* ordinary */
++    }
++    return sign | (e << 23) | man;
++}
++static u128 rv(void) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = rnd_float(); return r; }
++static u128 rv_any(void) { u128 r; for (int i = 0; i < 4; i++) r._u32[i] = rnd32(); return r; }
++
++static long s_bad[32];
++static const char* s_name[32];
++static void cmp(int k, const char* name, u128 got, u128 want, u128 a, u128 b, u128 c)
++{
++    s_name[k] = name;
++    for (int l = 0; l < 4; l++)
++        if (got._u32[l] != want._u32[l] && s_bad[k]++ < 6)
++            fprintf(stderr, "%s lane %d: a=%08X b=%08X c=%08X got %08X want %08X\n", name, l,
++                    a._u32[l], b._u32[l], c._u32[l], got._u32[l], want._u32[l]);
++}
++static void rz(void) { g_spu_float_rz_on = 1; _mm_setcsr(SPU_MXCSR_RZFZ); }
++static void rn(void) { g_spu_float_rz_on = 0; _mm_setcsr(SPU_MXCSR_RN); }
++
++/* all other float helpers, run in the current mode: their results, concatenated */
++typedef struct { u128 v[20]; } others;
++static others run_others(u128 a, u128 b, u128 c, int i8)
++{
++    others o; int n = 0;
++    o.v[n++] = spu_cflts(a, i8);  o.v[n++] = spu_cfltu(a, i8);
++    o.v[n++] = spu_csflt(a, i8);  o.v[n++] = spu_cuflt(a, i8);
++    o.v[n++] = spu_frest(a);      o.v[n++] = spu_frsqest(a);   o.v[n++] = spu_fi(a, b);
++    o.v[n++] = spu_fceq(a, b);    o.v[n++] = spu_fcgt(a, b);   o.v[n++] = spu_fcmeq(a, b); o.v[n++] = spu_fcmgt(a, b);
++    o.v[n++] = spu_dfa(a, b);     o.v[n++] = spu_dfs(a, b);    o.v[n++] = spu_dfm(a, b);
++    o.v[n++] = spu_dfma(a, b, c); o.v[n++] = spu_dfnms(a, b, c);
++    o.v[n++] = spu_frds(a);       o.v[n++] = spu_fesd(a);
++    o.v[n++] = spu_dfceq(a, b);   o.v[n++] = spu_dfcgt(a, b);
++    return o;
++}
++static const char* const s_oname[20] = { "cflts", "cfltu", "csflt", "cuflt", "frest", "frsqest", "fi", "fceq", "fcgt",
++    "fcmeq", "fcmgt", "dfa", "dfs", "dfm", "dfma", "dfnms", "frds", "fesd", "dfceq", "dfcgt" };
++
++int main(int argc, char** argv)
++{
++    const long N = argc > 1 ? atol(argv[1]) : 2000000;
++    for (long i = 0; i < N; i++) {
++        const u128 a = rv(), b = rv(), c = rv();
++        rn();
++        const u128 wa = spu__fa_s(a, b), ws = spu__fs_s(a, b), wm = spu__fm_s(a, b);
++        const u128 wma = spu__fma_s(a, b, c), wms = spu__fms_s(a, b, c), wnms = spu__fnms_s(a, b, c);
++        rz();
++        cmp(0, "fa", spu_fa(a, b), wa, a, b, c);
++        cmp(1, "fs", spu_fs(a, b), ws, a, b, c);
++        cmp(2, "fm", spu_fm(a, b), wm, a, b, c);
++        cmp(3, "fma", spu_fma(a, b, c), wma, a, b, c);
++        cmp(4, "fms", spu_fms(a, b, c), wms, a, b, c);
++        cmp(5, "fnms", spu_fnms(a, b, c), wnms, a, b, c);
++        cmp(6, "fm_zp", spu_fm_zp(a, b), wm, a, b, c);
++        cmp(7, "fma_zp", spu_fma_zp(a, b, c), wma, a, b, c);
++        cmp(8, "fms_zp", spu_fms_zp(a, b, c), wms, a, b, c);
++        cmp(9, "fnms_zp", spu_fnms_zp(a, b, c), wnms, a, b, c);
++        rn();
++        /* the default path is still exact in round to nearest */
++        cmp(10, "fa (RN)", spu_fa(a, b), wa, a, b, c);
++        cmp(11, "fma (RN)", spu_fma(a, b, c), wma, a, b, c);
++        /* mode independence of everything else, on float-like and on arbitrary words */
++        for (int k = 0; k < 2; k++) {
++            const u128 x = k ? rv_any() : a, y = k ? rv_any() : b, z = k ? rv_any() : c;
++            const int i8 = (int)(rnd32() % 256);
++            rn(); const others o1 = run_others(x, y, z, i8);
++            rz(); const others o2 = run_others(x, y, z, i8);
++            rn();
++            for (int j = 0; j < 20; j++) cmp(12 + j < 32 ? 12 + j : 31, s_oname[j], o2.v[j], o1.v[j], x, y, z);
++        }
++    }
++    rn();
++    int fail = 0;
++    for (int k = 0; k < 32; k++) if (s_name[k]) {
++        printf("%-8s %s (%ld bad lanes)\n", s_name[k], s_bad[k] ? "FAIL" : "ok", s_bad[k]);
++        fail |= s_bad[k] != 0;
++    }
++    printf("%s: %ld vectors\n", fail ? "FAILED" : "PASSED", N);
++    return fail;
++}
++#else
++int main(void) { puts("x86-64 with AVX2 + FMA3 only"); return 0; }
++#endif
 diff --git a/runtime/spu/tests/test_spu_int_neon.c b/runtime/spu/tests/test_spu_int_neon.c
 index d2437277..1ed76d7e 100644
 --- a/runtime/spu/tests/test_spu_int_neon.c
@@ -4436,7 +4910,7 @@ index bb4c6d3d..bbd52d52 100644
          if (code == 128) spu_channel_write(&spu->ch_in_mbox, result);
          return 1;
 diff --git a/runtime/syscalls/sys_event.c b/runtime/syscalls/sys_event.c
-index 16ef1f54..87fd3420 100644
+index 28bf94c0..2b8c7877 100644
 --- a/runtime/syscalls/sys_event.c
 +++ b/runtime/syscalls/sys_event.c
 @@ -353,9 +353,15 @@ int64_t sys_event_queue_receive(ppu_context* ctx)

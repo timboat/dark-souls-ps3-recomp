@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""lift_all.py -- the whole lift for Unhollowed, the same on Windows, macOS and Linux.
+
+Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is patched:
+
+  1. PPU + SPU lift (ppu_loader, gen_imports, ppu_lifter, extract_spu_images, build_spu_workloads), skipped
+     while port/.lifted is newer than port/EBOOT.elf and the toolkit stamp it was made with (--force: always)
+  2. the SPURS jobs kept in the EBOOT (Edge Geometry): extract_spurs_jobs.py + lift_spurs_jobs.py
+  3. the lifted-code patches, all idempotent: patch_lifted_jq.py (job queue push/sync -> runtime),
+     patch_lifted_regions.py (Edge's loops as C loops), patch_lifted_zp.py (zero-product float sites),
+     patch_lifted_fps.py (DSR_60FPS frame pacing)
+  4. FMOD's DSP plugins at their runtime LS address (lift_ls_overlays.py), when port/spu_lsovl_db or
+     logs/lsdump holds any
+
+  python tools/lift_all.py [--jobs N] [--force] [--dev-flash DIR]
+
+ps3recomp's tools import their siblings, so they run without -P / -I.
+"""
+import argparse, glob, os, subprocess, sys
+
+CODE_END = '0x15704dc'
+EDGE_JOB = 'port/spu/job_F78892CDA94E44F0/spu_recomp.c'
+
+
+def run(args, log=None, cwd=None):
+    print('  ' + ' '.join(os.path.basename(a) if i < 2 else a for i, a in enumerate(args)), flush=True)
+    if log:
+        with open(log, 'w') as f:
+            r = subprocess.run(args, cwd=cwd, stdout=f, stderr=subprocess.STDOUT)
+    else:
+        r = subprocess.run(args, cwd=cwd)
+    if r.returncode:
+        sys.exit(f'failed ({r.returncode}): {" ".join(args)}' + (f' -- see {log}' if log else ''))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--jobs', type=int, default=8, help='lifter worker processes (default 8: keep the load moderate)')
+    ap.add_argument('--force', action='store_true', help='redo the PPU/SPU lift even if it looks current')
+    ap.add_argument('--dev-flash', default='dev_flash', help='dev_flash tree with sys/external/*.pic (optional)')
+    a = ap.parse_args()
+    py = sys.executable
+    root = os.getcwd()
+    R = os.path.join(root, 'deps', 'ps3recomp', 'tools')
+    if not os.path.isfile('port/EBOOT.elf'):
+        sys.exit('no port/EBOOT.elf: decrypt the EBOOT first')
+    if not os.path.isfile(os.path.join(R, 'ppu_lifter.py')):
+        sys.exit('no deps/ps3recomp: set up the toolkit first')
+
+    stamp = 'port/.lifted'
+    current = (os.path.isfile(stamp) and os.path.getmtime(stamp) >= os.path.getmtime('port/EBOOT.elf')
+               and os.path.isfile('port/recompiled/ppu_recomp.h'))
+    if a.force or not current:
+        print('==> lift (PPU + SPU)', flush=True)
+        if os.path.exists(stamp): os.remove(stamp)
+        port = os.path.join(root, 'port')
+        run([py, f'{R}/ppu_loader.py', 'EBOOT.elf', '-o', 'out/'], 'lift_loader.log', port)
+        run([py, f'{R}/gen_imports.py', 'EBOOT.elf', '-o', 'out/imports_named.json'], 'lift_imports.log', port)
+        run([py, f'{R}/ppu_lifter.py', 'EBOOT.elf', '--functions', 'out/EBOOT.functions.json',
+             '--hle-stubs', 'out/EBOOT.imports.json', '--output', 'recompiled/', '--code-end', CODE_END,
+             '--chunks', '64', '--jobs', str(a.jobs)], 'lift.log', port)
+        run([py, f'{R}/extract_spu_images.py', 'EBOOT.elf', '--output', 'spu/images'], 'lift_spu_extract.log', port)
+        run([py, f'{R}/build_spu_workloads.py', '--images', 'spu/images', '--lifted', 'spu',
+             '--out', 'spu/spu_workloads.c', '--constructor'], 'lift_spu.log', port)
+        open(stamp, 'w').close()
+    else:
+        print('==> lift: current (port/.lifted; --force to redo)', flush=True)
+
+    print('==> SPURS jobs in the EBOOT (Edge Geometry)', flush=True)
+    run([py, 'tools/extract_spurs_jobs.py', 'port/EBOOT.elf', 'port/spu_miss'])
+    run([py, 'tools/lift_spurs_jobs.py', 'deps/ps3recomp', 'port/spu_miss', 'port/spu'], 'port/lift_jobs.log')
+
+    print('==> lifted-code patches', flush=True)
+    run([py, 'tools/patch_lifted_jq.py', 'port/spu'])
+    for job in sorted(glob.glob('port/spu/job_*/spu_recomp.c')):
+        run([py, 'tools/patch_lifted_regions.py', job], os.devnull)
+    if os.path.isfile(EDGE_JOB):
+        run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
+    run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
+
+    ovl = glob.glob('port/spu_lsovl_db/*.json') + glob.glob('logs/lsdump/*.bin')
+    if ovl:
+        print('==> FMOD plugins at their LS address', flush=True)
+        os.makedirs('logs/lsdump', exist_ok=True)
+        extra = [p for p in (os.path.join(a.dev_flash, 'sys', 'external', n) for n in ('flashMP3.pic', 'flashATRAC.pic'))
+                 if os.path.isfile(p)]
+        run([py, 'tools/lift_ls_overlays.py', 'deps/ps3recomp', 'logs/lsdump', 'port/spu/images', 'port/spu']
+            + (['--extra'] + extra if extra else []))
+    else:
+        print('==> no port/spu_lsovl_db: FMOD plugins run in the SPU interpreter (choppy audio)', flush=True)
+    print('==> lift done', flush=True)
+
+
+if __name__ == '__main__':
+    main()
