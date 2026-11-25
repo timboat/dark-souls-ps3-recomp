@@ -185,7 +185,8 @@ def main() -> int:
             continue
         out.append(lines[i])
         i += 1
-    hdr = ("\n#define RG_DIRECT_OK(ctx, PC) (g_spu_direct > 0 && (ctx)->steps && "
+    hdr = ("\n#if defined(__clang__)\n#pragma clang diagnostic ignored \"-Wunused-label\"   /* a region's entry label */\n#endif"
+           "\n#define RG_DIRECT_OK(ctx, PC) (g_spu_direct > 0 && (ctx)->steps && "
            "!g_spu_stack_reset_hint[((PC) >> 2) & 1023u] && "
            "!((ctx)->int_enable && (__atomic_load_n(&(ctx)->event_status, __ATOMIC_RELAXED) & (ctx)->event_mask)))\n")
     text = "\n".join(out)

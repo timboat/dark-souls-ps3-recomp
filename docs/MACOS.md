@@ -2,7 +2,8 @@
 
 Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status:
 **playable into the Undead Asylum** on an M2 Pro (character creation, opening movie, first area, HUD,
-movement and menus). 30 fps (the game's cap) in the Asylum; early: choppy audio, the first boot to the title takes
+movement and menus). 30 fps (the game's cap) in the Asylum; audio is continuous once the FMOD plugins are lifted
+and dev_flash is in place (below); the first boot to the title takes
 ~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
 on-screen keyboard is answered automatically).
 
@@ -29,6 +30,8 @@ a `[controller]` section in mac/input.toml remaps them. Keyboard and mouse keep 
 
 - `dev_flash/sys/external/flashMP3.pic` (and `flashATRAC.pic`): PS3 firmware codecs FMOD loads. Put them at
   `dev_flash/sys/external/` in the repo folder. Without them the game runs but its MP3 music codec is missing.
+  On the Mac alone: the disc carries its firmware (`PS3_UPDATE/PS3UPDAT.PUP`, 3.70); install that PUP in RPCS3
+  (`rpcs3 --installfw <PUP>`) and copy RPCS3's `dev_flash/` (~/Library/Application Support/rpcs3/dev_flash) here.
 - `port/spu_lsovl_db/`: the FMOD DSP plugins already identified on Windows (see NOTES "Choppy audio"). Copy
   the folder over before `mac/setup.sh` and the lift step builds them in; without it the Mac collects its own
   with `DSR_DIAG=1` (below).

@@ -268,6 +268,12 @@ Metal) or the 3070 PC.
         command). Ours (60 cap) vs RPCS3: Blighttown 55.4 vs 35.2, Burg 53.0 vs 28.8, Izalith 50.3 vs 27.2,
         Anor Londo 59.8 vs 47.4, Firelink 58.4 vs 34.8, Kiln 48.0 vs 28.1 (1.3-1.8x). RPCS3 ran its first visit to
         each area (shader caches cold, 30 s settle). OneDrive held one core busy through both runs.
+      - Audio on the Mac (2026-11-24): music missing (no dev_flash: flashMP3.pic failed to open) and the rest
+        choppy (FMOD's DSP plugins in the SPU interpreter, ~161 entries/s). dev_flash from the disc's firmware PUP
+        (installed in RPCS3), then two rounds of `DSR_DIAG=1` + `mac/setup.sh lift build` (5 overlays incl.
+        flashMP3's decoder; interpreter entries 161/s -> none logged). AUDIO_WAV recordings of the same 200 s walk:
+        non-silent blocks 3.1% -> 57.5% (gameplay part 0% -> 98%); interpreted, the output was ~60 ms bursts ~16
+        times a second, then silence. Lifted: no silent gaps inside sound, no clicks, no stale repeated blocks.
       - Seen once, not reproduced: after warps Blighttown -> Blighttown -> Burg the game sat at 8-9 fps
         (frames ~115 ms) and ignored further warps; no hang dump, no cut jobs. The same sequence ran normally
         before and after.
