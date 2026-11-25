@@ -55,3 +55,25 @@ Linux decides later between the native Vulkan backend (shares the draw engine wi
 That PC cut out four times on 2026-11-22, once on a GPU-free Dark Souls launch (NOTES "Power"). Game runs go to
 the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); builds here only with capped jobs
 (`build.bat -j8`), and not right before a launch.
+
+## Progress (2026-11-25, 7950X3D + RTX 4090, guarded runs: LD_GPU_WARM=2 + power guard, no cut)
+
+- **Builds with clang-cl.** The Mac-era runtime needed four portability fixes (pthread / clock_gettime ->
+  Win32 wrappers in cellSpursJq.c, spurs_taskset.c, spu_channels.c, spurs_job.c) and one `far` macro clash.
+  `tools/lift_all.py` runs the whole lift (89 s at 8 workers); `tools/regen_runtime_patch.sh` rebuilds the patch.
+- **x86 SPU_FLOAT_RZ** (`runtime/spu/spu_x86_rz.h`): MXCSR RZ + FTZ + DAZ and lean SSE/FMA3 float forms, the
+  counterpart of the Mac's FPCR mode. tests/test_spu_float_rz_x86.c: 1M random vectors bit-identical to the
+  exact forms, all 20 other float helpers identical in both modes; ~2.4x the exact path on an fm/fma mix.
+  On by default in tools/run_dev.sh (SPU_FLOAT_RZ=0 = exact forms).
+- **Runs** (scripted path `logs/path_asylum.txt`, the Mac's PAD_CMD_FILE route): logos, title, offline,
+  NEW GAME, Brightness, Options, character creation with the 3D character (Edge Geometry), face / hair, "OK to
+  start", the opening movie, the loading screen. **60.0 fps** throughout, audio 0% silent blocks (the FMOD
+  overlays + dev_flash), no SPU code interpreted except two FMOD plugin entries (0x20F20, 0x19558: dump + lift).
+- **Blocker: the Asylum's first load never finishes on Windows** (the Mac gets through). Same with
+  SPU_FLOAT_RZ=0, so not the x86 float mode. `DSR_HANGDUMP=2` (new: dump when the renderer stops presenting)
+  shows: presented 9708, flip requests 9728, `gcm put == get == walker` (io 0x364D50): the RSX walker is idle,
+  it has run everything it was given -- the SPU command dispatcher (spu_0001, the Dantelion GCM ring task that
+  writes PUT) stopped advancing PUT. The Edge job queue is empty (outstanding 0), every recent hole was filled,
+  no cut-short jobs. Next: dump the dispatcher's SPU state at the stall (what it waits on), and compare the
+  RSX-side work the D3D12 live-draw engine does differently from the Mac's draw engine during this load
+  (NV3089 copies into main memory, reports / labels the dispatcher or HighGraphics polls).
