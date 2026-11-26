@@ -97,6 +97,8 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   OSK_TEXT unset the runtime's Windows name box asks "Enter character name" at character creation (typed
   "Ashen" via OSK_BOX_AUTO). With a save present the title shows two more boxes first ("Last time, the game
   may have been closed...", the PSN notice): logs/path_continue.txt presses through them.
+- Scripted walk (logs/path_walk.txt: CONTINUE, then `L`/`R` stick holds and CROSS): out of the cell door and
+  down the corridor, 60.0 fps in 46 of 48 five-second windows, nothing interpreted (run 39).
 - One silent death in ~10 runs (run 37, the Asylum's first load, right after `[sem] create id=12`, as live
   draw makes the scene's render targets): no [CRASH] line, no WER event, not a window close. The repeat ran
   clean. A stack overflow dies exactly like that (the unhandled filter never runs), so boot_main now writes
