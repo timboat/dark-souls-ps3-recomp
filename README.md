@@ -10,6 +10,29 @@ Status: private while the macOS, Linux and Windows versions are finished. macOS 
 (docs/MACOS.md). Windows plays too (docs/WINDOWS.md): new game with a name box, character creation, the
 opening movie, the Undead Asylum at 60 fps with clean audio, saves and CONTINUE.
 
+## Why a native port? Frame rates against RPCS3
+
+The same MacBook Pro (M2 Pro, 10 cores), the same disc, standing at the same spot in each area, 20 s averages.
+RPCS3 is v0.0.43 (macOS arm64, Vulkan through MoltenVK) with its own "Unlock FPS" patch for this game, tested
+twice: with its default settings, and with the settings the RPCS3 wiki recommends for Dark Souls (Write Color
+Buffers, Accurate RSX reservation access, Asynchronous Texture Streaming; ZCULL "Approximate", because the
+wiki's "Relaxed" hangs RPCS3 on a Mac). Both run at the game's 1280x720 with a 60 fps target.
+
+| Area | Unhollowed | RPCS3, wiki settings | RPCS3, defaults |
+|---|---|---|---|
+| Blighttown | **59.7** | 47.8 | 35.2 |
+| Undead Burg | **58.0** | 39.8 | 28.8 |
+| Demon Ruins / Lost Izalith | **56.8** | 40.6 | 27.2 |
+| Anor Londo | **60.0** | 60.0 | 47.4 |
+| Firelink Shrine | **60.0** | 50.5 | 34.8 |
+| Kiln of the First Flame | **57.5** | 36.8 | 28.1 |
+
+Up to 1.6x RPCS3's best on the heaviest views, and it can render above the console's resolution (1.5x to 3x)
+with the game's own post-processing intact. An emulator translates the PS3's PPU and six SPUs while the game
+runs; here they were turned into native arm64 code ahead of time (the SPU geometry jobs that are the bulk of
+the work run as NEON code), and the GPU commands go straight to Metal. How it got there: docs/NOTES.md
+("Blighttown to 60", "Against RPCS3").
+
 ## Playing on Windows
 
 Build with `build.bat` (docs/WINDOWS.md), then run **`PLAY.bat`**. Saves go to `saves\` in this folder; a
