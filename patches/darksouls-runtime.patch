@@ -2162,7 +2162,7 @@ index 675adacd..e1a9bab2 100644
  
  /* --- test hooks ---------------------------------------------------------- */
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index 1c096137..e7ab9979 100644
+index 1c096137..42dcaeee 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
 @@ -22,7 +22,7 @@
@@ -2254,7 +2254,45 @@ index 1c096137..e7ab9979 100644
      for (int k = 0; k < 2; k++) {
          b[k].Transition.StateBefore = b[k].Transition.StateAfter;
          b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-@@ -8201,11 +8232,37 @@ static ID3D12PipelineState* get_pso(
+@@ -6087,18 +6118,24 @@ static int zdepth_snapshot(u32 slot)
+  * the read fell through to guest VRAM and the blur covered the whole screen (NOTES fix 22).
+  * This packs the R32F snapshot into those bytes (stencil 0) with a compute pass, once per depth
+  * write. Returns the SRV slot, or 0. LD_DEPTH_AS_COLOR=0 = old behaviour. */
+-static u32 zdepth_argb(u32 i)
++static u32 zdepth_argb(u32 i, u32 tex_w, u32 tex_h)
+ {
+     zdepth_t* z = &g.zdepths[i];
+     if (!g.depth_argb_pso || !zdepth_snapshot(1 + i) || !z->snapshot) return 0;
+-    if (z->argb_valid && z->argb && z->argb_w == z->snapshot_w && z->argb_h == z->snapshot_h)
++    /* The texture reads the top-left tex_w x tex_h of the zeta, as in VRAM. The snapshot is as large as the
++     * largest pass that used the zeta: Dark Souls clears its scene zeta at 1280x720 and draws and samples it
++     * at 1024x720, so a normalized read of the whole snapshot squeezed the scene to 0.8x -- a second,
++     * shifted silhouette in the half-res depth that fog gates, smoke and fire fade against. */
++    u32 want_w = tex_w && tex_w < z->snapshot_w ? tex_w : z->snapshot_w;
++    u32 want_h = tex_h && tex_h < z->snapshot_h ? tex_h : z->snapshot_h;
++    if (z->argb_valid && z->argb && z->argb_w == want_w && z->argb_h == want_h)
+         return SRV_ZARGB_BASE + i;
+-    if (!z->argb || z->argb_w != z->snapshot_w || z->argb_h != z->snapshot_h) {
++    if (!z->argb || z->argb_w != want_w || z->argb_h != want_h) {
+         if (z->argb) { retire_texture(z->argb); z->argb = NULL; }
+         D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+         D3D12_RESOURCE_DESC rd = {0};
+         rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+-        rd.Width = ld_sd(z->snapshot_w, z->sq); rd.Height = ld_sd(z->snapshot_h, z->sq); rd.DepthOrArraySize = 1;
++        rd.Width = ld_sd(want_w, z->sq); rd.Height = ld_sd(want_h, z->sq); rd.DepthOrArraySize = 1;
+         rd.MipLevels = 1; rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+         rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+         if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+@@ -6106,7 +6143,7 @@ static u32 zdepth_argb(u32 i)
+             z->argb = NULL;
+             return 0;
+         }
+-        z->argb_w = z->snapshot_w; z->argb_h = z->snapshot_h;
++        z->argb_w = want_w; z->argb_h = want_h;
+         srv_write(SRV_ZARGB_BASE + i, z->argb);
+         D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+         ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -8201,11 +8238,37 @@ static ID3D12PipelineState* get_pso(
            if (!t.enabled) continue;
            rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension, t.cubemap, t.mipmaps,
                                            t.filter, t.wrap, t.control0);
@@ -2293,7 +2331,7 @@ index 1c096137..e7ab9979 100644
                    for (u32 zi = 0; zi < g.n_zdepths; zi++)
                        if (g.zdepths[zi].location == t.location && g.zdepths[zi].offset == t.offset &&
                            (g.zdepths[zi].had_write || g.zdepths[zi].snapshot_valid)) {
-@@ -8284,8 +8341,7 @@ static ID3D12PipelineState* get_pso(
+@@ -8284,8 +8347,7 @@ static ID3D12PipelineState* get_pso(
           * coordinates address the resource, so divide by its size: a texture
           * smaller than the zeta then reads its top-left corner, as it does in
           * VRAM, instead of a stretched copy of the whole depth buffer. */
@@ -2303,7 +2341,7 @@ index 1c096137..e7ab9979 100644
              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
                  const zdepth_t* z = &g.zdepths[zi];
                  if (z->location != ut.location || z->offset != ut.offset)
-@@ -11338,6 +11394,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11338,6 +11400,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          indexed = (int)vc_hit->indexed;
      } else if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {
          g_ld_stats.group_drop_primitive++;
@@ -2320,7 +2358,7 @@ index 1c096137..e7ab9979 100644
          return;
      }
      u32 n_tri = vc_hit ? vc_hit->n_tri : indexed
-@@ -11742,7 +11808,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11742,7 +11814,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
           * depth read: try the zeta first. Before, the colour surface at the
           * same address was taken (zeros). */
          int zeta_pref = 0;
@@ -2329,7 +2367,7 @@ index 1c096137..e7ab9979 100644
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
                      g.zdepths[i].offset == t.offset &&
-@@ -11881,7 +11947,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11881,7 +11953,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                    fprintf(stderr, "\n");
                }
            } }
@@ -2338,7 +2376,7 @@ index 1c096137..e7ab9979 100644
              static u32 n_dbg = 0;
              if (PS3_LOG_FIRST(n_dbg, 24)) {
                  fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
-@@ -11934,7 +12000,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11934,7 +12006,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              /* Mirror the replay-proven depth-RT contract: address and format
               * must match, and the pass must have executed a depth-writing draw.
               * Clear-only zetas intentionally fall through to guest VRAM. */
@@ -2347,7 +2385,16 @@ index 1c096137..e7ab9979 100644
                  for (u32 i = 0; i < g.n_zdepths; i++)
                      if (g.zdepths[i].location == t.location &&
                          g.zdepths[i].offset == t.offset &&
-@@ -11988,6 +12054,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11971,7 +12043,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                     if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset &&
+                         (current_zslot != 1 + i || self_zeta_read) &&
+                         (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
+-                        argb_slot = zdepth_argb(i);
++                        argb_slot = zdepth_argb(i, t.width, t.height);
+                         break;
+                     }
+             if (argb_slot) {
+@@ -11988,6 +12060,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              } else {
                  slots[u] = texture_srv_slot(&t);
                  if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
@@ -2366,7 +2413,7 @@ index 1c096137..e7ab9979 100644
                  if (slots[u] >= SRV_TEXTURE_BASE && slots[u] < SRV_TEXTURE_BASE + MAX_TEXTURES) {
                      const texcache_t* te = &g.textures[slots[u] - SRV_TEXTURE_BASE];
                      if (te->tp_state == 2 && te->tp_lod) {
-@@ -13812,6 +13890,72 @@ static void ld_rt_writeback_commit(void)
+@@ -13812,6 +13896,72 @@ static void ld_rt_writeback_commit(void)
      }
  }
  
@@ -2439,7 +2486,7 @@ index 1c096137..e7ab9979 100644
  static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
  {
      ID3D12Resource* rt = surface ? surface->tex : NULL;
-@@ -14374,6 +14518,11 @@ void rsx_live_draw_present(u32 buffer_id)
+@@ -14374,6 +14524,11 @@ void rsx_live_draw_present(u32 buffer_id)
                        g.surfaces[i].last_draw_generation,
                        g.surfaces[i].last_clear_generation);
            }
