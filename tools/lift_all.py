@@ -8,7 +8,8 @@ Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is
   2. the SPURS jobs kept in the EBOOT (Edge Geometry): extract_spurs_jobs.py + lift_spurs_jobs.py
   3. the lifted-code patches, all idempotent: patch_lifted_jq.py (job queue push/sync -> runtime),
      patch_lifted_regions.py (Edge's loops as C loops), patch_lifted_zp.py (zero-product float sites),
-     patch_lifted_fps.py (DSR_60FPS frame pacing)
+     patch_lifted_fps.py (DSR_60FPS frame pacing), patch_lifted_sjlj.py (setjmp / longjmp that really jump:
+     Lua's error recovery)
   4. FMOD's DSP plugins + dev_flash codecs, lifted position-independent (lift_ls_overlays.py); extra
      callback entries from port/spu_lsovl_db / logs/lsdump when present
 
@@ -79,6 +80,7 @@ def main():
     if os.path.isfile(EDGE_JOB):
         run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
+    run([py, 'tools/patch_lifted_sjlj.py', 'port/recompiled'])
 
     print('==> FMOD plugins, position-independent', flush=True)
     os.makedirs('logs/lsdump', exist_ok=True)

@@ -105,5 +105,24 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   `logs\crash_<pid>.dmp` for stack overflow / heap corruption / /GS (a vectored handler, the dump from a
   fresh thread) and for every crash the filter reports; `PS3_CRASH_TEST=1` overflows a thread at startup to
   check it (dump written, 1.1 MB).
+- **Fixed: crash at the first bonfire** (user play-test 2026-11-26; also every load of that save). Not a host
+  crash: the game quit with exit(1) after `[null-read]` / `[null-call]` lines in `func_00E71B08` (Lua 5.0's
+  luaV_execute; FromSoftware's AI scripts are Lua 5.0 bytecode, SCRIPT/m18_01_00_00.luabnd). After the rest the
+  Asylum Demon's AI (223200_battle.lua, MiniGreaterDemon223200Battle_Activate) compares a nil value ->
+  luaG_ordererror -> luaG_runerror -> luaD_throw -> the game's longjmp (func_001207B8). A lifted longjmp
+  restores the catcher's guest registers and then *returns into the thrower*: the VM went on with r23 (L) = 0,
+  hit a bogus "attempt to index" with no handler and Lua's panic path called exit(1). On a PS3 the pcall
+  catches the error and the AI just skips that update. Fix: `tools/patch_lifted_sjlj.py` (run by lift_all.py
+  after the fps patch) finds setjmp / longjmp by their register save/restore pattern (func_00120694 /
+  func_001207B8), gives every setjmp call site (316) a host setjmp in the same frame keyed by the guest
+  jmp_buf (runtime/platform/ps3_sjlj.c), and ends longjmp with a host longjmp there. The user's save now
+  loads and plays; `[sjlj] guest longjmp ... back to its setjmp` shows the error being caught every AI update.
+  How it was found: PS3_NULL_READ_STACK=2 (new: walks r20-r31 -> the AI function name), then temporary
+  prints in luaG_typeerror (L = 0) and an r23 check after every call in the VM (func_00E536C0 returned it 0).
+- Open: Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
+  the per-slot state byte in its lock line (0x606BB580 / 0x606BB600, slot = r82) is 2 or 0x11, it expects 1
+  or 0x12 -- another task already took that slot, likely a task started again while running ("start task 3"
+  many times). Not fatal; seen in some runs only, one with ~49 fps after the load. The halt dump now prints
+  r2/r9/r17/r22/r31/r79/r82 and the GETLLAR line next to main memory.
 - Next: check the Asylum picture against the Mac (ghost,
   Edge holes), measure fps further in, saves / LOAD GAME, then packaging (SETUP / PLAY).

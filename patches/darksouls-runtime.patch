@@ -2866,6 +2866,117 @@ index 733d77d1..302436ec 100644
  {
      s_reads++;
      for (u32 y = 0; y < h; y++)
+diff --git a/runtime/platform/ps3_sjlj.c b/runtime/platform/ps3_sjlj.c
+new file mode 100644
+index 00000000..661f673a
+--- /dev/null
++++ b/runtime/platform/ps3_sjlj.c
+@@ -0,0 +1,57 @@
++/*
++ * ps3recomp - guest setjmp / longjmp for statically recompiled code (see ps3_sjlj.h)
++ */
++#include "ps3_sjlj.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#if defined(_MSC_VER) || defined(_WIN32)
++#  define PS3_SJLJ_TLS __declspec(thread)
++#else
++#  define PS3_SJLJ_TLS __thread
++#endif
++
++/* Per thread: the most recent host jmp_buf for each guest jmp_buf address. A guest jmp_buf is
++ * normally a local of the function that called setjmp (Lua's luaD_rawrunprotected), so keys are
++ * guest stack addresses and nest; 64 covers any real nesting depth. */
++#define PS3_SJLJ_MAX 64
++typedef struct { uint32_t key; uint32_t used; jmp_buf hb; } ps3_sjlj_ent;
++static PS3_SJLJ_TLS ps3_sjlj_ent s_ent[PS3_SJLJ_MAX];
++static PS3_SJLJ_TLS uint32_t s_tick;
++
++jmp_buf* ps3_sjlj_slot(uint32_t key)
++{
++    int victim = 0;
++    for (int i = 0; i < PS3_SJLJ_MAX; i++) {
++        if (s_ent[i].key == key && s_ent[i].used) { victim = i; goto take; }
++        if (s_ent[i].used < s_ent[victim].used) victim = i;   /* least recently set (0 = never) */
++    }
++take:
++    s_ent[victim].key = key;
++    s_ent[victim].used = ++s_tick ? s_tick : (s_tick = 1);
++    return &s_ent[victim].hb;
++}
++
++void ps3_sjlj_landed(void) {}
++
++void ps3_sjlj_longjmp(uint32_t key)
++{
++    for (int i = 0; i < PS3_SJLJ_MAX; i++)
++        if (s_ent[i].used && s_ent[i].key == key) {
++            static int s_n;
++            if (s_n < 8) {   /* first few: a caught script error is worth seeing in the log */
++                s_n++;
++                fprintf(stderr, "[sjlj] guest longjmp to jmp_buf 0x%08X: back to its setjmp\n", key);
++                fflush(stderr);
++            }
++            longjmp(s_ent[i].hb, 1);
++        }
++    static int s_warned;
++    if (!s_warned) {
++        s_warned = 1;
++        fprintf(stderr, "[sjlj] guest longjmp to jmp_buf 0x%08X with no host setjmp slot: returning to the "
++                        "caller instead (old behaviour)\n", key);
++        fflush(stderr);
++    }
++}
+diff --git a/runtime/platform/ps3_sjlj.h b/runtime/platform/ps3_sjlj.h
+new file mode 100644
+index 00000000..0fc087d9
+--- /dev/null
++++ b/runtime/platform/ps3_sjlj.h
+@@ -0,0 +1,42 @@
++/*
++ * ps3recomp - guest setjmp / longjmp for statically recompiled code
++ *
++ * A guest longjmp restores r1, r2, r13-r31, lr, cr and the FP/vector registers from the guest
++ * jmp_buf and "returns" -- in lifted code that is a plain C return into whoever called longjmp,
++ * not a jump back to the setjmp site: execution went on in the thrower with the catcher's
++ * registers. Lua 5.0's error path (luaD_throw -> longjmp to luaD_rawrunprotected) did exactly
++ * that in Dark Souls: an AI script error the game catches on a PS3 left the Lua VM running with
++ * L = 0, and the game quit with exit(1) at the first bonfire.
++ *
++ * The fix pairs the two in the host. tools/patch_lifted_sjlj.py (a port's post-lift step) turns
++ * every guest setjmp call site into
++ *
++ *     { const uint32_t k = r3; <call guest setjmp>; if (setjmp(*ps3_sjlj_slot(k))) ps3_sjlj_landed(); }
++ *
++ * so a host jmp_buf is taken in the caller's own frame, keyed by the guest jmp_buf address, and
++ * makes the guest longjmp end with ps3_sjlj_longjmp(k): after the guest registers are restored,
++ * the host unwinds to that frame and the code after the setjmp call runs with r3 = the value.
++ * A key with no live host slot keeps the old behaviour (return to the caller) and is logged once.
++ */
++#ifndef PS3_SJLJ_H
++#define PS3_SJLJ_H
++
++#include <setjmp.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The host jmp_buf for guest jmp_buf `key` on this thread (reused when the key is seen again). */
++jmp_buf* ps3_sjlj_slot(uint32_t key);
++/* Called right after a host longjmp landed (clears a pending trampoline). */
++void ps3_sjlj_landed(void);
++/* Host longjmp to the slot for `key`; returns only when there is none. */
++void ps3_sjlj_longjmp(uint32_t key);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index c78fbe52..f787cf55 100644
 --- a/runtime/ppu/ppu_hle.cpp
@@ -2883,7 +2994,7 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 46a1ead0..4ffc33ba 100644
+index 46a1ead0..94f5cbbc 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -1582,8 +1582,23 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
@@ -2920,7 +3031,41 @@ index 46a1ead0..4ffc33ba 100644
  extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
  extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
  
-@@ -2595,8 +2609,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+@@ -1697,6 +1711,33 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
+       if (s_stk && !seen && s_nd < 4 && g_active_ctx) {
+           s_done[s_nd++] = fn;
+           ppu_dump_guest_stack(g_active_ctx, "null-read");
++          /* PS3_NULL_READ_STACK=2: also what r20..r31 point at (0x40 bytes, hex + text) and one
++           * pointer further (0x20 bytes of text): the objects the reader was walking, e.g. a Lua
++           * state -> CallInfo -> closure -> proto -> source name (Dark Souls' HavokScript VM). */
++          if (s_stk == 1 && getenv("PS3_NULL_READ_STACK")[0] == '2') {
++              auto plaus = [](uint32_t p) { return p >= 0x10000u && p < 0xE0000000u && !(p & 3u); };
++              auto txt = [](const uint8_t* m, int n, char* out) {
++                  for (int i = 0; i < n; i++) out[i] = (m[i] >= 32 && m[i] < 127) ? (char)m[i] : '.';
++                  out[n] = 0; };
++              for (int r = 20; r <= 31; r++) {
++                  const uint32_t p = (uint32_t)g_active_ctx->gpr[r];
++                  if (!plaus(p)) continue;
++                  const uint8_t* m = vm_base + p;
++                  for (int row = 0; row < 4; row++) {
++                      char t[17]; txt(m + row * 16, 16, t);
++                      fprintf(stderr, "[nr-walk] r%d=%08X +%02X:", r, p, row * 16);
++                      for (int b = 0; b < 16; b++) fprintf(stderr, " %02X", m[row * 16 + b]);
++                      fprintf(stderr, "  %s\n", t);
++                  }
++                  for (int w = 0; w < 16; w++) {
++                      const uint32_t q = ((uint32_t)m[w * 4] << 24) | ((uint32_t)m[w * 4 + 1] << 16) |
++                                         ((uint32_t)m[w * 4 + 2] << 8) | m[w * 4 + 3];
++                      if (!plaus(q)) continue;
++                      char t[33]; txt(vm_base + q, 32, t);
++                      fprintf(stderr, "[nr-walk]    +%02X -> %08X: %s\n", w * 4, q, t);
++                  }
++              }
++          }
+       } }
+     fflush(stderr);
+ }
+@@ -2595,8 +2636,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
  
  /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
   * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
@@ -2929,7 +3074,7 @@ index 46a1ead0..4ffc33ba 100644
  extern "C" void ps3_indirect_call(ppu_context* ctx);
  extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
  {
-@@ -2625,29 +2637,30 @@ static int ps3_icall_fast_on(void)
+@@ -2625,29 +2664,30 @@ static int ps3_icall_fast_on(void)
      }
      return on;
  }
@@ -2972,7 +3117,7 @@ index 46a1ead0..4ffc33ba 100644
              depth--;
              return;
          }
-@@ -3165,8 +3178,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3165,8 +3205,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
              {
                  uint32_t sp = (uint32_t)ctx->gpr[1];
                  /* Raw stack dump (16 words) so we can see the frame layout. */
@@ -2986,7 +3131,7 @@ index 46a1ead0..4ffc33ba 100644
                        rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
                    fprintf(stderr, "%s\n", rd); }
                  /* Scan the stack for saved return addresses: any word that lands
-@@ -3175,7 +3192,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3175,7 +3219,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                   * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
                  char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
                  uint32_t last = 0;
@@ -3375,7 +3520,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..978e3c7c 100644
+index b2cb61eb..639484a5 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -3389,7 +3534,32 @@ index b2cb61eb..978e3c7c 100644
  #include <stdlib.h>
  #include <setjmp.h>
  /* setjmp/longjmp also save and restore the signal mask on POSIX: one
-@@ -246,6 +250,13 @@ void spu_stop(spu_context* ctx)
+@@ -198,6 +202,24 @@ void spu_halt(spu_context* ctx)
+             fprintf(stderr, " r%d=%08X", r, ctx->gpr[r]._u32[0]);
+         fprintf(stderr, " r80=%08X r85=%08X\n",
+                 ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
++        /* Full quadwords of the registers a lock-line state check uses (Havok's physics task,
++         * Dark Souls img 8 pc 0x20480: r82 = slot select, r22 = the state byte, r2 = atomic status),
++         * and the 128 bytes at LS 0x80 (its GETLLAR buffer) next to the line in main memory now. */
++        { static const int rq[] = { 2, 9, 17, 22, 31, 79, 82 };
++          for (unsigned i = 0; i < sizeof rq / sizeof rq[0]; i++)
++              fprintf(stderr, "    r%-2d %08X %08X %08X %08X\n", rq[i], ctx->gpr[rq[i]]._u32[0],
++                      ctx->gpr[rq[i]]._u32[1], ctx->gpr[rq[i]]._u32[2], ctx->gpr[rq[i]]._u32[3]);
++          extern uint8_t* vm_base;
++          const uint32_t ea = ctx->gpr[15]._u32[0] & ~127u;
++          for (int row = 0; row < 8; row++) {
++              fprintf(stderr, "    LS+%02X:", 0x80 + row * 16);
++              for (int b = 0; b < 16; b++) fprintf(stderr, " %02X", ctx->ls[0x80 + row * 16 + b]);
++              if (vm_base && ea) {
++                  fprintf(stderr, "   EA %08X:", ea + row * 16);
++                  for (int b = 0; b < 16; b++) fprintf(stderr, " %02X", vm_base[ea + row * 16 + b]);
++              }
++              fprintf(stderr, "\n");
++          } }
+         fflush(stderr);
+       } }
+     if (s_spu_halt_armed) { s_spu_halt_armed = 0; SPU_LONGJMP(s_spu_halt_env, 1); }
+@@ -246,6 +268,13 @@ void spu_stop(spu_context* ctx)
   * lifted floating point must keep round to nearest with denormals. Double precision restores
   * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
   * Returns the FPCR to restore, or ~0 when nothing was changed. */
@@ -3403,7 +3573,7 @@ index b2cb61eb..978e3c7c 100644
  static uint64_t spu_float_mode_enter(void)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
-@@ -253,7 +264,9 @@ static uint64_t spu_float_mode_enter(void)
+@@ -253,7 +282,9 @@ static uint64_t spu_float_mode_enter(void)
      int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
      if (on < 0) {
          const char* e = getenv("SPU_FLOAT_RZ");
@@ -3414,7 +3584,7 @@ index b2cb61eb..978e3c7c 100644
          __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
      }
      if (!on) return ~0ull;
-@@ -262,6 +275,34 @@ static uint64_t spu_float_mode_enter(void)
+@@ -262,6 +293,34 @@ static uint64_t spu_float_mode_enter(void)
      if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
      __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
      return v;
@@ -3449,7 +3619,7 @@ index b2cb61eb..978e3c7c 100644
  #else
      return ~0ull;
  #endif
-@@ -270,6 +311,8 @@ static void spu_float_mode_leave(uint64_t outer)
+@@ -270,6 +329,8 @@ static void spu_float_mode_leave(uint64_t outer)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
      if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
@@ -3458,7 +3628,7 @@ index b2cb61eb..978e3c7c 100644
  #else
      (void)outer;
  #endif
-@@ -288,8 +331,30 @@ static void spu_honour_stop_request(spu_context* ctx)
+@@ -288,8 +349,30 @@ static void spu_honour_stop_request(spu_context* ctx)
  
  /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
   * (via spu_halt), 0 if it returned normally. */
@@ -3489,7 +3659,7 @@ index b2cb61eb..978e3c7c 100644
      const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
      int halted = 0;
      /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
-@@ -469,7 +534,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+@@ -469,7 +552,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
  #else
  static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
  #endif
@@ -3505,7 +3675,7 @@ index b2cb61eb..978e3c7c 100644
  {
      uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
      if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
-@@ -530,9 +603,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -530,9 +621,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -3526,7 +3696,7 @@ index b2cb61eb..978e3c7c 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
-@@ -933,6 +1017,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +1035,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -3534,7 +3704,7 @@ index b2cb61eb..978e3c7c 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1224,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1242,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -3543,7 +3713,7 @@ index b2cb61eb..978e3c7c 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1278,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1296,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -3552,7 +3722,7 @@ index b2cb61eb..978e3c7c 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1576,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1594,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -3614,7 +3784,7 @@ index b2cb61eb..978e3c7c 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1639,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1657,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -3663,7 +3833,7 @@ index b2cb61eb..978e3c7c 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2828,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2846,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -3753,7 +3923,7 @@ index b2cb61eb..978e3c7c 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3891,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3909,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -3765,7 +3935,7 @@ index b2cb61eb..978e3c7c 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3999,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4017,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
