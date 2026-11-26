@@ -414,6 +414,16 @@ Metal) or the 3070 PC.
       branches and words, a 16k-push history matching the parked hole to its job with exit pc / cut / hole word
       at push, at job end and now; with GCM_PARK_DBG=1 also every SPU PUT that touched the hole); "[spurs-job]
       ... reached LS 0 at depth N -- job cut short" for every early job end; SPU_LLAR_SPIN=<n>.
+    - Fixed: internal resolution (LD_RES_SCALE / DES_RES_SCALE 1.5, 2, ...) blurred the whole frame (depth of
+      field on everything, hazier, bloom off). The DOF chain first copies the scene depth down into the zeta at
+      0x02280000 (1024x720 of a 1280x720 zeta) and then 0x02B40000 (512x360) with depth-only full-screen draws
+      (colour mask 0) whose target A is the 2048x2048 surface at address 0 -- the shadow pass's, which the
+      backend keeps at the game's size as a shadow-sized square. The viewport/scissor took A's scale (1x), so the
+      copy filled a quarter of the 2x zeta and the rest stayed cleared to 1.0 (pass dump: pass022_z, depth range
+      ..1 instead of ..0.999997), and the CoC passes read "far" almost everywhere. rsx_metal_backend.m
+      eng_pass_rs: a draw whose pipeline writes no colour and whose zeta's scale differs from A's takes the
+      zeta's scale; the pass then attaches a scratch colour texture of the zeta's size instead of A
+      (eng_scratch_color, DontCare load/store). Never applies at 1x (s_eng_rs_all == 1).
     - Fixed: a ghost copy of the character beside it (looked like a water reflection). The scene is drawn
       with 2x horizontal AA into 0x016E0000 (2048x720, pitch 8192); the post-process chain then writes and
       reads the same address as a plain 1024x720 surface at pitch 8192 -- in memory the left 1024 columns.

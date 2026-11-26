@@ -6,7 +6,19 @@
 // checkout the app sits in or next to, else a clone of the repository in ~/Library/Application Support/Unhollowed/src)
 // and runs mac/install.sh there (mac/setup.sh when there is none), showing its "==> <step>" lines as progress.
 // A failed or stopped install continues where it stopped the next time.
-// Installed: PLAY runs mac/play.sh with the options chosen here (DSR_60FPS, DSR_SIZE, DSR_MOVIES).
+// Installed: the launcher (modelled on the Demon's Souls port's): the game's banner (from the player's own
+// game/PS3_GAME/PIC1.PNG and ICON0.PNG), the play options, PLAY (mac/play.sh with them), Check for updates, Report a problem,
+// Controls (keyboard / mouse keys, written to cache/launcher_input.toml for PS3_INPUT_MAP), Folders, a status line and
+// Reinstall / Update. Options and the environment play.sh gets:
+//   Frame rate 60 / 30 fps         DSR_60FPS=1 / 0
+//   Window 1280x720 ... 2560x1440  DSR_SIZE=<w>x<h>, PS3_WINDOW_MODE=windowed; Fullscreen: PS3_WINDOW_MODE=fullscreen
+//   Resolution 1x/1.5x/2x/3x       DSR_RES_SCALE=1|1.5|2|3 (play.sh exports it as LD_RES_SCALE)
+//   Play movies                    off: DSR_MOVIES=0 (on: unset, play.sh's default: on when FFmpeg is found)
+//   Detailed log                   PS3_VERBOSE=1 / 0
+//   Input                          PS3_INPUT_MODE=both|controller|keyboard
+//   Name                           DSR_NAME (OSK_TEXT cleared so it counts)
+//   Extra settings                 NAME=value pairs, set last
+// All of them are kept in settings.plist with the install's (the disc image and its key).
 //
 // Plain AppKit, nothing to install: mac/installer/build.sh builds it with Apple's command-line tools.
 // Nothing from the game is in the app; the icon is drawn here.
@@ -19,6 +31,10 @@
 //                                  clicks Install at once (with the saved or --image disc image); quits when the run ends,
 //                                  exit code 0 when installed. UNHOLLOWED_STEPS="deps venv" passes steps to the script
 //   --iconset <dir>                writes the icon's pngs (for iconutil) and quits
+//   --snapshot-controls <png>      draws the Controls window into a png and quits
+//   --print-play-env               prints the command PLAY runs and the variables it sets or clears (writes the key map; starts nothing)
+//   --report-only                  makes the Report a problem zip and prints its path
+//   --check-updates [--no-fetch]   prints what Check for updates finds (upstream, behind, ahead, what it offers)
 //   UNHOLLOWED_ROOT=<checkout>     use that checkout; UNHOLLOWED_SETTINGS=<plist>, UNHOLLOWED_LOG=<file> move those
 //   UNHOLLOWED_REPO / UNHOLLOWED_BRANCH: what is cloned when there is no checkout
 //   UNHOLLOWED_SUPPORT=<dir>       in place of ~/Library/Application Support/Unhollowed (the managed clone is <dir>/src)
@@ -28,6 +44,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 static NSString* const kDefaultRepo = @"https://github.com/timboat/unhollowed.git";
@@ -341,16 +358,404 @@ static NSString* disc_status(NSString* image) {
 // ---------------------------------------------------------------------------------------------
 // Settings (a small plist)
 // ---------------------------------------------------------------------------------------------
+// The launcher's choices (keys: fps60, movies, size, res, log, input, name, extra, controls) and the install's (image, key).
 static NSMutableDictionary* g_set;
+static NSArray<NSString*>* kSizes;          // DSR_SIZE values, then "fullscreen" (PS3_WINDOW_MODE=fullscreen)
+static NSArray<NSString*>* kResScales;      // DSR_RES_SCALE values
+static NSArray<NSString*>* kInputModes;     // PS3_INPUT_MODE values
+static void load_tables(void) {
+    kSizes = @[@"1280x720", @"1600x900", @"1920x1080", @"2560x1440", @"fullscreen"];
+    kResScales = @[@"1", @"1.5", @"2", @"3"];
+    kInputModes = @[@"both", @"controller", @"keyboard"];
+}
+static void load_keys(void);
 static void load_settings(void) {
+    load_tables();
     g_set = [NSMutableDictionary dictionaryWithContentsOfFile:settings_path()] ?: [NSMutableDictionary dictionary];
     if (!g_set[@"fps60"]) g_set[@"fps60"] = @YES;
     if (!g_set[@"movies"]) g_set[@"movies"] = @YES;
-    if (!g_set[@"size"]) g_set[@"size"] = @"1280x720";
+    if (![g_set[@"size"] isKindOfClass:NSString.class] || ![g_set[@"size"] length]) g_set[@"size"] = @"1280x720";
+    if (![kResScales containsObject:g_set[@"res"]]) g_set[@"res"] = @"1";
+    if (!g_set[@"log"]) g_set[@"log"] = @NO;
+    if (![kInputModes containsObject:g_set[@"input"]]) g_set[@"input"] = @"both";
+    if (![g_set[@"name"] isKindOfClass:NSString.class]) g_set[@"name"] = @"";
+    if (![g_set[@"extra"] isKindOfClass:NSString.class]) g_set[@"extra"] = @"";
+    load_keys();
 }
 static void save_settings(void) {
     [fm() createDirectoryAtPath:settings_path().stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
     [g_set writeToFile:settings_path() atomically:YES];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyboard and mouse bindings: settings.plist "controls" = {<action>: "<KEY>[+<KEY>]"} (no entry = the default,
+// "" = unbound), the Demon's Souls launcher's action and key names. The game gets them as a PS3_INPUT_MAP file
+// (cache/launcher_input.toml, the format of mac/input.toml: libs/input/pad_input_map.h) written before every Play.
+// ---------------------------------------------------------------------------------------------
+typedef struct { const char* name; const char* label; const char* def; const char* ps3; } Action;
+static const Action ACTIONS[] = {   // the defaults are mac/input.toml's
+    {"move_forward", "Move forward", "W", "ls_up"}, {"move_back", "Move back", "S", "ls_down"},
+    {"move_left", "Move left", "A", "ls_left"}, {"move_right", "Move right", "D", "ls_right"},
+    {"camera_up", "Camera up", "I", "rs_up"}, {"camera_down", "Camera down", "K", "rs_down"},
+    {"camera_left", "Camera left", "J", "rs_left"}, {"camera_right", "Camera right", "L", "rs_right"},
+    {"attack", "Attack (R1)", "LMB", "r1"}, {"strong_attack", "Strong attack (R2)", "SHIFT", "r2"},
+    {"block", "Block (L1)", "RMB", "l1"}, {"parry", "Parry (L2)", "CTRL", "l2"},
+    {"roll", "Roll / back (Circle)", "SPACE", "circle"}, {"interact", "Interact (Cross)", "E", "cross"},
+    {"two_hand", "Two-hand / switch (Triangle)", "F", "triangle"}, {"use_item", "Use item (Square)", "R", "square"},
+    {"lock_on", "Lock on (R3)", "TAB+MMB", "r3"}, {"l3", "L3", "", "l3"},
+    {"dpad_up", "Switch spell (D-pad up)", "UP", "up"}, {"dpad_down", "Switch item (D-pad down)", "DOWN", "down"},
+    {"dpad_left", "Left weapon (D-pad left)", "LEFT", "left"}, {"dpad_right", "Right weapon (D-pad right)", "RIGHT", "right"},
+    {"start", "Menu (Start)", "ENTER", "start"}, {"select", "Gestures (Select)", "BACK", "select"},
+};
+enum { N_ACTIONS = (int)(sizeof ACTIONS / sizeof *ACTIONS) };
+static NSString* g_keys[N_ACTIONS][2];   // key names; @"" = none
+
+// name = the launcher's key name, code = the Mac key code (-1: a mouse button), toml = its name in
+// libs/input/pad_input_map.h, label = what a slot shows (0: the name).
+typedef struct { const char* name; int code; const char* toml; const char* label; } KeyDef;
+static const KeyDef KEYDEFS[] = {
+    {"A", 0x00, "A", 0}, {"S", 0x01, "S", 0}, {"D", 0x02, "D", 0}, {"F", 0x03, "F", 0}, {"H", 0x04, "H", 0},
+    {"G", 0x05, "G", 0}, {"Z", 0x06, "Z", 0}, {"X", 0x07, "X", 0}, {"C", 0x08, "C", 0}, {"V", 0x09, "V", 0},
+    {"B", 0x0B, "B", 0}, {"Q", 0x0C, "Q", 0}, {"W", 0x0D, "W", 0}, {"E", 0x0E, "E", 0}, {"R", 0x0F, "R", 0},
+    {"Y", 0x10, "Y", 0}, {"T", 0x11, "T", 0}, {"1", 0x12, "1", 0}, {"2", 0x13, "2", 0}, {"3", 0x14, "3", 0},
+    {"4", 0x15, "4", 0}, {"6", 0x16, "6", 0}, {"5", 0x17, "5", 0}, {"9", 0x19, "9", 0}, {"7", 0x1A, "7", 0},
+    {"8", 0x1C, "8", 0}, {"0", 0x1D, "0", 0}, {"O", 0x1F, "O", 0}, {"U", 0x20, "U", 0}, {"I", 0x22, "I", 0},
+    {"P", 0x23, "P", 0}, {"L", 0x25, "L", 0}, {"J", 0x26, "J", 0}, {"K", 0x28, "K", 0}, {"N", 0x2D, "N", 0},
+    {"M", 0x2E, "M", 0},
+    {"SHIFT", 0x38, "Shift", "Shift"}, {"RSHIFT", 0x3C, "RightShift", "Right Shift"},
+    {"CTRL", 0x3B, "Control", "Control"}, {"RCTRL", 0x3E, "RightControl", "Right Control"},
+    {"ALT", 0x3A, "Option", "Option"}, {"RALT", 0x3D, "RightOption", "Right Option"},
+    {"SPACE", 0x31, "Space", "Space"}, {"TAB", 0x30, "Tab", "Tab"}, {"ENTER", 0x24, "Return, KeypadEnter", "Return"},
+    {"ENTER", 0x4C, "Return, KeypadEnter", "Return"}, {"BACK", 0x33, "Backspace", "Delete"},
+    {"UP", 0x7E, "Up", "Up"}, {"DOWN", 0x7D, "Down", "Down"}, {"LEFT", 0x7B, "Left", "Left"}, {"RIGHT", 0x7C, "Right", "Right"},
+    {"DEL", 0x75, "ForwardDelete", "Fwd Delete"}, {"HOME", 0x73, "Home", "Home"}, {"END", 0x77, "End", "End"},
+    {"PGUP", 0x74, "PageUp", "Page Up"}, {"PGDN", 0x79, "PageDown", "Page Down"},
+    {"F2", 0x78, "F2", 0}, {"F3", 0x63, "F3", 0}, {"F4", 0x76, "F4", 0}, {"F5", 0x60, "F5", 0},
+    {"F6", 0x61, "F6", 0}, {"F7", 0x62, "F7", 0}, {"F10", 0x6D, "F10", 0},
+    {"NUM0", 0x52, "Keypad0", "Num 0"}, {"NUM1", 0x53, "Keypad1", "Num 1"}, {"NUM2", 0x54, "Keypad2", "Num 2"},
+    {"NUM3", 0x55, "Keypad3", "Num 3"}, {"NUM4", 0x56, "Keypad4", "Num 4"}, {"NUM5", 0x57, "Keypad5", "Num 5"},
+    {"NUM6", 0x58, "Keypad6", "Num 6"}, {"NUM7", 0x59, "Keypad7", "Num 7"}, {"NUM8", 0x5B, "Keypad8", "Num 8"},
+    {"NUM9", 0x5C, "Keypad9", "Num 9"},
+    {"MINUS", 0x1B, "Minus", "-"}, {"EQUALS", 0x18, "Equal", "="}, {"LBRACKET", 0x21, "LeftBracket", "["},
+    {"RBRACKET", 0x1E, "RightBracket", "]"}, {"BACKSLASH", 0x2A, "Backslash", "\\"}, {"SEMICOLON", 0x29, "Semicolon", ";"},
+    {"QUOTE", 0x27, "Quote", "'"}, {"COMMA", 0x2B, "Comma", ","}, {"PERIOD", 0x2F, "Period", "."},
+    {"SLASH", 0x2C, "Slash", "/"}, {"GRAVE", 0x32, "Grave", "`"},
+    {"LMB", -1, "Left", "Left mouse"}, {"RMB", -1, "Right", "Right mouse"}, {"MMB", -1, "Middle", "Middle mouse"},
+    {"MB4", -1, "Button4", "Mouse 4"}, {"MB5", -1, "Button5", "Mouse 5"},
+};
+enum { N_KEYDEFS = (int)(sizeof KEYDEFS / sizeof *KEYDEFS) };
+
+static const KeyDef* keydef_named(NSString* name) {
+    for (int i = 0; i < N_KEYDEFS; i++)
+        if ([name isEqualToString:@(KEYDEFS[i].name)]) return &KEYDEFS[i];
+    return NULL;
+}
+static NSString* key_name_of_code(int code) {   // nil = not a key the game takes
+    for (int i = 0; i < N_KEYDEFS; i++)
+        if (KEYDEFS[i].code == code) return @(KEYDEFS[i].name);
+    return nil;
+}
+static NSString* key_label(NSString* name) {
+    if (!name.length) return @"-";
+    const KeyDef* k = keydef_named(name);
+    return (k && k->label) ? @(k->label) : name;
+}
+static void split_keys(NSString* v, NSString* __strong out[2]) {
+    out[0] = out[1] = @"";
+    int n = 0;
+    for (NSString* p in [v.uppercaseString componentsSeparatedByString:@"+"]) {
+        NSString* t = [p stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (t.length && n < 2 && keydef_named(t)) out[n++] = t;
+    }
+}
+static NSString* join_keys(NSString* __strong k[2]) {
+    if (!k[0].length) return k[1];
+    return k[1].length ? [NSString stringWithFormat:@"%@+%@", k[0], k[1]] : k[0];
+}
+static void default_keys(void) { for (int a = 0; a < N_ACTIONS; a++) split_keys(@(ACTIONS[a].def), g_keys[a]); }
+static void load_keys(void) {
+    NSDictionary* c = [g_set[@"controls"] isKindOfClass:NSDictionary.class] ? g_set[@"controls"] : nil;
+    for (int a = 0; a < N_ACTIONS; a++) {
+        id v = c[@(ACTIONS[a].name)];
+        split_keys([v isKindOfClass:NSString.class] ? v : @(ACTIONS[a].def), g_keys[a]);
+    }
+}
+static void save_keys(void) {
+    NSMutableDictionary* c = [NSMutableDictionary dictionary];
+    for (int a = 0; a < N_ACTIONS; a++) c[@(ACTIONS[a].name)] = join_keys(g_keys[a]);
+    g_set[@"controls"] = c;
+    save_settings();
+}
+
+// The bindings as a PS3_INPUT_MAP file. The [mouse] section (camera, sensitivity, invert) is mac/input.toml's as it is,
+// so edits there still count.
+static NSString* input_map_path(void) { return at(@"cache/launcher_input.toml"); }
+static NSString* write_input_map(void) {
+    NSMutableString* kb = [NSMutableString stringWithString:@"[keyboard]\n"], *mb = [NSMutableString stringWithString:@"\n[mouse_buttons]\n"];
+    for (int a = 0; a < N_ACTIONS; a++) {
+        NSMutableArray<NSString*>* keys = [NSMutableArray array], *buttons = [NSMutableArray array];
+        for (int k = 0; k < 2; k++) {
+            const KeyDef* d = keydef_named(g_keys[a][k]);
+            if (d) [(d->code < 0 ? buttons : keys) addObject:@(d->toml)];
+        }
+        if (!strcmp(ACTIONS[a].ps3, "up")) [buttons addObject:@"WheelUp"];       // the wheel switches spells / items,
+        if (!strcmp(ACTIONS[a].ps3, "down")) [buttons addObject:@"WheelDown"];   // as in mac/input.toml
+        [kb appendFormat:@"%-8s = \"%@\"\n", ACTIONS[a].ps3, [keys componentsJoinedByString:@", "]];
+        [mb appendFormat:@"%-8s = \"%@\"\n", ACTIONS[a].ps3, [buttons componentsJoinedByString:@", "]];
+    }
+    NSString* mouse = @"\n[mouse]\ncamera      = true\nsensitivity = 1.0\ninvert_x    = false\ninvert_y    = false\ndeadzone    = 30\ncapture     = true\n";
+    NSString* base = [NSString stringWithContentsOfFile:at(@"mac/input.toml") encoding:NSUTF8StringEncoding error:nil];
+    NSRange m = base ? [base rangeOfString:@"\n[mouse]"] : NSMakeRange(NSNotFound, 0);
+    if (m.location != NSNotFound) {
+        NSString* rest = [base substringFromIndex:m.location + 1];
+        NSRange next = [rest rangeOfString:@"\n[" options:0 range:NSMakeRange(1, rest.length - 1)];
+        mouse = [@"\n" stringByAppendingString:next.location == NSNotFound ? rest : [rest substringToIndex:next.location + 1]];
+    }
+    NSString* text = [NSString stringWithFormat:@"# Written by Unhollowed.app before every Play from the keys in its Controls window (settings.plist).\n"
+                                                @"# Change them there; the [mouse] settings below come from mac/input.toml.\n\n%@%@%@", kb, mb, mouse];
+    [fm() createDirectoryAtPath:at(@"cache") withIntermediateDirectories:YES attributes:nil error:nil];
+    return [text writeToFile:input_map_path() atomically:YES encoding:NSUTF8StringEncoding error:nil] ? input_map_path() : nil;
+}
+
+// "NAME=value NAME=value": the Extra settings box. Names are letters, digits and _.
+static BOOL parse_extra(NSString* text, NSMutableArray<NSArray<NSString*>*>* out, NSString** bad) {
+    NSCharacterSet* ok = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"];
+    for (NSString* tok in [text componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]) {
+        if (!tok.length) continue;
+        NSRange eq = [tok rangeOfString:@"="];
+        BOOL good = eq.location != NSNotFound && eq.location > 0 &&
+                    [[tok substringToIndex:eq.location] stringByTrimmingCharactersInSet:ok].length == 0;
+        if (!good) { if (bad) *bad = tok; return NO; }
+        [out addObject:@[[tok substringToIndex:eq.location], [tok substringFromIndex:eq.location + 1]]];
+    }
+    return YES;
+}
+// The character name (OSK_TEXT through DSR_NAME): letters, digits and spaces, up to 16. nil = fine.
+static NSString* name_problem(NSString* n) {
+    n = [n stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    if (n.length > 16) return @"The name is longer than 16 characters.";
+    NSCharacterSet* ok = [NSCharacterSet characterSetWithCharactersInString:
+                          @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 "];
+    if ([n rangeOfCharacterFromSet:ok.invertedSet].location != NSNotFound) return @"The name can have letters (A-Z), digits and spaces only.";
+    return nil;
+}
+static BOOL have_ffmpeg(void) {
+    if (env("PS3RECOMP_FFMPEG_AVCODEC")) return YES;
+    for (NSString* p in @[@"/opt/homebrew", @"/usr/local"]) if (has_lib(p, @"libavcodec")) return YES;
+    return NO;
+}
+
+// The environment mac/play.sh gets: the app's own with the choices on top. Every one is set or cleared, so a variable
+// left over in the session does not change what the window says. Extra settings are set last and win.
+static NSMutableDictionary<NSString*, NSString*>* play_env(BOOL write_map) {
+    NSMutableDictionary* e = [NSProcessInfo.processInfo.environment mutableCopy];
+    e[@"PATH"] = tool_path();
+    e[@"DSR_60FPS"] = [g_set[@"fps60"] boolValue] ? @"1" : @"0";
+    NSString* size = g_set[@"size"];
+    if ([size isEqual:@"fullscreen"]) { e[@"PS3_WINDOW_MODE"] = @"fullscreen"; e[@"DSR_SIZE"] = @"1280x720"; }   // the size after Cmd+F
+    else { e[@"PS3_WINDOW_MODE"] = @"windowed"; e[@"DSR_SIZE"] = size; }
+    [e removeObjectForKey:@"LD_RES_SCALE"];   // play.sh makes it from DSR_RES_SCALE
+    e[@"DSR_RES_SCALE"] = g_set[@"res"];
+    if ([g_set[@"movies"] boolValue]) [e removeObjectForKey:@"DSR_MOVIES"]; else e[@"DSR_MOVIES"] = @"0";   // on = when FFmpeg is found
+    e[@"PS3_VERBOSE"] = [g_set[@"log"] boolValue] ? @"1" : @"0";
+    e[@"PS3_INPUT_MODE"] = g_set[@"input"];
+    NSString* name = [g_set[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+    [e removeObjectForKey:@"OSK_TEXT"];       // it would win over DSR_NAME
+    if (name.length) e[@"DSR_NAME"] = name; else [e removeObjectForKey:@"DSR_NAME"];
+    NSString* map = write_map ? write_input_map() : input_map_path();
+    if (map) e[@"PS3_INPUT_MAP"] = map; else [e removeObjectForKey:@"PS3_INPUT_MAP"];
+    NSMutableArray<NSArray<NSString*>*>* extra = [NSMutableArray array];
+    parse_extra(g_set[@"extra"], extra, NULL);
+    for (NSArray<NSString*>* kv in extra) {
+        e[kv[0]] = kv[1];
+        // play.sh takes DSR_RES_SCALE over LD_RES_SCALE: an LD_RES_SCALE typed here should still win
+        if ([kv[0] isEqual:@"LD_RES_SCALE"]) e[@"DSR_RES_SCALE"] = kv[1];
+    }
+    return e;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small synchronous runs (git, zip, sysctl) for the launcher
+// ---------------------------------------------------------------------------------------------
+static BOOL run_tool(NSString* exe, NSArray<NSString*>* args, NSDictionary* extra_env, NSTimeInterval timeout, NSString** out) {
+    NSTask* t = [NSTask new];
+    t.executableURL = [NSURL fileURLWithPath:exe];
+    t.arguments = args;
+    if (exists(g_root)) t.currentDirectoryURL = [NSURL fileURLWithPath:g_root];
+    NSMutableDictionary* e = [NSProcessInfo.processInfo.environment mutableCopy];
+    e[@"PATH"] = tool_path();
+    [e addEntriesFromDictionary:extra_env ?: @{}];
+    t.environment = e;
+    NSPipe* pipe = [NSPipe pipe];
+    t.standardOutput = pipe;
+    t.standardError = pipe;
+    t.standardInput = NSFileHandle.fileHandleWithNullDevice;
+    if (![t launchAndReturnError:nil]) { if (out) *out = @""; return NO; }
+    NSMutableData* data = [NSMutableData data];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [data appendData:[pipe.fileHandleForReading readDataToEndOfFile]];
+        dispatch_semaphore_signal(done);
+    });
+    BOOL timed_out = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout * NSEC_PER_SEC))) != 0;
+    if (timed_out) { [t terminate]; dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)); }
+    [t waitUntilExit];
+    if (out) *out = [[[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @""
+                     stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return !timed_out && t.terminationStatus == 0;
+}
+static NSString* git_exe(void) { return which(@"git") ?: @"/usr/bin/git"; }
+static NSString* sysctl_string(const char* name) {
+    char buf[256] = {0};
+    size_t n = sizeof buf - 1;
+    return sysctlbyname(name, buf, &n, NULL, 0) == 0 ? @(buf) : @"?";
+}
+// The version line: the app's version, and the checkout's branch and commit when it is a git checkout.
+static NSString* port_version(void) {
+    static NSString* v;
+    if (v) return v;
+    NSString* app = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    NSMutableArray* parts = [NSMutableArray array];
+    if (app.length && ![app isEqual:@"0"]) [parts addObject:[@"v" stringByAppendingString:app]];
+    NSString* branch = nil, *commit = nil;
+    if (exists(at(@".git")) && run_tool(git_exe(), @[@"rev-parse", @"--short", @"HEAD"], nil, 10, &commit) && commit.length) {
+        if (run_tool(git_exe(), @[@"rev-parse", @"--abbrev-ref", @"HEAD"], nil, 10, &branch) && branch.length && ![branch isEqual:@"HEAD"])
+            [parts addObject:[NSString stringWithFormat:@"%@ %@", branch, commit]];
+        else [parts addObject:commit];
+    }
+    v = parts.count ? [parts componentsJoinedByString:@" · "] : @"";
+    return v;
+}
+static NSString* game_log_dir(void) { return env("DSR_LOG_DIR") ?: at(@"logs"); }
+static NSString* saves_dir(void) {
+    return [env("PS3_GAMEDATA_ROOT") ?: at(@"gamedata") stringByAppendingPathComponent:@"dev_hdd0/home/00000001/savedata"];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Report a problem: logs/report_<date>.zip with the first and last 400 lines of the game's two logs, of the install log
+// and of play.sh's output, this Mac, the version and the settings. The user's name and home folder are taken out.
+// ---------------------------------------------------------------------------------------------
+static NSString* make_report(NSString** why) {
+    NSString* err = [game_log_dir() stringByAppendingPathComponent:@"last_run_err.txt"];
+    if (!exists(err) && !exists(log_path())) { if (why) *why = @"There is no log yet: play once first (logs/last_run_err.txt)."; return nil; }
+    NSDateFormatter* f = [NSDateFormatter new];
+    f.dateFormat = @"yyyyMMdd_HHmmss";
+    NSString* stamp = [f stringFromDate:NSDate.date];
+    NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"unhollowed_report_" stringByAppendingString:stamp]];
+    [fm() createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString* home = NSHomeDirectory(), *user = NSUserName(), *full = NSFullUserName();
+    NSString* (^scrub)(NSString*) = ^NSString*(NSString* s) {
+        s = [s stringByReplacingOccurrencesOfString:home withString:@"~"];
+        if (full.length > 2) s = [s stringByReplacingOccurrencesOfString:full withString:@"<user>"];
+        return user.length ? [s stringByReplacingOccurrencesOfString:user withString:@"<user>"] : s;
+    };
+    void (^put)(NSString*, NSString*) = ^(NSString* name, NSString* text) {
+        [scrub(text) writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    };
+    NSArray* logs = @[@[@"game_err", err], @[@"game_out", [game_log_dir() stringByAppendingPathComponent:@"last_run_out.txt"]],
+                      @[@"play_sh", at(@"logs/launcher_play.txt")], @[@"install", log_path()]];
+    for (NSArray* l in logs) {
+        NSData* d = [NSData dataWithContentsOfFile:l[1]];
+        if (!d) continue;
+        NSString* text = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
+        NSArray<NSString*>* lines = [text componentsSeparatedByString:@"\n"];
+        NSUInteger n = lines.count, keep = 400;
+        put([NSString stringWithFormat:@"%@_head.txt", l[0]], [[lines subarrayWithRange:NSMakeRange(0, MIN(n, keep))] componentsJoinedByString:@"\n"]);
+        if (n > keep) {
+            NSUInteger from = MAX(keep, n - keep);
+            put([NSString stringWithFormat:@"%@_tail.txt", l[0]], [[lines subarrayWithRange:NSMakeRange(from, n - from)] componentsJoinedByString:@"\n"]);
+        }
+    }
+    NSMutableString* sys = [NSMutableString string];
+    uint64_t mem = 0;
+    size_t ml = sizeof mem;
+    sysctlbyname("hw.memsize", &mem, &ml, NULL, 0);
+    NSScreen* sc = NSScreen.mainScreen;
+    [sys appendFormat:@"macOS %@\n", NSProcessInfo.processInfo.operatingSystemVersionString];
+    [sys appendFormat:@"Mac: %@, %@, %llu GB, %ld cores\n", sysctl_string("hw.model"), sysctl_string("machdep.cpu.brand_string"), mem >> 30,
+                      (long)NSProcessInfo.processInfo.activeProcessorCount];
+    if (sc) [sys appendFormat:@"Screen: %.0fx%.0f points, scale %.0f, up to %ld Hz\n", sc.frame.size.width, sc.frame.size.height,
+                              sc.backingScaleFactor, (long)sc.maximumFramesPerSecond];
+    [sys appendFormat:@"Unhollowed: %@\nFolder: %@\nFFmpeg: %@\n", port_version(), g_root, have_ffmpeg() ? @"found" : @"not found"];
+    NSMutableDictionary* s = [g_set mutableCopy];
+    [s removeObjectForKey:@"key"];   // the disc key stays private
+    if (s[@"image"]) s[@"image"] = [s[@"image"] lastPathComponent];
+    [sys appendFormat:@"\nSettings:\n%@\n", s];
+    NSMutableArray* envLines = [NSMutableArray array];
+    NSDictionary* pe = play_env(NO);
+    for (NSString* k in @[@"DSR_60FPS", @"DSR_SIZE", @"PS3_WINDOW_MODE", @"DSR_RES_SCALE", @"DSR_MOVIES", @"PS3_VERBOSE", @"PS3_INPUT_MODE"])
+        [envLines addObject:[NSString stringWithFormat:@"%@=%@", k, pe[k] ?: @"(unset)"]];
+    [sys appendFormat:@"\nPlay environment: %@\n", [envLines componentsJoinedByString:@" "]];
+    put(@"system.txt", sys);
+    [fm() createDirectoryAtPath:at(@"logs") withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString* zip = at([NSString stringWithFormat:@"logs/report_%@.zip", stamp]);
+    NSMutableArray<NSString*>* args = [@[@"-j", @"-q", zip] mutableCopy];
+    for (NSString* n in [fm() contentsOfDirectoryAtPath:dir error:nil] ?: @[]) [args addObject:[dir stringByAppendingPathComponent:n]];
+    BOOL ok = run_tool(@"/usr/bin/zip", args, nil, 60, NULL);
+    [fm() removeItemAtPath:dir error:nil];
+    if (!ok) { if (why) *why = @"Could not make the zip."; return nil; }
+    return zip;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Check for updates: only a git checkout without changes of its own is updated (git pull --ff-only, then mac/install.sh
+// in the install view). Keys: error (a reason no update can be offered: says what to do), upstream, behind, ahead, log.
+// ---------------------------------------------------------------------------------------------
+static NSDictionary* update_check(BOOL fetch) {
+    NSMutableDictionary* r = [NSMutableDictionary dictionary];
+    if (!exists(at(@".git"))) {
+        r[@"error"] = @"This folder is not a git checkout, so the app cannot update it by itself. Download the newest Unhollowed, "
+                      @"or use Reinstall / Update to rebuild what is here.";
+        return r;
+    }
+    NSString* dirty = nil, *up = nil, *out = nil, *n = nil;
+    if (!run_tool(git_exe(), @[@"status", @"--porcelain", @"--untracked-files=no"], nil, 30, &dirty)) {
+        r[@"error"] = [@"git could not read this folder: " stringByAppendingString:dirty ?: @""];
+        return r;
+    }
+    if (dirty.length) {
+        NSArray* files = [dirty componentsSeparatedByString:@"\n"];
+        r[@"error"] = [NSString stringWithFormat:@"This folder has changes of its own (%lu edited file%s), so the app does not update it. "
+                       @"Keep or undo them with git yourself, then in Terminal, in %@: git pull --ff-only && mac/install.sh",
+                       (unsigned long)files.count, files.count == 1 ? "" : "s", short_path(g_root)];
+        r[@"dirty"] = dirty;
+        return r;
+    }
+    // deps/ps3recomp is its own clone (ignored by the top-level git), and an update that changes the patches makes
+    // setup.sh check it out again: edits there that the committed patch does not hold would be lost
+    if (exists(at(@"deps/ps3recomp/.git")) && exists(at(@"tools/regen_runtime_patch.sh"))) {
+        NSString* dout = nil;
+        if (!run_tool(@"/bin/bash", @[at(@"tools/regen_runtime_patch.sh"), @"--check"], nil, 300, &dout)) {
+            r[@"error"] = [NSString stringWithFormat:@"The toolkit folder (deps/ps3recomp) has changes of its own that are not in "
+                           @"patches/darksouls-runtime.patch, and an update could replace them. Save them first "
+                           @"(tools/regen_runtime_patch.sh, then commit), then check again.\n\n%@", dout ?: @""];
+            r[@"dirty"] = dout ?: @"";
+            return r;
+        }
+    }
+    if (!run_tool(git_exe(), @[@"rev-parse", @"--abbrev-ref", @"--symbolic-full-name", @"@{u}"], nil, 10, &up) || !up.length) {
+        r[@"error"] = @"This checkout's branch follows no branch on GitHub (no upstream), so there is nothing to compare with. "
+                      @"Set one with git branch --set-upstream-to, or update it with git yourself.";
+        return r;
+    }
+    r[@"upstream"] = up;
+    if (fetch) {
+        NSDictionary* genv = @{@"GIT_TERMINAL_PROMPT": @"0", @"GIT_HTTP_LOW_SPEED_LIMIT": @"1000", @"GIT_HTTP_LOW_SPEED_TIME": @"20"};
+        if (!run_tool(git_exe(), @[@"fetch", @"--quiet"], genv, 90, &out)) {   // the branch's own remote
+            r[@"error"] = [@"Could not reach GitHub (git fetch). " stringByAppendingString:out ?: @""];
+            return r;
+        }
+    }
+    run_tool(git_exe(), @[@"rev-list", @"--count", @"HEAD..@{u}"], nil, 20, &n); r[@"behind"] = @(n.intValue);
+    run_tool(git_exe(), @[@"rev-list", @"--count", @"@{u}..HEAD"], nil, 20, &n); r[@"ahead"] = @(n.intValue);
+    if ([r[@"behind"] intValue] > 0) {
+        run_tool(git_exe(), @[@"log", @"--format=- %s", @"-n", @"12", @"HEAD..@{u}"], nil, 20, &n);
+        r[@"log"] = n ?: @"";
+    }
+    if ([r[@"behind"] intValue] > 0 && [r[@"ahead"] intValue] > 0)
+        r[@"error"] = [NSString stringWithFormat:@"This checkout has %d commit(s) of its own that %@ does not have, so a fast-forward "
+                       @"update is not possible. Merge or rebase with git yourself, then run mac/install.sh.", [r[@"ahead"] intValue], up];
+    return r;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -515,6 +920,38 @@ static int write_iconset(NSString* dir) {
 }
 @end
 
+// The launcher's banner: the game's own art from the player's game/PS3_GAME (PIC1.PNG filling the box, darkened, with
+// ICON0.PNG screen-blended over it, so its black background drops out); nothing from the game ships with the app.
+@interface Banner : NSView
+@property NSImage* back;
+@property NSImage* icon;
+@end
+@implementation Banner
+- (BOOL)isFlipped { return YES; }
+- (void)drawRect:(NSRect)r {
+    NSRect b = self.bounds;
+    [NSGraphicsContext saveGraphicsState];
+    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:8 yRadius:8] addClip];
+    [NSColor.blackColor setFill];
+    NSRectFill(b);
+    NSDictionary* hints = @{NSImageHintInterpolation: @(NSImageInterpolationHigh)};
+    if (_back) {   // aspect fill
+        NSSize s = _back.size;
+        CGFloat k = MAX(b.size.width / s.width, b.size.height / s.height), w = s.width * k, h = s.height * k;
+        [_back drawInRect:NSMakeRect((b.size.width - w) / 2, (b.size.height - h) / 2, w, h) fromRect:NSZeroRect
+                operation:NSCompositingOperationSourceOver fraction:_icon ? 0.7 : 1 respectFlipped:YES hints:hints];
+    }
+    if (_icon) {   // aspect fit, with a margin
+        NSSize s = _icon.size;
+        CGFloat h = b.size.height - 20, w = h * s.width / s.height;
+        if (w > b.size.width - 20) { w = b.size.width - 20; h = w * s.height / s.width; }
+        [_icon drawInRect:NSMakeRect((b.size.width - w) / 2, (b.size.height - h) / 2, w, h) fromRect:NSZeroRect
+                operation:_back ? NSCompositingOperationScreen : NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:hints];
+    }
+    [NSGraphicsContext restoreGraphicsState];
+}
+@end
+
 // ---------------------------------------------------------------------------------------------
 // The app
 // ---------------------------------------------------------------------------------------------
@@ -550,6 +987,14 @@ static int write_iconset(NSString* dir) {
 @property NSScrollView* logScroll;
 @property NSTextView* logView;
 @property NSTask* game;
+// the launcher (installed)
+@property NSPopUpButton* fpsPop, *sizePop, *resPop, *inputPop;
+@property NSTextField* fpsHint, *resHint, *nameField, *extraField, *launcherStatus, *keysStatus;
+@property NSButton* moviesCheck, *logCheck, *updateButton;
+@property BOOL pullFirst, checking, rechecked;   // rechecked: the pre-pull update check passed
+@property NSPanel* keysPanel;
+@property int listen;          // the Controls slot waiting for a key, -1 = none
+@property id keyMonitor;
 @end
 
 static void save_settings_for_image(App* a) {
@@ -603,14 +1048,29 @@ static const CGFloat W = 600, M = 20;
 - (void)rebuild {
     NSView* v = [[Flipped alloc] initWithFrame:NSMakeRect(0, 0, W, 400)];
     CGFloat y = M;
-    NSImageView* iv = [NSImageView imageViewWithImage:NSApp.applicationIconImage ?: app_icon()];
-    iv.frame = NSMakeRect(M - 6, y - 6, 64, 64);
-    [v addSubview:iv];
-    [self label:@"Unhollowed" at:NSMakeRect(M + 66, y, 400, 30) size:24 weight:NSFontWeightBold color:nil in:v];
-    [self label:@"Dark Souls (PS3, BLUS-30782), running natively on your Mac" at:NSMakeRect(M + 67, y + 31, 460, 18) size:12
-         weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
-    y += 70;
+    // the launcher shows the game's own banner instead of the app's header (when the game files have one)
+    NSImage* pic = nil, *icon = nil;
+    if (_state == StInstalled) {
+        pic = [[NSImage alloc] initWithContentsOfFile:at(@"game/PS3_GAME/PIC1.PNG")];
+        icon = [[NSImage alloc] initWithContentsOfFile:at(@"game/PS3_GAME/ICON0.PNG")];
+    }
+    if (pic || icon) {
+        Banner* b = [[Banner alloc] initWithFrame:NSMakeRect(M, y, W - 2 * M, 176)];
+        b.back = pic; b.icon = icon;
+        [v addSubview:b];
+        y += 176 + 16;
+    } else {
+        NSImageView* iv = [NSImageView imageViewWithImage:NSApp.applicationIconImage ?: app_icon()];
+        iv.frame = NSMakeRect(M - 6, y - 6, 64, 64);
+        [v addSubview:iv];
+        [self label:@"Unhollowed" at:NSMakeRect(M + 66, y, 400, 30) size:24 weight:NSFontWeightBold color:nil in:v];
+        [self label:@"Dark Souls (PS3, BLUS-30782), running natively on your Mac" at:NSMakeRect(M + 67, y + 31, 460, 18) size:12
+             weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
+        y += 70;
+    }
     _bar = nil; _stepLabel = nil; _timeLabel = nil; _keyField = nil; _keyStatus = nil; _installButton = nil; _playButton = nil; _playStatus = nil;
+    _fpsPop = _sizePop = _resPop = _inputPop = nil; _fpsHint = _resHint = _nameField = _extraField = _launcherStatus = nil;
+    _moviesCheck = _logCheck = _updateButton = nil;
     switch (_state) {
     case StNotInstalled: y = [self buildSetup:v y:y]; break;
     case StInstalling:   y = [self buildInstalling:v y:y]; break;
@@ -830,46 +1290,164 @@ static const CGFloat W = 600, M = 20;
     return [self placeLog:v y:y];
 }
 
+- (NSPopUpButton*)popup:(NSArray<NSString*>*)items at:(NSRect)f tip:(NSString*)tip in:(NSView*)v {
+    NSPopUpButton* p = [[NSPopUpButton alloc] initWithFrame:f pullsDown:NO];
+    [p addItemsWithTitles:items];
+    p.target = self;
+    p.action = @selector(optChanged:);
+    p.toolTip = tip;
+    [v addSubview:p];
+    return p;
+}
+- (NSTextField*)rowLabel:(NSString*)s y:(CGFloat)y in:(NSView*)v {
+    return [self label:s at:NSMakeRect(M, y + 4, 110, 18) size:13 weight:NSFontWeightRegular color:nil in:v];
+}
+// The launcher: the play options of mac/play.sh, PLAY, and the tools around it.
 - (CGFloat)buildInstalled:(NSView*)v y:(CGFloat)y {
-    _playButton = [self button:@"PLAY" at:NSMakeRect(M, y, W - 2 * M, 64) action:@selector(play:) in:v];
+    const CGFloat X = M + 116, PW = 300, FW = W - M - X;
+    [self rowLabel:@"Frame rate" y:y in:v];
+    _fpsPop = [self popup:@[@"60 fps", @"30 fps (the original game)"] at:NSMakeRect(X - 3, y, PW, 26)
+                      tip:@"60 fps is the frame-rate unlock (DSR_60FPS=1); 30 fps is the game's own cap (DSR_60FPS=0), lighter on the CPU." in:v];
+    y += 30;
+    _fpsHint = [self label:@"" at:NSMakeRect(X, y, FW, 32) size:11 weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
+    y += 36;
+
+    [self rowLabel:@"Window" y:y in:v];
+    NSMutableArray* sizes = [NSMutableArray arrayWithArray:@[@"1280 x 720 (the original)", @"1600 x 900", @"1920 x 1080", @"2560 x 1440",
+                                                             @"Fullscreen"]];
+    NSString* cur = g_set[@"size"];
+    if (![kSizes containsObject:cur]) [sizes addObject:[cur stringByReplacingOccurrencesOfString:@"x" withString:@" x "]];   // set by hand
+    _sizePop = [self popup:sizes at:NSMakeRect(X - 3, y, PW, 26)
+                       tip:@"The size of the game's window (DSR_SIZE), or the whole screen (PS3_WINDOW_MODE=fullscreen). "
+                           @"Cmd+F in the game switches fullscreen on and off." in:v];
+    y += 32;
+
+    [self rowLabel:@"Resolution" y:y in:v];
+    _resPop = [self popup:@[@"1x  1280 x 720 (the original)", @"1.5x  1920 x 1080", @"2x  2560 x 1440", @"3x  3840 x 2160"]
+                       at:NSMakeRect(X - 3, y, PW, 26)
+                      tip:@"The resolution the game is drawn at, before the picture is scaled to the window (DSR_RES_SCALE). "
+                          @"Higher is sharper and shimmers less, and costs GPU time." in:v];
+    y += 30;
+    _resHint = [self label:@"" at:NSMakeRect(X, y, FW, 18) size:11 weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
+    y += 26;
+
+    _moviesCheck = [self check:@"Play movies" on:[g_set[@"movies"] boolValue] at:NSMakeRect(X, y, 200, 20) action:@selector(optChanged:) in:v];
+    _moviesCheck.toolTip = @"The intro and cut-scene movies, through FFmpeg (brew install ffmpeg). Off: they are skipped (DSR_MOVIES=0).";
+    _logCheck = [self check:@"Detailed log (slower)" on:[g_set[@"log"] boolValue] at:NSMakeRect(X + 200, y, FW - 200, 20)
+                     action:@selector(optChanged:) in:v];
+    _logCheck.toolTip = @"The runtime's detailed lines in logs/last_run_err.txt (PS3_VERBOSE=1). Only when asked in a bug report: it costs frames.";
+    y += 34;
+
+    [self rowLabel:@"Input" y:y in:v];
+    _inputPop = [self popup:@[@"Controller, keyboard and mouse", @"Controller only", @"Keyboard and mouse only"] at:NSMakeRect(X - 3, y, PW, 26)
+                        tip:@"What the game listens to (PS3_INPUT_MODE). A DualSense, DualShock 4 or Xbox controller works when connected." in:v];
+    y += 36;
+
+    [self rowLabel:@"Name" y:y in:v];
+    _nameField = [NSTextField textFieldWithString:g_set[@"name"]];
+    _nameField.frame = NSMakeRect(X, y + 1, 180, 24);
+    _nameField.placeholderString = @"Chosen";
+    _nameField.delegate = self;
+    _nameField.toolTip = @"There is no on-screen keyboard yet: a new character gets this name (DSR_NAME). Letters, digits and spaces, up to 16.";
+    [v addSubview:_nameField];
+    [self label:@"the name a new character gets" at:NSMakeRect(X + 190, y + 6, FW - 190, 18) size:11 weight:NSFontWeightRegular
+          color:NSColor.secondaryLabelColor in:v];
+    y += 34;
+
+    [self rowLabel:@"Extra settings" y:y in:v];
+    _extraField = [NSTextField textFieldWithString:g_set[@"extra"]];
+    _extraField.frame = NSMakeRect(X, y + 1, FW, 24);
+    _extraField.placeholderString = @"NAME=value NAME=value";
+    _extraField.delegate = self;
+    _extraField.toolTip = @"For testing, or when asked in a bug report: NAME=value pairs separated by spaces, passed to mac/play.sh. "
+                          @"They are set last, so they win over the choices above.";
+    [v addSubview:_extraField];
+    y += 40;
+
+    _playButton = [self button:@"PLAY" at:NSMakeRect(M, y, W - 2 * M, 54) action:@selector(play:) in:v];
     _playButton.bezelStyle = NSBezelStyleRegularSquare;
-    _playButton.font = [NSFont systemFontOfSize:26 weight:NSFontWeightBold];
+    _playButton.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
     _playButton.keyEquivalent = @"\r";
     _playButton.bezelColor = NSColor.controlAccentColor;
-    y += 70;
-    _playStatus = [self label:@"" at:NSMakeRect(M, y, W - 2 * M, 18) size:11 weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
-    y += 28;
-    [self label:@"Options" at:NSMakeRect(M, y, 200, 18) size:13 weight:NSFontWeightSemibold color:nil in:v];
-    y += 24;
-    [self check:@"60 fps  (off: the game's own 30 fps, lighter on the Mac)" on:[g_set[@"fps60"] boolValue]
-             at:NSMakeRect(M, y, W - 2 * M, 20) action:@selector(optFps:) in:v];
+    y += 62;
+    const CGFloat gap = 6, bw = (W - 2 * M - 3 * gap) / 4;
+    _updateButton = [self button:@"Check for updates" at:NSMakeRect(M, y, bw, 28) action:@selector(checkForUpdates:) in:v];
+    _updateButton.toolTip = @"Asks GitHub for a newer version. A git checkout without changes of its own is updated here (git pull, "
+                            @"then mac/install.sh rebuilds what changed).";
+    [self button:@"Report a problem" at:NSMakeRect(M + (bw + gap), y, bw, 28) action:@selector(reportProblem:) in:v].toolTip =
+        @"Packs the logs of the last run and the install, and this Mac's model and macOS version, into a zip (your user name and home "
+        @"folder taken out) and shows it in Finder.";
+    [self button:@"Controls..." at:NSMakeRect(M + 2 * (bw + gap), y, bw, 28) action:@selector(showControls:) in:v].toolTip =
+        @"Change the keyboard and mouse keys.";
+    [self button:@"Folders ▾" at:NSMakeRect(M + 3 * (bw + gap), y, bw, 28) action:@selector(foldersMenu:) in:v].toolTip =
+        @"The game folder, your saves and the logs.";
+    y += 36;
+    _launcherStatus = [self label:@"" at:NSMakeRect(M, y + 4, W - 2 * M - 120, 18) size:11 weight:NSFontWeightRegular
+                            color:NSColor.secondaryLabelColor in:v];
+    _launcherStatus.maximumNumberOfLines = 1;
+    _launcherStatus.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSButton* re = [self button:@"Reinstall / Update..." at:NSMakeRect(W - M - 150, y, 150, 24) action:@selector(reinstall:) in:v];
+    re.font = [NSFont systemFontOfSize:11];
+    re.controlSize = NSControlSizeSmall;
+    re.toolTip = @"Runs the install again in this folder and rebuilds what changed. Your saves and the copied game files are kept.";
     y += 26;
-    [self check:@"Movies  (the intro and cut-scene videos)" on:[g_set[@"movies"] boolValue]
-             at:NSMakeRect(M, y, W - 2 * M, 20) action:@selector(optMovies:) in:v];
-    y += 30;
-    [self label:@"Window size" at:NSMakeRect(M, y + 3, 100, 18) size:13 weight:NSFontWeightRegular color:nil in:v];
-    NSPopUpButton* size = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(M + 100, y, 180, 26) pullsDown:NO];
-    NSArray* sizes = @[@"1280x720", @"1600x900", @"1920x1080", @"2560x1440"];
-    NSString* cur = g_set[@"size"];
-    for (NSString* s in sizes) [size addItemWithTitle:[s stringByReplacingOccurrencesOfString:@"x" withString:@" x "]];
-    if (![sizes containsObject:cur]) [size addItemWithTitle:[cur stringByReplacingOccurrencesOfString:@"x" withString:@" x "]];
-    [size selectItemWithTitle:[cur stringByReplacingOccurrencesOfString:@"x" withString:@" x "]];
-    size.target = self; size.action = @selector(optSize:);
-    [v addSubview:size];
-    y += 40;
-    NSBox* sep = [[NSBox alloc] initWithFrame:NSMakeRect(M, y, W - 2 * M, 1)];
-    sep.boxType = NSBoxSeparator;
-    [v addSubview:sep];
-    y += 12;
-    [self button:@"Open game folder" at:NSMakeRect(M, y, 150, 28) action:@selector(openFolder:) in:v];
-    [self button:@"Show log" at:NSMakeRect(M + 156, y, 100, 28) action:@selector(showGameLog:) in:v];
-    [self button:@"Reinstall / Update..." at:NSMakeRect(W - M - 170, y, 170, 28) action:@selector(reinstall:) in:v];
-    y += 32;
-    [self label:[NSString stringWithFormat:@"Installed in %@. Saves are in hdd0/ there.", short_path(g_root)] at:NSMakeRect(M, y, W - 2 * M, 30)
-           size:11 weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
-    y += 18;
+    [self writeOptions];
     [self updatePlayStatus];
     return y;
+}
+- (void)writeOptions {
+    [_fpsPop selectItemAtIndex:[g_set[@"fps60"] boolValue] ? 0 : 1];
+    NSString* cur = g_set[@"size"];
+    NSUInteger si = [kSizes indexOfObject:cur];
+    [_sizePop selectItemAtIndex:si != NSNotFound ? (NSInteger)si : _sizePop.numberOfItems - 1];
+    NSUInteger ri = [kResScales indexOfObject:g_set[@"res"]];
+    [_resPop selectItemAtIndex:ri == NSNotFound ? 0 : (NSInteger)ri];
+    NSUInteger ii = [kInputModes indexOfObject:g_set[@"input"]];
+    [_inputPop selectItemAtIndex:ii == NSNotFound ? 0 : (NSInteger)ii];
+    [self updateHints];
+}
+- (void)readOptions {
+    if (!_fpsPop) return;
+    g_set[@"fps60"] = @(_fpsPop.indexOfSelectedItem == 0);
+    NSInteger si = _sizePop.indexOfSelectedItem;
+    if (si >= 0 && si < (NSInteger)kSizes.count) g_set[@"size"] = kSizes[si];   // else: the size set by hand stays
+    g_set[@"res"] = kResScales[MAX(0, MIN((NSInteger)kResScales.count - 1, _resPop.indexOfSelectedItem))];
+    g_set[@"input"] = kInputModes[MAX(0, MIN((NSInteger)kInputModes.count - 1, _inputPop.indexOfSelectedItem))];
+    g_set[@"movies"] = @(_moviesCheck.state == NSControlStateValueOn);
+    g_set[@"log"] = @(_logCheck.state == NSControlStateValueOn);
+    g_set[@"name"] = _nameField.stringValue ?: @"";
+    g_set[@"extra"] = _extraField.stringValue ?: @"";
+}
+- (IBAction)optChanged:(id)s { [self readOptions]; save_settings(); [self updateHints]; [self updatePlayStatus]; }
+- (void)updateHints {
+    long hz = NSScreen.mainScreen.maximumFramesPerSecond;
+    if (_fpsPop.indexOfSelectedItem == 1)
+        _fpsHint.stringValue = @"The game's own frame rate: lighter on the Mac (2 Edge workers instead of 6).";
+    else
+        _fpsHint.stringValue = [NSString stringWithFormat:@"Twice the original: the frame-rate unlock. It keeps about 8 cores busy; an M2 Pro "
+                                @"holds 60 through the Undead Asylum.%@", hz && hz % 60 ? [NSString stringWithFormat:@" May look uneven on your %ld Hz screen.", hz] : @""];
+    static NSString* const px[] = {@"1280 x 720", @"1920 x 1080", @"2560 x 1440", @"3840 x 2160"};
+    NSInteger r = MAX(0, MIN(3, _resPop.indexOfSelectedItem));
+    _resHint.stringValue = r == 0 ? @"The game's own resolution: the lightest on the GPU."
+                                  : [NSString stringWithFormat:@"Drawn at %@, then scaled to the window. Costs GPU time.", px[r]];
+}
+- (void)updatePlayStatus {
+    _playButton.enabled = _game == nil;
+    _playButton.title = _game ? @"Playing..." : @"PLAY";
+    _updateButton.enabled = _game == nil && !_checking;
+    if (_playStatus) _playStatus.stringValue = _game ? @"Dark Souls is running in its own window." : @"";
+    if (!_launcherStatus) return;
+    NSString* s;
+    if (_game) s = @"Playing. Dark Souls is running in its own window.";
+    else if (_checking) s = @"Asking GitHub for a newer version...";
+    else {
+        NSMutableArray* parts = [NSMutableArray arrayWithObject:sysctl_string("machdep.cpu.brand_string")];
+        [parts addObject:installed() ? @"ready to play" : @"not ready: the build or the game files are missing (Reinstall)"];
+        if (port_version().length) [parts addObject:port_version()];
+        if ([g_set[@"movies"] boolValue] && !have_ffmpeg()) [parts addObject:@"no FFmpeg: movies are skipped"];
+        s = [parts componentsJoinedByString:@"  ·  "];
+    }
+    _launcherStatus.stringValue = s;
 }
 
 // ---- choosing the image and the key ----
@@ -946,6 +1524,7 @@ static const CGFloat W = 600, M = 20;
     }];
 }
 - (void)controlTextDidChange:(NSNotification*)n {
+    if (n.object == _nameField || n.object == _extraField) { [self readOptions]; save_settings(); return; }
     if (n.object != _keyField) return;
     _keyHex = hex_key_from_text(_keyField.stringValue);
     _keySource = nil;
@@ -1202,6 +1781,7 @@ static const CGFloat W = 600, M = 20;
 - (void)stopped {
     _waitKind = nil; _waitTimedOut = NO;
     [self endRun];
+    if (installed()) { _state = StInstalled; [self rebuild]; return; }   // an update stopped: the game still plays
     _notice = @"The install was stopped. Click Continue Install and it picks up where it stopped.";
     _state = StNotInstalled;
     [self rebuild];
@@ -1229,12 +1809,12 @@ static const CGFloat W = 600, M = 20;
         return;
     }
     if (!have_sources()) { [self cloneThen:^{ [self advance]; }]; return; }
-    if (_update && g_managed && exists(at(@".git"))) {
-        _update = NO;
+    if (((_update && g_managed) || _pullFirst) && exists(at(@".git"))) {
+        _update = NO; _pullFirst = NO;
         [self gitPullThen:^{ [self advance]; }];
         return;
     }
-    _update = NO;
+    _update = NO; _pullFirst = NO;
     [self runInstallScript];
 }
 
@@ -1398,6 +1978,20 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     }];
 }
 - (void)gitPullThen:(void (^)(void))next {
+    // checked again right before pulling (off the main thread: the toolkit check takes a while): the answer to the
+    // question may have come much later
+    if (!self.rechecked) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary* again = update_check(NO);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (again[@"error"]) { [self fail:again[@"error"] step:@"source"]; return; }
+                self.rechecked = YES;
+                [self gitPullThen:next];
+            });
+        });
+        return;
+    }
+    self.rechecked = NO;
     _plan = [NSMutableArray arrayWithObject:@"source"];
     [self parse:@"==> source"];
     [self run:which(@"git") ?: @"/usr/bin/git" args:@[@"-C", g_root, @"pull", @"--ff-only"] cwd:g_root env:nil done:^(int code) {
@@ -1483,30 +2077,39 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
 }
 
 // ---- playing ----
-- (IBAction)optFps:(NSButton*)b { g_set[@"fps60"] = @(b.state == NSControlStateValueOn); save_settings(); }
-- (IBAction)optMovies:(NSButton*)b { g_set[@"movies"] = @(b.state == NSControlStateValueOn); save_settings(); }
-- (IBAction)optSize:(NSPopUpButton*)p {
-    g_set[@"size"] = [p.titleOfSelectedItem stringByReplacingOccurrencesOfString:@" x " withString:@"x"];
-    save_settings();
+- (void)message:(NSString*)text info:(NSString*)info {
+    NSAlert* a = [NSAlert new];
+    a.messageText = text;
+    a.informativeText = info ?: @"";
+    [a runModal];
 }
-- (void)updatePlayStatus {
-    _playButton.enabled = _game == nil;
-    _playButton.title = _game ? @"Playing..." : @"PLAY";
-    _playStatus.stringValue = _game ? @"Dark Souls is running in its own window." :
-        @"The game opens in its own window. Play with a controller, or with the keyboard and mouse.";
+// Checks before a start; NO = a message was shown.
+- (BOOL)canPlay {
+    if (!installed()) {
+        [self message:@"Dark Souls is not fully installed here." info:@"The build (port/build_mac) or the game files (game/) are missing. "
+                                                                    @"Click Reinstall / Update to run the install again."];
+        return NO;
+    }
+    NSString* why = name_problem(g_set[@"name"]);
+    if (why) { [self message:why info:@"Change it in the Name box."]; return NO; }
+    NSString* bad = nil;
+    if (!parse_extra(g_set[@"extra"], [NSMutableArray array], &bad)) {
+        [self message:@"Extra settings are NAME=value pairs separated by spaces; this one is not:" info:bad];
+        return NO;
+    }
+    return YES;
 }
 - (IBAction)play:(id)s {
     if (_game) return;
-    NSMutableDictionary* e = [NSProcessInfo.processInfo.environment mutableCopy];
-    e[@"PATH"] = tool_path();
-    e[@"DSR_60FPS"] = [g_set[@"fps60"] boolValue] ? @"1" : @"0";
-    e[@"DSR_SIZE"] = g_set[@"size"];
-    if (![g_set[@"movies"] boolValue]) e[@"DSR_MOVIES"] = @"0";
+    [_window makeFirstResponder:nil];
+    [self readOptions];
+    save_settings();
+    if (![self canPlay]) return;
     NSTask* t = [NSTask new];
     t.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
     t.arguments = @[at(@"mac/play.sh")];
     t.currentDirectoryURL = [NSURL fileURLWithPath:g_root];
-    t.environment = e;
+    t.environment = play_env(YES);
     t.standardInput = NSFileHandle.fileHandleWithNullDevice;
     NSString* out = at(@"logs/launcher_play.txt");
     [fm() createDirectoryAtPath:at(@"logs") withIntermediateDirectories:YES attributes:nil error:nil];
@@ -1515,18 +2118,7 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     t.standardError = t.standardOutput;
     t.terminationHandler = ^(NSTask* done) {
         int code = done.terminationReason == NSTaskTerminationReasonExit ? done.terminationStatus : 128 + done.terminationStatus;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            self.game = nil;
-            [self updatePlayStatus];
-            if (code != 0 && code != 143 && code != 130) {
-                NSAlert* a = [NSAlert new];
-                a.messageText = [NSString stringWithFormat:@"Dark Souls stopped with an error (code %d).", code];
-                a.informativeText = @"The game's log is in logs/last_run_err.txt in the game folder.";
-                [a addButtonWithTitle:@"Show log"];
-                [a addButtonWithTitle:@"OK"];
-                if ([a runModal] == NSAlertFirstButtonReturn) [self showGameLog:nil];
-            }
-        });
+        dispatch_async(dispatch_get_main_queue(), ^{ [self gameDone:code]; });
     };
     NSError* err = nil;
     if (![t launchAndReturnError:&err]) {
@@ -1537,11 +2129,243 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     _game = t;
     [self updatePlayStatus];
 }
+- (void)gameDone:(int)code {
+    _game = nil;
+    [self updatePlayStatus];
+    [_window makeKeyAndOrderFront:nil];
+    [NSApp activateIgnoringOtherApps:YES];
+    if (code == 0 || code == 143 || code == 130) return;
+    NSAlert* a = [NSAlert new];
+    a.alertStyle = NSAlertStyleWarning;
+    a.messageText = [NSString stringWithFormat:@"Dark Souls stopped with an error (code %d).", code];
+    a.informativeText = @"The game's log is logs/last_run_err.txt in the game folder. Make a report? It packs the logs and this Mac's "
+                        @"model into a zip you can attach to a bug report.";
+    [a addButtonWithTitle:@"Make a report"];
+    [a addButtonWithTitle:@"Show log"];
+    [a addButtonWithTitle:@"Not now"];
+    NSModalResponse r = [a runModal];
+    if (r == NSAlertFirstButtonReturn) [self reportProblem:nil];
+    else if (r == NSAlertSecondButtonReturn) [self showGameLog:nil];
+}
 - (IBAction)openFolder:(id)s { [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:g_root]]; }
 - (IBAction)showGameLog:(id)s {
-    NSString* l = at(@"logs/last_run_err.txt");
+    NSString* l = [game_log_dir() stringByAppendingPathComponent:@"last_run_err.txt"];
     if (exists(l)) [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:l]];
     else if (exists(log_path())) [self showInstallLog:nil];
+}
+
+// ---- Report a problem ----
+- (IBAction)reportProblem:(id)s {
+    NSString* why = nil, *zip = make_report(&why);
+    if (!zip) { [self message:@"Report a problem" info:why]; return; }
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zip]]];
+    [self message:@"The report is ready."
+             info:[NSString stringWithFormat:@"%@ is shown in Finder (in the logs folder). It holds the first and last lines of the "
+                   @"game's and the install's logs and this Mac's model and macOS version; your user name and home folder are taken "
+                   @"out. Attach it to your bug report.", zip.lastPathComponent]];
+}
+
+// ---- Folders ----
+- (IBAction)foldersMenu:(NSButton*)sender {
+    NSMenu* m = [NSMenu new];
+    NSArray* items = @[@[@"Game folder", g_root],
+                       @[@"Saves (gamedata/.../savedata)", saves_dir()],
+                       @[@"Game data and its cache (hdd0)", env("PS3_HDD0_ROOT") ?: at(@"hdd0")],
+                       @[@"Logs", game_log_dir()],
+                       @[@"-", @""],
+                       @[@"Game log of the last run", [game_log_dir() stringByAppendingPathComponent:@"last_run_err.txt"]],
+                       @[@"Install log", log_path()]];
+    for (NSArray* it in items) {
+        if ([it[0] isEqual:@"-"]) { [m addItem:NSMenuItem.separatorItem]; continue; }
+        NSMenuItem* mi = [m addItemWithTitle:it[0] action:@selector(openPath:) keyEquivalent:@""];
+        mi.target = self;
+        mi.representedObject = it[1];
+        mi.toolTip = short_path(it[1]);
+    }
+    [m popUpMenuPositioningItem:nil atLocation:NSMakePoint(0, sender.bounds.size.height + 4) inView:sender];
+}
+- (void)openPath:(NSMenuItem*)item {
+    NSString* p = item.representedObject;
+    if (!exists(p)) { [self message:@"There is nothing there yet:" info:short_path(p)]; return; }
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:p]];
+}
+
+// ---- Check for updates ----
+- (IBAction)checkForUpdates:(id)s {
+    if (_checking || _game) return;
+    _checking = YES;
+    [self updatePlayStatus];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSDictionary* r = update_check(YES);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.checking = NO;
+            [self updatePlayStatus];
+            [self updateChecked:r];
+        });
+    });
+}
+- (void)updateChecked:(NSDictionary*)r {
+    int behind = [r[@"behind"] intValue];
+    NSAlert* a = [NSAlert new];
+    if (r[@"error"]) {
+        a.messageText = behind > 0 ? [NSString stringWithFormat:@"%d newer change%s on GitHub", behind, behind == 1 ? "" : "s"]
+                                   : @"Check for updates";
+        a.informativeText = r[@"error"];
+        [a runModal];
+        return;
+    }
+    if (behind <= 0) {
+        [self message:@"You have the newest version." info:[NSString stringWithFormat:@"This checkout is up to date with %@.", r[@"upstream"]]];
+        return;
+    }
+    a.messageText = [NSString stringWithFormat:@"%d newer change%s on GitHub (%@)", behind, behind == 1 ? "" : "s", r[@"upstream"]];
+    a.informativeText = [NSString stringWithFormat:@"%@%@\nUpdate now? The app gets them (git pull --ff-only) and runs mac/install.sh, "
+                         @"which rebuilds what changed (a few minutes, or longer when the game's code changed). Your saves are kept.",
+                         r[@"log"] ?: @"", behind > 12 ? @"\n..." : @""];
+    [a addButtonWithTitle:@"Update"];
+    [a addButtonWithTitle:@"Not now"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    _pullFirst = YES;
+    [self beginRun];
+    [self advance];
+}
+
+// ---- the Controls window ----
+enum { K_SLOT = 1000 };   // a slot button's tag: K_SLOT + action * 2 + 0/1
+- (NSButton*)slotButton:(int)slot { return [_keysPanel.contentView viewWithTag:K_SLOT + slot]; }
+- (void)keysRefresh {
+    for (int a = 0; a < N_ACTIONS; a++)
+        for (int k = 0; k < 2; k++) {
+            int slot = a * 2 + k;
+            [self slotButton:slot].title = slot == _listen ? @"press a key..." : key_label(g_keys[a][k]);
+        }
+}
+- (void)keysSay:(NSString*)t { _keysStatus.stringValue = t; }
+- (void)bind:(NSString*)name {
+    int a = _listen / 2, k = _listen % 2;
+    _listen = -1;
+    NSMutableArray<NSString*>* moved = [NSMutableArray array];
+    for (int b = 0; b < N_ACTIONS; b++)
+        for (int j = 0; j < 2; j++)
+            if ([g_keys[b][j] isEqualToString:name] && !(b == a && j == k)) {
+                g_keys[b][j] = @"";
+                if (!g_keys[b][0].length) { g_keys[b][0] = g_keys[b][1]; g_keys[b][1] = @""; }
+                if (b != a) [moved addObject:@(ACTIONS[b].label)];
+            }
+    g_keys[a][k] = name;
+    if (!g_keys[a][0].length) { g_keys[a][0] = g_keys[a][1]; g_keys[a][1] = @""; }
+    save_keys();
+    [self keysRefresh];
+    [self keysSay:moved.count ? [NSString stringWithFormat:@"%@ is now %s (taken off %@).", key_label(name), ACTIONS[a].label,
+                                 [moved componentsJoinedByString:@", "]]
+                              : [NSString stringWithFormat:@"%@ is now %s.", key_label(name), ACTIONS[a].label]];
+}
+- (void)slotClicked:(NSButton*)b {
+    _listen = (int)b.tag - K_SLOT;
+    [self keysRefresh];
+    [self keysSay:[NSString stringWithFormat:@"Press the key or mouse button for %s (Esc cancels).", ACTIONS[_listen / 2].label]];
+}
+- (void)keysReset:(id)sender {
+    _listen = -1;
+    default_keys();
+    save_keys();
+    [self keysRefresh];
+    [self keysSay:@"Back to the default keys (mac/input.toml's)."];
+}
+- (void)keysDone:(id)sender { [_keysPanel close]; }
+// Keys and mouse buttons while the Controls window is up: nil = the event was used here.
+- (NSEvent*)keysEvent:(NSEvent*)e {
+    if (e.window != _keysPanel) return e;
+    BOOL mouse = e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeOtherMouseDown;
+    if (_listen < 0) {
+        if (e.type == NSEventTypeRightMouseDown) {   // right-click a slot: clear it
+            NSView* cv = _keysPanel.contentView;
+            NSView* hit = [cv hitTest:[cv.superview convertPoint:e.locationInWindow fromView:nil]];
+            if ([hit isKindOfClass:NSButton.class] && hit.tag >= K_SLOT) {
+                int slot = (int)hit.tag - K_SLOT, a = slot / 2;
+                g_keys[a][slot % 2] = @"";
+                if (!g_keys[a][0].length) { g_keys[a][0] = g_keys[a][1]; g_keys[a][1] = @""; }
+                save_keys();
+                [self keysRefresh];
+                [self keysSay:[NSString stringWithFormat:@"%s%@", ACTIONS[a].label, g_keys[a][0].length ? @": one key less." : @" has no key now."]];
+                return nil;
+            }
+        }
+        return e;
+    }
+    NSString* name = nil;
+    if (mouse) {
+        static NSString* const btn[] = {@"LMB", @"RMB", @"MMB", @"MB4", @"MB5"};
+        if (e.buttonNumber >= 0 && e.buttonNumber < 5) name = btn[e.buttonNumber];
+    } else if (e.type == NSEventTypeKeyDown) {
+        if (e.keyCode == 0x35) { _listen = -1; [self keysRefresh]; [self keysSay:@"Cancelled."]; return nil; }
+        name = key_name_of_code(e.keyCode);
+    } else if (e.type == NSEventTypeFlagsChanged) {
+        NSEventModifierFlags f = e.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption);
+        if (!f) return nil;                          // a modifier going up
+        name = key_name_of_code(e.keyCode);
+        if (!name) return e;                         // Command, Caps Lock, fn
+    }
+    if (!name) { [self keysSay:@"That key cannot be used (Esc and Command free the mouse in the game). Pick another one."]; return nil; }
+    [self bind:name];
+    return nil;
+}
+- (void)buildKeysPanel {
+    const CGFloat LW = 186, SW = 104, CW = LW + 2 * SW, RH = 30, TOP = 58, P = 16;
+    const int ROWS = (N_ACTIONS + 1) / 2;
+    const CGFloat cw = P + 2 * CW + 24 + P;
+    NSView* v = [[Flipped alloc] initWithFrame:NSMakeRect(0, 0, cw, 100)];
+    [self label:@"Click a slot, then press the key or mouse button for it. Right-click a slot to clear it. Two keys per action; a key goes "
+                @"to one action only. Fixed: Esc and Command free the mouse; the scroll wheel switches spells and items. A DualSense, "
+                @"DualShock 4 or Xbox controller always works too."
+             at:NSMakeRect(P, 12, cw - 2 * P, TOP - 18) size:11 weight:NSFontWeightRegular color:nil in:v];
+    for (int a = 0; a < N_ACTIONS; a++) {
+        int col = a / ROWS, row = a % ROWS;
+        CGFloat x = P + col * (CW + 24), y = TOP + row * RH;
+        [self label:@(ACTIONS[a].label) at:NSMakeRect(x, y + 5, LW - 6, 18) size:13 weight:NSFontWeightRegular color:nil in:v];
+        for (int k = 0; k < 2; k++) {
+            NSButton* b = [self button:@"" at:NSMakeRect(x + LW + k * SW, y, SW - 2, 28) action:@selector(slotClicked:) in:v];
+            b.tag = K_SLOT + a * 2 + k;
+            b.font = [NSFont systemFontOfSize:11];
+        }
+    }
+    CGFloat y = TOP + ROWS * RH + 8;
+    _keysStatus = [self label:@"" at:NSMakeRect(P, y, cw - 2 * P, 32) size:12 weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
+    y += 38;
+    [self button:@"Reset to defaults" at:NSMakeRect(P - 6, y, 160, 30) action:@selector(keysReset:) in:v];
+    NSButton* done = [self button:@"Done" at:NSMakeRect(cw - P + 6 - 100, y, 100, 30) action:@selector(keysDone:) in:v];
+    done.keyEquivalent = @"\r";
+    y += 30 + 14;
+    v.frame = NSMakeRect(0, 0, cw, y);
+    _keysPanel = [[NSPanel alloc] initWithContentRect:v.frame styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable
+                                              backing:NSBackingStoreBuffered defer:NO];
+    _keysPanel.title = @"Controls - keyboard and mouse";
+    _keysPanel.contentView = v;
+    _keysPanel.releasedWhenClosed = NO;
+    _keysPanel.delegate = self;
+    _listen = -1;
+    [self keysRefresh];
+    [self keysSay:@"The game reads these keys from cache/launcher_input.toml, written when you press PLAY."];
+}
+- (IBAction)showControls:(id)sender {
+    if (_keysPanel.visible) { [_keysPanel makeKeyAndOrderFront:nil]; return; }
+    [self buildKeysPanel];
+    NSRect f = _window.frame;
+    [_keysPanel setFrameTopLeftPoint:NSMakePoint(f.origin.x + 20, NSMaxY(f) - 20)];
+    __weak App* me = self;
+    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskFlagsChanged | NSEventMaskLeftMouseDown |
+                                                                NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown
+                                                        handler:^NSEvent*(NSEvent* e) { return [me keysEvent:e]; }];
+    [_keysPanel makeKeyAndOrderFront:nil];
+}
+- (void)windowWillClose:(NSNotification*)n {
+    if (n.object == _keysPanel) {
+        if (_keyMonitor) { [NSEvent removeMonitor:_keyMonitor]; _keyMonitor = nil; }
+        _listen = -1;
+    } else if (n.object == _window && _state == StInstalled) {
+        [self readOptions];
+        save_settings();
+    }
 }
 - (IBAction)reinstall:(id)s {
     NSAlert* a = [NSAlert new];
@@ -1574,6 +2398,12 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     [file addItemWithTitle:@"Choose Disc Image..." action:@selector(chooseImage:) keyEquivalent:@"o"].target = self;
     [file addItemWithTitle:@"Open Game Folder" action:@selector(openFolder:) keyEquivalent:@""].target = self;
     [file addItemWithTitle:@"Show Install Log" action:@selector(showInstallLog:) keyEquivalent:@"l"].target = self;
+    [file addItem:NSMenuItem.separatorItem];
+    [file addItemWithTitle:@"Controls..." action:@selector(showControls:) keyEquivalent:@"k"].target = self;
+    [file addItemWithTitle:@"Check for Updates..." action:@selector(checkForUpdates:) keyEquivalent:@""].target = self;
+    [file addItemWithTitle:@"Report a Problem..." action:@selector(reportProblem:) keyEquivalent:@""].target = self;
+    [file addItemWithTitle:@"Reinstall / Update..." action:@selector(reinstall:) keyEquivalent:@""].target = self;
+    [file addItem:NSMenuItem.separatorItem];
     [file addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
     fileItem.submenu = file;
     NSMenuItem* e = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""];
@@ -1589,10 +2419,12 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     if (item.action == @selector(chooseImage:)) return _state == StNotInstalled;
     if (item.action == @selector(openFolder:)) return exists(g_root);
     if (item.action == @selector(showInstallLog:)) return exists(log_path());
+    if (item.action == @selector(showControls:) || item.action == @selector(reinstall:) || item.action == @selector(checkForUpdates:))
+        return _state == StInstalled && !_game && !_checking;
     return YES;
 }
-- (void)snapshot:(NSString*)path {
-    NSView* v = _window.contentView;
+- (void)snapshot:(NSString*)path { [self snapshotView:_window.contentView to:path]; }
+- (void)snapshotView:(NSView*)v to:(NSString*)path {
     [v layoutSubtreeIfNeeded];
     [v displayIfNeeded];
     NSBitmapImageRep* rep = [v bitmapImageRepForCachingDisplayInRect:v.bounds];
@@ -1640,7 +2472,13 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     _stepIdx = -1;
     _state = installed() ? StInstalled : StNotInstalled;
     NSArray<NSString*>* args = NSProcessInfo.processInfo.arguments;
-    NSUInteger si = [args indexOfObject:@"--snapshot"], ss = [args indexOfObject:@"--state"], sm = [args indexOfObject:@"--image"];
+    NSUInteger si = [args indexOfObject:@"--snapshot"], ss = [args indexOfObject:@"--state"], sm = [args indexOfObject:@"--image"],
+               sk = [args indexOfObject:@"--snapshot-controls"];
+    if (sk != NSNotFound && sk + 1 < args.count) {   // test: the Controls window
+        [self buildKeysPanel];
+        [self snapshotView:_keysPanel.contentView to:args[sk + 1]];
+        exit(0);
+    }
     if (sm != NSNotFound && sm + 1 < args.count) { _image = nil; _keyHex = nil; _keySource = nil; [self takeFile:args[sm + 1]]; }
     if (si != NSNotFound && si + 1 < args.count) {
         if (ss != NSNotFound && ss + 1 < args.count) [self fakeState:args[ss + 1]];
@@ -1676,7 +2514,8 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     [self killTask];
     return NSTerminateNow;
 }
-- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)a { return _state != StInstalling; }
+// While the game runs the app stays (windowless) to show the window again, or the crash report, when it ends.
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)a { return _state != StInstalling && _game == nil; }
 - (BOOL)applicationSupportsSecureRestorableState:(NSApplication*)a { return YES; }
 @end
 
@@ -1693,6 +2532,23 @@ static int print_status(void) {
     return 0;
 }
 
+// --print-play-env: what PLAY would run, with the variables it sets or clears for mac/play.sh (it also writes the
+// key map, as PLAY does). Nothing is started.
+static int print_play_env(void) {
+    NSDictionary* base = NSProcessInfo.processInfo.environment;
+    NSDictionary* e = play_env(YES);
+    printf("cwd: %s\ncommand: /bin/sh %s\n", g_root.UTF8String, at(@"mac/play.sh").UTF8String);
+    for (NSString* k in [e.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        if (![k isEqual:@"PATH"] && ![base[k] isEqual:e[k]]) printf("set   %s=%s\n", k.UTF8String, [e[k] UTF8String]);
+    for (NSString* k in [base.allKeys sortedArrayUsingSelector:@selector(compare:)])
+        if (!e[k]) printf("unset %s\n", k.UTF8String);
+    NSString* bad = nil, *why = name_problem(g_set[@"name"]);
+    if (!parse_extra(g_set[@"extra"], [NSMutableArray array], &bad)) printf("blocked: extra setting \"%s\" is not NAME=value\n", bad.UTF8String);
+    if (why) printf("blocked: %s\n", why.UTF8String);
+    if (!installed()) printf("blocked: not installed\n");
+    return 0;
+}
+
 int main(int argc, const char** argv) {
     @autoreleasepool {
         for (int i = 1; i + 1 < argc; i++)
@@ -1703,6 +2559,20 @@ int main(int argc, const char** argv) {
             if (!strcmp(argv[i], "--status")) return print_status();
             if (!strcmp(argv[i], "--disc-status") && i + 1 < argc) {   // test: what the app reads from an image
                 printf("%s\n", disc_status(@(argv[i + 1])).UTF8String);
+                return 0;
+            }
+            if (!strcmp(argv[i], "--print-play-env")) return print_play_env();
+            if (!strcmp(argv[i], "--report-only")) {   // test: makes the report zip and prints its path
+                NSString* why = nil, *zip = make_report(&why);
+                if (!zip) { fprintf(stderr, "%s\n", why.UTF8String); return 1; }
+                printf("%s\n", zip.UTF8String);
+                return 0;
+            }
+            if (!strcmp(argv[i], "--check-updates")) {   // test: what Check for updates finds (--no-fetch: without git fetch)
+                BOOL fetch = !(i + 1 < argc && !strcmp(argv[i + 1], "--no-fetch"));
+                NSDictionary* r = update_check(fetch);
+                printf("upstream: %s\nbehind: %d\nahead: %d\n", [r[@"upstream"] ?: @"-" UTF8String], [r[@"behind"] intValue], [r[@"ahead"] intValue]);
+                printf("offer: %s\n", r[@"error"] ? [r[@"error"] UTF8String] : [r[@"behind"] intValue] > 0 ? "git pull --ff-only, then mac/install.sh" : "none (up to date)");
                 return 0;
             }
             if (!strcmp(argv[i], "--key-of") && i + 1 < argc) {   // test: the key the app would use for an image

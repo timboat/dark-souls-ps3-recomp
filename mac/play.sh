@@ -7,6 +7,15 @@
 #
 # Settings (environment):
 #   DSR_SIZE=<w>x<h>    window size (default 1280x720)
+#   DSR_RES_SCALE=1|1.25|1.5|2|3|4
+#                       internal resolution: the game's 1280x720 render targets drawn at this scale (1.5 = 1920x1080,
+#                       2 = 2560x1440, 3 = 3840x2160) before the picture is scaled to the window. Default 1 (the
+#                       original). Exported to the runtime as LD_RES_SCALE; costs GPU time
+#   PS3_WINDOW_MODE=windowed|fullscreen|borderless
+#                       how the window opens (DarkSoulsRecomp_window's own setting; Cmd+F toggles fullscreen)
+#   DSR_NAME=<name>     the character name the on-screen keyboard answers (default Chosen)
+#   PS3_VERBOSE=1       the runtime's detailed log in last_run_err.txt (slower; default 0)
+#   PS3_INPUT_MODE=both|controller|keyboard   what drives the game (default both)
 #   DSR_DEV_FLASH=<dir> a PS3 dev_flash tree for firmware files the game loads (FMOD's MP3 codec:
 #                       sys/external/flashMP3.pic). Default: dev_flash/ in this folder if it exists.
 #                       Without it the game still runs; its FMOD BGM thread hits a null call
@@ -31,6 +40,9 @@ EBOOT="$D/game/PS3_GAME/USRDIR/EBOOT.elf"
 [ -f "$EBOOT" ] || die "no game/PS3_GAME/USRDIR/EBOOT.elf: run mac/setup.sh"
 SIZE=${DSR_SIZE:-1280x720}
 case "$SIZE" in *[0-9]x[0-9]*) ;; *) die "DSR_SIZE=$SIZE: use <width>x<height>, e.g. 1920x1080" ;; esac
+RES_SCALE=${DSR_RES_SCALE:-${LD_RES_SCALE:-1}}
+case "$RES_SCALE" in 1|1.0|1.25|1.5|2|2.0|3|3.0|4|4.0) ;; *) die "DSR_RES_SCALE=$RES_SCALE: use 1, 1.25, 1.5, 2, 3 or 4" ;; esac
+export LD_RES_SCALE="$RES_SCALE"
 
 LOGS=${DSR_LOG_DIR:-$D/logs}
 export PS3_TITLE="Unhollowed - Dark Souls native port"

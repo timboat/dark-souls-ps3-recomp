@@ -37,12 +37,31 @@ You only do this once.
   On that clone, Reinstall / Update runs `git pull --ff-only` first.
 - **Your files are never deleted.** The app replaces its own clone folder only when an earlier clone did not finish, meaning the folder holds none of `game/`, `hdd0/`, `port/` or `gamedata/`. That replacement is a rename followed by a delete in the background. If that folder is missing some of its files but holds your game files or saves, the install stops and says what to do. A folder named with `UNHOLLOWED_ROOT` is never cloned into or deleted.
 - **Free disk space** is the "Avail" figure `df` shows (purgeable space not counted), the same figure `mac/install.sh` checks.
-- **Installed:** PLAY runs `mac/play.sh` with these options:
-  - 60 fps: `DSR_60FPS`
-  - Movies: `DSR_MOVIES=0` when they are off
-  - Window size: `DSR_SIZE`
+- **Installed:** the window becomes the launcher, laid out like the Demon's Souls port's. At the top is a banner drawn from your own `game/PS3_GAME/PIC1.PNG` and `ICON0.PNG` (nothing from the game ships with the app). Below it are the play options, which PLAY passes to `mac/play.sh`:
 
-  The app writes play.sh's output to `logs/launcher_play.txt`. The game's own log is `logs/last_run_err.txt`.
+  | Option | Choices | Environment |
+  | --- | --- | --- |
+  | Frame rate | 60 fps, 30 fps | `DSR_60FPS=1` / `0` |
+  | Window | 1280 x 720, 1600 x 900, 1920 x 1080, 2560 x 1440 | `DSR_SIZE=<w>x<h>`, `PS3_WINDOW_MODE=windowed` |
+  | | Fullscreen | `PS3_WINDOW_MODE=fullscreen` (Cmd+F in the game switches it) |
+  | Resolution (internal) | 1x 1280 x 720, 1.5x 1920 x 1080, 2x 2560 x 1440, 3x 3840 x 2160 | `DSR_RES_SCALE=1` / `1.5` / `2` / `3` (play.sh exports it as `LD_RES_SCALE`) |
+  | Play movies | on, off | off: `DSR_MOVIES=0`; on leaves play.sh's default (on when FFmpeg is found) |
+  | Detailed log (slower) | on, off | `PS3_VERBOSE=1` / `0` |
+  | Input | controller + keyboard and mouse, controller only, keyboard and mouse only | `PS3_INPUT_MODE=both` / `controller` / `keyboard` |
+  | Name | the name a new character gets (letters, digits, spaces, up to 16) | `DSR_NAME` (`OSK_TEXT` is cleared so the name counts) |
+  | Extra settings | `NAME=value` pairs separated by spaces | set as given, last, so they win |
+
+  Every one of these is set or cleared on each Play, so a variable left over in your session does not change what the window shows.
+
+  The buttons under PLAY:
+  - **Check for updates.** In a git checkout with no edited files, the app runs `git fetch` for the branch's upstream and shows the new commits. If you agree, it runs `git pull --ff-only` and then `mac/install.sh` in the install view, with its progress bar. With edited files, local commits or no upstream, it tells you what to do instead and changes nothing.
+  - **Report a problem.** Makes `logs/report_<date>.zip` and shows it in Finder. The zip holds the first and last 400 lines of `logs/last_run_err.txt`, `logs/last_run_out.txt`, `logs/launcher_play.txt` and the install log, plus this Mac's model, chip, memory, screen and macOS version, the version and the settings. The disc key is left out, and your user name and home folder are replaced everywhere.
+  - **Controls...** Opens the key rebinding window. Every action has two slots: click a slot, then press a key or mouse button for it. Right-click a slot to clear it, and Reset to defaults to go back to `mac/input.toml`'s keys. The keys are saved in settings.plist. Before every Play they are written to `cache/launcher_input.toml` (the format of `mac/input.toml`, with its `[mouse]` section copied as it is), which the game reads through `PS3_INPUT_MAP`.
+  - **Folders.** Opens the game folder, the saves (`gamedata/dev_hdd0/home/00000001/savedata`), `hdd0/`, the logs folder, the last game log or the install log.
+
+  The status line shows the Mac's chip, whether the game is ready, and the version (the branch and commit in a git checkout). **Reinstall / Update...** sits next to it and in the File menu.
+
+  The app writes play.sh's output to `logs/launcher_play.txt`. The game's own log is `logs/last_run_err.txt`. If the game stops with an error, the app offers to make a report.
 
 The app keeps its settings in `~/Library/Application Support/Unhollowed/settings.plist`: the options, the last disc image and its key.
 
@@ -52,6 +71,10 @@ The app keeps its settings in `~/Library/Application Support/Unhollowed/settings
 | --- | --- |
 | `Unhollowed.app/Contents/MacOS/Unhollowed --status` | Prints the sources, the install state and the prerequisites it finds. |
 | `... --snapshot <png> [--state notinstalled\|installing\|failed\|installed\|waiting] [--image <iso>]` | Draws the window into a PNG file and quits. `waiting` is the Homebrew wait after 20 minutes. |
+| `... --snapshot-controls <png>` | Draws the Controls window into a PNG file and quits. |
+| `... --print-play-env` | Prints the command PLAY would run and every variable it sets or clears, and what would block Play. It writes `cache/launcher_input.toml` as Play does, and starts nothing. |
+| `... --report-only` | Makes the Report a problem zip and prints its path. |
+| `... --check-updates [--no-fetch]` | Prints what Check for updates finds: the upstream, commits behind and ahead, and what it would offer. |
 | `... --disc-status <image>` | Prints what the app reads from an image: `decrypted`, `encrypted`, `not-ps3` or `unknown` (a `.zip`). |
 | `... --install --exit-after [--snapshot-end <png>]` | Clicks Install, then quits when the run ends: exit code 0 means installed. |
 | `UNHOLLOWED_STEPS="deps venv"` | Passes steps to the script. |
