@@ -370,6 +370,13 @@ Metal) or the 3070 PC.
         - Parking the FMOD poll set on a coherence-watch wake (os_sync_wait_on_address, 1 ms timeout): no gain
           (Kiln 55.45 vs 55.7, Izalith 54.23 vs 54.27); a yielding thread already gives its core away.
         - Don't use PPU_WWATCH_MAX=0 on a hot address: the log grew to 21 GB.
+      - Line endings in patches/darksouls-runtime.patch (2026-11-25, merging the Windows work into mac-bringup): the
+        patch regenerated on Windows has CRLF lines in its runtime/ppu/tests/boot_main.cpp and
+        runtime/syscalls/sys_event.c sections (those files are CRLF in a Windows checkout), so `git apply` of it on
+        the Mac fails on those two files. With those sections' CRLF turned into LF it applies, and gives exactly the
+        tree tools/regen_runtime_patch.sh produces from the Mac checkout. The committed patch is left as Windows
+        made it. A fresh Mac setup that applies it needs the same normalisation (or the regen script should write
+        LF for files whose toolkit blob is LF).
       Note when testing: several game instances left running share the CPU and the frame dump file (pkill the
       DarkSoulsRecomp_window processes too).
       Tried and dropped: keeping SPU registers in C locals in the lifted Edge code (a source pass: the hot code
