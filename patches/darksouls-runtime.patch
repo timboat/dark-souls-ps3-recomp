@@ -2933,10 +2933,80 @@ index f44e444c..7dcc2813 100644
  }
  #endif
 diff --git a/runtime/ppu/tests/boot_main.cpp b/runtime/ppu/tests/boot_main.cpp
-index cdc53d9e..6885877b 100644
+index cdc53d9e..e4a84ffb 100644
 --- a/runtime/ppu/tests/boot_main.cpp
 +++ b/runtime/ppu/tests/boot_main.cpp
-@@ -407,9 +407,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
+@@ -247,6 +247,61 @@ extern "C" uint32_t    g_last_hle_nid;    /* ppu_hle.cpp breadcrumb */
+ extern "C" const char* g_last_hle_name;
+ 
+ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++
++/* Crash minidump: logs\crash_<pid>.dmp (PS3_CRASH_DIR picks another folder), written for a crash the
++ * filter below reports AND for the fatal codes that can end the process before it does: a stack
++ * overflow (the faulting thread has a few KB of stack left), heap corruption (0xC0000374) and a /GS
++ * stack-buffer overrun (0xC0000409). The dump is written by a fresh thread, whose stack is whole.
++ * Unhollowed on Windows once died silently at the Undead Asylum load: no [CRASH] line, no WER event. */
++#include <dbghelp.h>
++static EXCEPTION_POINTERS* s_dump_ep;
++static DWORD s_dump_tid;
++static DWORD WINAPI crash_dump_thread(LPVOID arg)
++{
++    (void)arg;
++    typedef BOOL (WINAPI *mdw_fn)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
++                                  PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
++    const EXCEPTION_RECORD* er = s_dump_ep->ExceptionRecord;
++    HMODULE exe = GetModuleHandleA(NULL), at = NULL;
++    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                       (LPCSTR)er->ExceptionAddress, &at);
++    fprintf(stderr, "\n[CRASH] fatal 0x%08lX in tid%lu at %p (%s rva 0x%llX)\n", (unsigned long)er->ExceptionCode,
++            s_dump_tid, er->ExceptionAddress, at == exe ? "exe" : "other module",
++            (unsigned long long)((char*)er->ExceptionAddress - (char*)(at ? at : exe)));
++    fflush(stderr);
++    HMODULE dh = LoadLibraryA("dbghelp.dll");
++    const mdw_fn mdw = dh ? (mdw_fn)(void*)GetProcAddress(dh, "MiniDumpWriteDump") : NULL;
++    if (!mdw) { fprintf(stderr, "[CRASH] no dbghelp.dll: no minidump\n"); fflush(stderr); return 0; }
++    const char* dir = getenv("PS3_CRASH_DIR");
++    char path[MAX_PATH];
++    snprintf(path, sizeof path, "%s\\crash_%lu.dmp", dir && *dir ? dir : "logs", GetCurrentProcessId());
++    HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (h == INVALID_HANDLE_VALUE) { fprintf(stderr, "[CRASH] cannot create %s\n", path); fflush(stderr); return 0; }
++    MINIDUMP_EXCEPTION_INFORMATION mei;
++    mei.ThreadId = s_dump_tid; mei.ExceptionPointers = s_dump_ep; mei.ClientPointers = FALSE;
++    const BOOL ok = mdw(GetCurrentProcess(), GetCurrentProcessId(), h,
++                        (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
++                                        MiniDumpWithIndirectlyReferencedMemory), &mei, NULL, NULL);
++    CloseHandle(h);
++    fprintf(stderr, "[CRASH] minidump %s %s\n", path, ok ? "written" : "FAILED");
++    fflush(stderr);
++    return 0;
++}
++static void crash_write_dump(EXCEPTION_POINTERS* ep)
++{
++    static LONG s_once = 0;
++    if (InterlockedExchange(&s_once, 1)) return;
++    s_dump_ep = ep; s_dump_tid = GetCurrentThreadId();
++    HANDLE t = CreateThread(NULL, 256 * 1024, crash_dump_thread, NULL, 0, NULL);
++    if (t) { WaitForSingleObject(t, 20000); CloseHandle(t); }
++}
++static LONG WINAPI fatal_dump_veh(EXCEPTION_POINTERS* ep)
++{
++    const DWORD c = ep->ExceptionRecord->ExceptionCode;
++    if (c == EXCEPTION_STACK_OVERFLOW || c == 0xC0000374u || c == 0xC0000409u) crash_write_dump(ep);
++    return EXCEPTION_CONTINUE_SEARCH;
++}
++
+ static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
+ {
+     EXCEPTION_RECORD* er = ep->ExceptionRecord;
+@@ -323,6 +378,7 @@ static LONG WINAPI ydkj_crash_filter(EXCEPTION_POINTERS* ep)
+                     (unsigned long long)((char*)frames[i] - (char*)m));
+     }
+     fflush(stderr);
++    crash_write_dump(ep);
+     return EXCEPTION_EXECUTE_HANDLER;
+ }
+ #endif
+@@ -407,9 +463,20 @@ static void harness_guest_caller(uint32_t opd, uint64_t a0, uint64_t a1,
  extern "C" int  rsx_d3d12_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" void rsx_d3d12_backend_present(void);
  extern "C" int  rsx_d3d12_backend_pump_messages(void);
@@ -2960,7 +3030,7 @@ index cdc53d9e..6885877b 100644
  #elif defined(__APPLE__)
  extern "C" int  rsx_metal_backend_init(uint32_t w, uint32_t h, const char* title);
  extern "C" void rsx_metal_backend_present(void);
-@@ -625,8 +636,10 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
+@@ -625,8 +692,10 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
  
  extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
  
@@ -2971,7 +3041,7 @@ index cdc53d9e..6885877b 100644
      /* Window caption: $PS3_TITLE wins, else the TITLE field PARAM.SFO already
       * gave cellGame, else a neutral name. It used to fall back to a specific
       * other title, so every port announced itself as that game. */
-@@ -774,7 +787,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -774,7 +843,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
           * it's never posted (producer signals a condvar, never enqueues). Inject a q3
           * event periodically to test whether delivering the completion advances the
           * game's state machine to instantiate + display the (force-parsed) menu movie. */
@@ -2981,7 +3051,7 @@ index cdc53d9e..6885877b 100644
              static int s_q3=0; const char* qe=getenv("YDKJ_INJECT_Q3"); uint32_t qid=(uint32_t)strtoul(qe,0,0); if(qid==0||qid==1) qid=3;
              if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
                static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
-@@ -790,7 +804,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
+@@ -790,7 +860,8 @@ static DWORD WINAPI vblank_ticker(LPVOID)
  #else
              if (rsx_pump_messages() != 0) ps3_host_quit("window closed");
  #endif
@@ -2991,7 +3061,7 @@ index cdc53d9e..6885877b 100644
                  static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
                  s_pf += fired; s_pres++;
                  ULONGLONG t0=GetTickCount64(); rsx_present_frame(); ULONGLONG t1=GetTickCount64();
-@@ -1410,6 +1425,9 @@ static void pgo_dump_start(void)
+@@ -1410,6 +1481,9 @@ static void pgo_dump_start(void)
  
  int main(int argc, char** argv)
  {
@@ -3001,6 +3071,21 @@ index cdc53d9e..6885877b 100644
  #if defined(__linux__)
      pgo_dump_start();
  #endif
+@@ -1474,6 +1548,14 @@ int main(int argc, char** argv)
+      * buffer's offset incorrectly. */
+ #ifdef _WIN32
+     /* Reserve the full 4 GB guest space; pages commit on first touch via the VEH. */
++    AddVectoredExceptionHandler(1, fatal_dump_veh);    /* minidump for stack overflow / heap corruption */
++    if (getenv("PS3_CRASH_TEST")) {   /* TEST: a stack overflow on a host thread -> logs\crash_<pid>.dmp */
++        struct rec { static DWORD WINAPI run(LPVOID p) {
++            volatile char buf[4096]; buf[0] = (char)(uintptr_t)p; buf[4095] = buf[0];
++            return run((LPVOID)(uintptr_t)(buf[4095] + 1)) + buf[1]; } };
++        HANDLE t = CreateThread(NULL, 0, rec::run, NULL, 0, NULL);
++        if (t) WaitForSingleObject(t, INFINITE);
++    }
+     AddVectoredExceptionHandler(1, guard_report_veh);  /* diagnose 0x80000001 silent deaths */
+     AddVectoredExceptionHandler(1, vm_commit_veh);
+     /* MEM_TOP_DOWN keeps the arena above 4 GB. HLE code that tells a guest
 diff --git a/runtime/ppu/tests/test_ppu_vmx_cmp.c b/runtime/ppu/tests/test_ppu_vmx_cmp.c
 new file mode 100644
 index 00000000..3cf124f5
