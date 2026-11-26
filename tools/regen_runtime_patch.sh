@@ -30,6 +30,8 @@ if (( CHECK )); then
     # the committed patch may carry CRLF sections from a Windows checkout: compare with those made LF, without
     # the index lines (their blob ids follow the line endings)
     py=$(command -v python3); [ -x "$ROOT/.venv/bin/python" ] && py=$ROOT/.venv/bin/python
+    # Windows: python3 may be only the Microsoft Store stub, which runs nothing
+    { [ -n "$py" ] && "$py" -c '' 2>/dev/null; } || py=$(command -v python)
     "$py" "$ROOT/tools/patch_eol.py" patches/darksouls-runtime.patch "$T/b" | grep -v '^index ' > "$T/old.cmp" || true
     grep -v '^index ' "$T/new.patch" > "$T/new.cmp" || true
     if cmp -s "$T/old.cmp" "$T/new.cmp"; then echo "deps/ps3recomp matches patches/darksouls-runtime.patch"; exit 0; fi
@@ -51,6 +53,8 @@ git -C "$T/b" apply --check --whitespace=nowarn "$T/new.patch"
 # committed: a checkout on the other OS has that file with other line endings, and its section would otherwise flip
 # between CRLF and LF with every regeneration.
 py=$(command -v python3); [ -x "$ROOT/.venv/bin/python" ] && py=$ROOT/.venv/bin/python
+    # Windows: python3 may be only the Microsoft Store stub, which runs nothing
+    { [ -n "$py" ] && "$py" -c '' 2>/dev/null; } || py=$(command -v python)
 "$py" - patches/darksouls-runtime.patch "$T/new.patch" <<'PYEOF'
 import re, sys
 def split(d):

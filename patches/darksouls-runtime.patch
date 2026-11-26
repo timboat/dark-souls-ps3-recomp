@@ -2162,7 +2162,7 @@ index 675adacd..e1a9bab2 100644
  
  /* --- test hooks ---------------------------------------------------------- */
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index 1c096137..41c9fe07 100644
+index 1c096137..e7ab9979 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
 @@ -22,7 +22,7 @@
@@ -2187,7 +2187,22 @@ index 1c096137..41c9fe07 100644
  #endif
  #include <string.h>
  
-@@ -357,7 +357,7 @@ typedef struct {
+@@ -274,6 +274,14 @@ static int ld_frame_latency(void)
+ #define TEX_FMT_LINEAR     0x20
+ #define TEX_FMT_UNNORM     0x40
+ #define TEX_FMT_BASE_MASK  0x9F
++#define TEX_FMT_DEPTH16    0x92
++/* A depth texture the zeta snapshot (R32F) can stand in for: D24S8 (Demon's Souls) or D16 (Dark Souls' 2048x2048
++ * shadow map: compare-sampled, it read raw depth -- no shadows -- while only D24 was accepted). */
++static inline int ld_tex_is_depth(u32 fmt)
++{
++    const u32 b = fmt & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
++    return b == TEX_FMT_DEPTH24_D8 || b == TEX_FMT_DEPTH16;
++}
+ #define TEX_FMT_D8R8G8B8   0x9E
+ /* The base format a texture decodes as. D8R8G8B8 has A8R8G8B8's layout (the
+  * D3D12/Vulkan backends map both to B8G8R8A8), but nothing here knew it: the
+@@ -357,7 +365,7 @@ typedef struct {
      u8  tp_lod;         /* tp_state 2: log2(replacement width / guest width), see sampler_slot_tp */
      u8  rearms;         /* times refreshes was reset for new art (saturating; dumps re-arm at most 8 times) */
      u8  kbm_shown;      /* the icon set it is set up for: 0 = PS3 art, 1 = keyboard / mouse, 2 = Xbox (fix 163) */
@@ -2196,7 +2211,7 @@ index 1c096137..41c9fe07 100644
      int xbox_idx;       /* texture pack slot of its Xbox button icons (<dir>\xbox), -1 none (fix 163) */
  } texcache_t;
  typedef struct {
-@@ -2741,7 +2741,15 @@ static int ld_kick_now(void)
+@@ -2741,7 +2749,15 @@ static int ld_kick_now(void)
      }
      ld_occ_resolve();
      ld_ts_close();
@@ -2213,7 +2228,7 @@ index 1c096137..41c9fe07 100644
      ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
      ld_ecl(lists, "ecl k");   /* fix 129 */
      g.queue->lpVtbl->Signal(g.queue, g.fence, ++g.fence_value);
-@@ -5743,8 +5751,23 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+@@ -5743,8 +5759,23 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
      D3D12_TEXTURE_COPY_LOCATION s = {0}, d = {0};
      s.pResource = src; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
      d.pResource = dst; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -2239,7 +2254,82 @@ index 1c096137..41c9fe07 100644
      for (int k = 0; k < 2; k++) {
          b[k].Transition.StateBefore = b[k].Transition.StateAfter;
          b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-@@ -11881,7 +11904,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -8201,11 +8232,37 @@ static ID3D12PipelineState* get_pso(
+           if (!t.enabled) continue;
+           rsx_fp_shadow_desc_from_texture(&shadow[u], t.format, t.dimension, t.cubemap, t.mipmaps,
+                                           t.filter, t.wrap, t.control0);
++          /* LD_SHADOW_LOG=1: every distinct (format, zfunc, compare verdict, zeta match) a fragment
++           * program samples, once -- shows how a title's shadow maps reach this path (Unhollowed). */
++          { static int sl = -1;
++            if (sl < 0) { const char* e = getenv("LD_SHADOW_LOG"); sl = e && *e == '1'; }
++            if (sl) {
++                static u32 seen[96], n_seen;
++                int zi_hit = -1;
++                for (u32 zi = 0; zi < g.n_zdepths; zi++)
++                    if (g.zdepths[zi].location == t.location && g.zdepths[zi].offset == t.offset) { zi_hit = (int)zi; break; }
++                int si_hit = -1;
++                for (u32 si = 0; si < g.n_surfaces; si++)
++                    if (g.surfaces[si].location == t.location && g.surfaces[si].offset == t.offset) { si_hit = (int)si; break; }
++                const u32 sig = (t.format & 0xFFu) | ((t.wrap >> 28) << 8) | ((u32)shadow[u].enabled << 12) |
++                                ((u32)(zi_hit >= 0) << 14) | ((u32)(si_hit >= 0) << 15) | (u << 16);
++                int dup = 0;
++                for (u32 k = 0; k < n_seen; k++) dup |= seen[k] == sig;
++                if (!dup && n_seen < 96) {
++                    seen[n_seen++] = sig;
++                    fprintf(stderr, "[shadow-log] frame %u unit %u fmt 0x%02X %ux%u wrap 0x%08X (zfunc %u) ctrl0 0x%08X "
++                            "filter 0x%08X compare=%d zeta=%d%s colour-surface=%d at %u:0x%08X\n",
++                            g_ld_frames, u, t.format, t.width, t.height, t.wrap, t.wrap >> 28, t.control0, t.filter,
++                            shadow[u].enabled, zi_hit,
++                            zi_hit >= 0 ? (g.zdepths[zi_hit].had_write || g.zdepths[zi_hit].snapshot_valid ? "(snap)" : "(no snap)") : "",
++                            si_hit, t.location, t.offset);
++                }
++            } }
+           /* The compare reads depth from .r, which only the R32F zeta snapshot provides: a D16
+            * texture, or a D24 one that will be read from guest memory, keeps raw sampling. */
+           if (shadow[u].enabled == 1) {
+               int snap = 0;
+-              if ((t.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) == TEX_FMT_DEPTH24_D8)
++              if (ld_tex_is_depth(t.format))
+                   for (u32 zi = 0; zi < g.n_zdepths; zi++)
+                       if (g.zdepths[zi].location == t.location && g.zdepths[zi].offset == t.offset &&
+                           (g.zdepths[zi].had_write || g.zdepths[zi].snapshot_valid)) {
+@@ -8284,8 +8341,7 @@ static ID3D12PipelineState* get_pso(
+          * coordinates address the resource, so divide by its size: a texture
+          * smaller than the zeta then reads its top-left corner, as it does in
+          * VRAM, instead of a stretched copy of the whole depth buffer. */
+-        if ((ut.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) ==
+-                TEX_FMT_DEPTH24_D8) {
++        if (ld_tex_is_depth(ut.format)) {
+             for (u32 zi = 0; zi < g.n_zdepths; zi++) {
+                 const zdepth_t* z = &g.zdepths[zi];
+                 if (z->location != ut.location || z->offset != ut.offset)
+@@ -11338,6 +11394,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         indexed = (int)vc_hit->indexed;
+     } else if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {
+         g_ld_stats.group_drop_primitive++;
++        { static u32 said_mask; static u32 said_n;   /* each primitive type once, then every 4096th */
++          const u32 bit = 1u << (prim & 31u);
++          if (!(said_mask & bit) || (++said_n & 4095u) == 0) {
++              said_mask |= bit;
++              const u32 cs = current_surface();
++              fprintf(stderr, "[prim-drop] primitive %u (%u verts) frame %u into %u:0x%08X -- not drawn\n",
++                      prim, dc.n_verts, g_ld_frames,
++                      cs < g.n_surfaces ? g.surfaces[cs].location : 0u,
++                      cs < g.n_surfaces ? g.surfaces[cs].offset : 0u);
++          } }
+         return;
+     }
+     u32 n_tri = vc_hit ? vc_hit->n_tri : indexed
+@@ -11742,7 +11808,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * depth read: try the zeta first. Before, the colour surface at the
+          * same address was taken (zeros). */
+         int zeta_pref = 0;
+-        if ((t.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) == TEX_FMT_DEPTH24_D8)
++        if (ld_tex_is_depth(t.format))
+             for (u32 i = 0; i < g.n_zdepths; i++)
+                 if (g.zdepths[i].location == t.location &&
+                     g.zdepths[i].offset == t.offset &&
+@@ -11881,7 +11947,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                    fprintf(stderr, "\n");
                }
            } }
@@ -2248,6 +2338,119 @@ index 1c096137..41c9fe07 100644
              static u32 n_dbg = 0;
              if (PS3_LOG_FIRST(n_dbg, 24)) {
                  fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
+@@ -11934,7 +12000,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             /* Mirror the replay-proven depth-RT contract: address and format
+              * must match, and the pass must have executed a depth-writing draw.
+              * Clear-only zetas intentionally fall through to guest VRAM. */
+-            if (texture_base_fmt == TEX_FMT_DEPTH24_D8)
++            if (ld_tex_is_depth(texture_base_fmt))
+                 for (u32 i = 0; i < g.n_zdepths; i++)
+                     if (g.zdepths[i].location == t.location &&
+                         g.zdepths[i].offset == t.offset &&
+@@ -11988,6 +12054,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             } else {
+                 slots[u] = texture_srv_slot(&t);
+                 if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
++                if (slots[u] == SRV_WHITE) {   /* each (format, size) that resolves to white, once (Unhollowed) */
++                    static u32 seen[64], n_seen;
++                    const u32 sig = (t.format & 0xFFu) | ((t.width & 0xFFFu) << 8) | ((t.height & 0xFFFu) << 20);
++                    int dup = 0;
++                    for (u32 k = 0; k < n_seen; k++) dup |= seen[k] == sig;
++                    if (!dup && n_seen < 64) {
++                        seen[n_seen++] = sig;
++                        fprintf(stderr, "[tex-white] frame %u unit %u fmt 0x%02X %ux%u mips %u dim %u cube %u pitch %u "
++                                "remap 0x%08X at %u:0x%08X -- bound white\n", g_ld_frames, u, t.format, t.width,
++                                t.height, t.mipmaps, t.dimension, t.cubemap, t.pitch, t.remap, t.location, t.offset);
++                    }
++                }
+                 if (slots[u] >= SRV_TEXTURE_BASE && slots[u] < SRV_TEXTURE_BASE + MAX_TEXTURES) {
+                     const texcache_t* te = &g.textures[slots[u] - SRV_TEXTURE_BASE];
+                     if (te->tp_state == 2 && te->tp_lod) {
+@@ -13812,6 +13890,72 @@ static void ld_rt_writeback_commit(void)
+     }
+ }
+ 
++/* LD_SURF_DUMP also writes each zeta's R32F snapshot as a .pgm (depth 0 = black .. 1 = white) and logs
++ * min / max and how many texels are nearer than 1.0: an empty shadow map shows as "near=0". */
++static void ld_dump_zsnap_pgm(const char* path, zdepth_t* z)
++{
++    if (!z || !z->snapshot || !z->snapshot_valid) {
++        fprintf(stderr, "[zsnap-dump] %s: no valid snapshot (had_write=%d)\n", path, z ? z->had_write : -1);
++        return;
++    }
++    const u32 width = ld_sd(z->snapshot_w, z->sq), height = ld_sd(z->snapshot_h, z->sq);
++    if (!width || !height) return;
++    const u32 pitch = (width * 4u + 255u) & ~255u;
++    const UINT64 rb_size = (UINT64)pitch * height;
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++    D3D12_RESOURCE_DESC bd = {0};
++    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = rb_size; bd.Height = 1; bd.DepthOrArraySize = 1;
++    bd.MipLevels = 1; bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    ID3D12Resource* rb = NULL;
++    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&rb)))
++        return;
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = z->snapshot;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = z->snapshot_state;
++    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    if (z->snapshot_state != D3D12_RESOURCE_STATE_COPY_SOURCE) g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
++    src.pResource = z->snapshot; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    dst.pResource = rb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
++    dst.PlacedFootprint.Footprint.Width = width; dst.PlacedFootprint.Footprint.Height = height;
++    dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = pitch;
++    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    if (z->snapshot_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        b.Transition.StateAfter = z->snapshot_state;
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    }
++    ld_flush(LD_FLUSH_READBACK);
++    u8* px = NULL; D3D12_RANGE rr = {0, (SIZE_T)rb_size};
++    if (SUCCEEDED(rb->lpVtbl->Map(rb, 0, &rr, (void**)&px))) {
++        float mn = 1e30f, mx = -1e30f; u64 nearer = 0;
++        FILE* f = fopen(path, "wb");
++        if (f) fprintf(f, "P5\n%u %u\n255\n", width, height);
++        for (u32 y = 0; y < height; y++) {
++            const float* row = (const float*)(px + (SIZE_T)y * pitch);
++            for (u32 x = 0; x < width; x++) {
++                const float d = row[x];
++                if (d < mn) mn = d;
++                if (d > mx) mx = d;
++                if (d < 0.9999f) nearer++;
++                const float c = d < 0.f ? 0.f : d > 1.f ? 1.f : d;
++                const u8 v = (u8)(c * 255.f + 0.5f);
++                if (f) fputc(v, f);
++            }
++        }
++        if (f) fclose(f);
++        fprintf(stderr, "[zsnap-dump] %s %ux%u min=%.5f max=%.5f near=%llu draws=%llu dwrite=%llu\n", path, width,
++                height, mn, mx, (unsigned long long)nearer, (unsigned long long)z->draws,
++                (unsigned long long)z->depth_write_draws);
++        D3D12_RANGE wr = {0, 0}; rb->lpVtbl->Unmap(rb, 0, &wr);
++    }
++    rb->lpVtbl->Release(rb);
++}
++
+ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
+ {
+     ID3D12Resource* rt = surface ? surface->tex : NULL;
+@@ -14374,6 +14518,11 @@ void rsx_live_draw_present(u32 buffer_id)
+                       g.surfaces[i].last_draw_generation,
+                       g.surfaces[i].last_clear_generation);
+           }
++          for (u32 i = 0; i < g.n_zdepths; i++) {
++              char path[MAX_PATH * 2];
++              snprintf(path, sizeof(path), "%s\\f%06u_zeta_%02u_%08X.pgm", sd, g_ld_frames, i, g.zdepths[i].offset);
++              ld_dump_zsnap_pgm(path, &g.zdepths[i]);
++          }
+       } }
+     /* LD_FRAME_DUMP=<dir> [+ LD_FRAME_DUMP_EVERY=<n>, default 300]: write the
+      * PRESENTED surface to a .ppm every n flips. The engine could already dump
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
 index fda600ed..2be725f5 100644
 --- a/libs/video/rsx_metal_backend.m
