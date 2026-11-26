@@ -3770,7 +3770,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..639484a5 100644
+index b2cb61eb..e57add09 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -3784,13 +3784,19 @@ index b2cb61eb..639484a5 100644
  #include <stdlib.h>
  #include <setjmp.h>
  /* setjmp/longjmp also save and restore the signal mask on POSIX: one
-@@ -198,6 +202,24 @@ void spu_halt(spu_context* ctx)
+@@ -198,6 +202,30 @@ void spu_halt(spu_context* ctx)
              fprintf(stderr, " r%d=%08X", r, ctx->gpr[r]._u32[0]);
          fprintf(stderr, " r80=%08X r85=%08X\n",
                  ctx->gpr[80]._u32[0], ctx->gpr[85]._u32[0]);
 +        /* Full quadwords of the registers a lock-line state check uses (Havok's physics task,
 +         * Dark Souls img 8 pc 0x20480: r82 = slot select, r22 = the state byte, r2 = atomic status),
 +         * and the 128 bytes at LS 0x80 (its GETLLAR buffer) next to the line in main memory now. */
++        fprintf(stderr, "    taskset ctx: taskId=%u spuNum=%u (LS 0x27D4 / 0x27CC)\n",
++                ((uint32_t)ctx->ls[0x27D4] << 24) | ((uint32_t)ctx->ls[0x27D5] << 16) |
++                ((uint32_t)ctx->ls[0x27D6] << 8) | ctx->ls[0x27D7],
++                ((uint32_t)ctx->ls[0x27CC] << 24) | ((uint32_t)ctx->ls[0x27CD] << 16) |
++                ((uint32_t)ctx->ls[0x27CE] << 8) | ctx->ls[0x27CF]);
++        { extern void spu_ts_rec_dump(void); spu_ts_rec_dump(); }
 +        { static const int rq[] = { 2, 9, 17, 22, 31, 79, 82 };
 +          for (unsigned i = 0; i < sizeof rq / sizeof rq[0]; i++)
 +              fprintf(stderr, "    r%-2d %08X %08X %08X %08X\n", rq[i], ctx->gpr[rq[i]]._u32[0],
@@ -3809,7 +3815,7 @@ index b2cb61eb..639484a5 100644
          fflush(stderr);
        } }
      if (s_spu_halt_armed) { s_spu_halt_armed = 0; SPU_LONGJMP(s_spu_halt_env, 1); }
-@@ -246,6 +268,13 @@ void spu_stop(spu_context* ctx)
+@@ -246,6 +274,13 @@ void spu_stop(spu_context* ctx)
   * lifted floating point must keep round to nearest with denormals. Double precision restores
   * the default around itself inside a run. arm64 only; elsewhere the exact forms always run.
   * Returns the FPCR to restore, or ~0 when nothing was changed. */
@@ -3823,7 +3829,7 @@ index b2cb61eb..639484a5 100644
  static uint64_t spu_float_mode_enter(void)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
-@@ -253,7 +282,9 @@ static uint64_t spu_float_mode_enter(void)
+@@ -253,7 +288,9 @@ static uint64_t spu_float_mode_enter(void)
      int on = __atomic_load_n(&s_on, __ATOMIC_RELAXED);
      if (on < 0) {
          const char* e = getenv("SPU_FLOAT_RZ");
@@ -3834,7 +3840,7 @@ index b2cb61eb..639484a5 100644
          __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
      }
      if (!on) return ~0ull;
-@@ -262,6 +293,34 @@ static uint64_t spu_float_mode_enter(void)
+@@ -262,6 +299,34 @@ static uint64_t spu_float_mode_enter(void)
      if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
      __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
      return v;
@@ -3869,7 +3875,7 @@ index b2cb61eb..639484a5 100644
  #else
      return ~0ull;
  #endif
-@@ -270,6 +329,8 @@ static void spu_float_mode_leave(uint64_t outer)
+@@ -270,6 +335,8 @@ static void spu_float_mode_leave(uint64_t outer)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
      if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
@@ -3878,7 +3884,7 @@ index b2cb61eb..639484a5 100644
  #else
      (void)outer;
  #endif
-@@ -288,8 +349,30 @@ static void spu_honour_stop_request(spu_context* ctx)
+@@ -288,8 +355,30 @@ static void spu_honour_stop_request(spu_context* ctx)
  
  /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
   * (via spu_halt), 0 if it returned normally. */
@@ -3909,7 +3915,7 @@ index b2cb61eb..639484a5 100644
      const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
      int halted = 0;
      /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
-@@ -469,7 +552,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+@@ -469,7 +558,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
  #else
  static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
  #endif
@@ -3925,7 +3931,7 @@ index b2cb61eb..639484a5 100644
  {
      uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
      if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
-@@ -530,9 +621,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -530,9 +627,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -3946,7 +3952,7 @@ index b2cb61eb..639484a5 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
-@@ -933,6 +1035,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +1041,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -3954,7 +3960,7 @@ index b2cb61eb..639484a5 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1242,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1248,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -3963,7 +3969,7 @@ index b2cb61eb..639484a5 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1296,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1302,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -3972,7 +3978,7 @@ index b2cb61eb..639484a5 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1594,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1600,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -4034,7 +4040,7 @@ index b2cb61eb..639484a5 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1657,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1663,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -4083,7 +4089,7 @@ index b2cb61eb..639484a5 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2846,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2852,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -4173,7 +4179,7 @@ index b2cb61eb..639484a5 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3909,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3915,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -4185,7 +4191,7 @@ index b2cb61eb..639484a5 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4017,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4023,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -4956,7 +4962,7 @@ index 5a808252..d913f94d 100644
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index 38f2b29f..f8110417 100644
+index 38f2b29f..bb4b42f6 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -283,16 +283,30 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
@@ -4998,7 +5004,127 @@ index 38f2b29f..f8110417 100644
      for (size_t i = 0; i < s_ts_run_cap; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
      const size_t slot = s_ts_run_cap;
      s_ts_run = (spu_ts_running*)ts_grow_table(s_ts_run, &s_ts_run_cap, sizeof(*s_ts_run));
-@@ -698,6 +713,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
+@@ -594,6 +609,31 @@ static int spu_taskset_is_v2(uint32_t ea)
+         (ppu_vm_size && end > ppu_vm_size)) return 0;
+     return vm_read32(ea + CSTS_SIZE_FIELD) == 0x2900u;
+ }
++/* Exit-record write history (last 64), printed by spu_halt: what happened to a record before a join
++ * assert. why: S = task start (its thread), C = start scan (creator's thread), X = exit, R = reset. */
++typedef struct { unsigned long long us; uint32_t task, tid; uint8_t oldv, newv; char why; } spu_ts_rec_ev;
++static spu_ts_rec_ev s_rec_ev[64];
++static volatile long s_rec_n;
++static void spu_ts_rec_log(uint32_t task, uint8_t oldv, uint8_t newv, char why)
++{
++    LARGE_INTEGER q, fq; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
++    const long i = InterlockedIncrement(&s_rec_n) - 1;
++    spu_ts_rec_ev* ev = &s_rec_ev[i & 63];
++    ev->us = (unsigned long long)(q.QuadPart * 1000000 / fq.QuadPart); ev->task = task;
++    ev->tid = GetCurrentThreadId(); ev->oldv = oldv; ev->newv = newv; ev->why = why;
++}
++void spu_ts_rec_dump(void)
++{
++    const long n = s_rec_n;
++    LARGE_INTEGER q, fq; QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
++    const unsigned long long now = (unsigned long long)(q.QuadPart * 1000000 / fq.QuadPart);
++    fprintf(stderr, "    exit-record history (now - t us, task, old->new, why, thread):\n");
++    for (long i = n > 64 ? n - 64 : 0; i < n; i++) {
++        const spu_ts_rec_ev* ev = &s_rec_ev[i & 63];
++        fprintf(stderr, "      -%llu us task %u %02X->%02X %c tid%u\n", now - ev->us, ev->task, ev->oldv, ev->newv, ev->why, ev->tid);
++    }
++}
++
+ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
+ {
+     extern uint8_t* vm_base;
+@@ -603,15 +643,55 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
+     const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
+     uint8_t* e = vm_base + ea;
+     spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
++    /* A joiner that found the task running moved its state 1 -> 0x11 (0x10 = a joiner waits) and
++     * sleeps; the exit must keep that flag (-> 0x12), which is the state the woken joiner accepts. A
++     * plain 2 here made Havok's physics joiner hit its heqi assert (LS 0x204D0 in Dark Souls'
++     * spu_0007: state must be 1 or 0x12) and halt its task. */
++    const uint8_t joiner = e[15] & 0x10u;
++    const uint8_t old15 = e[15];
++    /* TS_EXIT_HIST=1: how often each record state is found at exit / reset (every 20000 calls). */
++    { static int on = -1; if (on < 0) { const char* ev = getenv("TS_EXIT_HIST"); on = ev && *ev == '1'; }
++      if (on) { static unsigned hist[2][256], n;
++          hist[exited ? 1 : 0][e[15]]++;
++          if (++n % 20000u == 0) {
++              for (int k = 0; k < 2; k++) {
++                  fprintf(stderr, "[ts-exit-hist] %s:", k ? "exit" : "reset");
++                  for (int v = 0; v < 256; v++) if (hist[k][v]) fprintf(stderr, " %02X=%u", v, hist[k][v]);
++                  fprintf(stderr, "\n");
++              }
++          } } }
+     memset(e, 0, 16);
+     if (exited) {
+         e[8] = (uint8_t)(code >> 24); e[9] = (uint8_t)(code >> 16); e[10] = (uint8_t)(code >> 8); e[11] = (uint8_t)code;
+-        e[15] = 2;   /* exited, not yet joined; byte 14 must stay 0 or the join reports ESRCH */
++        /* Exited = 0x12, joiner or not (byte 14 must stay 0 or the join reports ESRCH). The SPU-side join
++         * loop (Havok's master, LS 0x204D0) takes only 1 (running: register 0x11 and wait) or 0x12 (exited):
++         * a plain 2, left when a worker exited before its join started, failed its assert (run 73: worker 9
++         * exited 45 us before the master reached it; workers it had registered on read 0x11 -> 0x12). */
++        e[15] = (uint8_t)(0x12u | joiner);
+     }
++    spu_ts_rec_log(task, old15, e[15], exited ? 'X' : 'R');
+     spu_coh_notify_write(ea);
+     spu_lockline_unlock();
+ }
+ 
++/* A task the taskset starts is "running" in its exit record (state 1), as the SPURS kernel leaves it:
++ * a joiner then registers on it (1 -> 0x11) and the exit turns that into 0x12 (spu_taskset2_set_exit).
++ * Records stayed 0 while their task ran, so Havok's master took a worker for not started / gone and
++ * its join hit the state assert at LS 0x204D0 once the worker had exited (2). TS_RUN_STATE=0 = old. */
++static void spu_taskset2_set_running(uint32_t taskset_ea, uint32_t task)
++{
++    static int off = -1;
++    if (off < 0) { const char* ev = getenv("TS_RUN_STATE"); off = ev && ev[0] == '0'; }
++    if (off || task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
++    extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
++    extern void spu_coh_notify_write(uint32_t);
++    const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
++    uint8_t* e = vm_base + ea;
++    spu_lockline_lock();
++    if ((e[15] & 0x0Fu) != 1u) { spu_ts_rec_log(task, e[15], 1, 'S'); memset(e, 0, 16); e[15] = 1; spu_coh_notify_write(ea); }
++    spu_lockline_unlock();
++}
++
+ /* Per-thread task identity for the next spu_workload_dispatch_async (see there). */
+ static SPU_THREAD_LOCAL uint32_t t_dispatch_taskset, t_dispatch_taskid;
+ static SPU_THREAD_LOCAL int      t_dispatch_task_set;
+@@ -629,7 +709,6 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+     ts_lock(); s_ts_held = 1;
+     uint8_t* ts = vm_base + taskset_ea;
+     uint8_t* run = ts_running(taskset_ea);
+-    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
+     /* The ready/pending/enabled bitsets share the taskset's first line with the
+      * SPU task library (GETLLAR/PUTLLC) and with cellSpursCreateTask, which
+      * update them under the lock-line lock. Update them under the same lock,
+@@ -672,11 +751,22 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+         if (!sz) continue;
+         ts[0x20 + t / 8] &= (uint8_t)~m;                 /* pending -> started */
+         run[t / 8] |= m;
++        /* Running in its exit record now, in this thread: Havok's master creates its workers SPU-side and
++         * joins them right after this commit; the worker's own thread marking it later left the previous
++         * run's "exited" (2) there and the join hit its state assert (see spu_taskset2_set_running). */
++        if (spu_taskset_is_v2(taskset_ea) && !(getenv("TS_RUN_STATE") && getenv("TS_RUN_STATE")[0] == '0')) {
++            uint8_t* rec = vm_base + taskset_ea + 0x1980 + 16u * t;
++            if ((rec[15] & 0x0Fu) != 1u) { spu_ts_rec_log(t, rec[15], 1, 'C'); memset(rec, 0, 16); rec[15] = 1; spu_coh_notify_write(taskset_ea + 0x1980 + 16u * t); }
++        }
+         start_t[n_start] = t; start_elf[n_start] = elf; start_ctx[n_start] = ctx;
+         start_sz[n_start] = sz; n_start++;
+     }
+     spu_coh_notify_write(taskset_ea);
+     spu_lockline_unlock();
++    /* The exit record after the ready/pending/enabled bits are cleared, as the SPURS kernel orders it: a
++     * joiner that still sees the task enabled goes on to register on the record (Havok's master task),
++     * and an "exited" record next to a still-enabled task sent it into its state assert. */
++    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
+     for (int i = 0; i < n_start; i++) {
+         if (ps3_log_hot(&s_log_hot[0])) { const uint8_t* a = vm_base + taskset_ea + 0x80 + 0x30 * start_t[i];   /* TaskInfo args */
+           fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
+@@ -698,6 +788,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
      if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
  }
  
@@ -5029,7 +5155,90 @@ index 38f2b29f..f8110417 100644
  /* ---- Taskset shutdown ------------------------------------------------------
   * cellSpursShutdownTaskset used to be a no-op, so a taskset's tasks outlived it:
   * each one keeps a host thread running its lifted loop, and when the title frees
-@@ -1498,7 +1537,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
+@@ -884,6 +998,41 @@ static void spu_job_stats_end(int image, LONG64 us)
+     }
+ }
+ #endif
++/* Virtual SPU numbers for taskset tasks (cellSpursGetCurrentSpuId, LS 0x1C8). On a PS3 the tasks of a
++ * taskset that run at the same time are on different SPUs and report different numbers; every task here
++ * was built with spuNum 0. Dark Souls' Havok physics tasks (spu_0007, 5 tasks) index a per-SPU slot array
++ * in a shared lock line by it: two tasks claimed slot 0 together and the second one hit its heqi assert
++ * (LS 0x204D0, state 0x11 or 2 where 1 / 0x12 was required). Lowest free number 0-5 while a task runs;
++ * with all six taken, task id mod 6. SPU_VSPU=0 = the old constant 0. */
++static volatile long s_vspu_mask;
++static _Thread_local uint32_t s_tls_vspu;
++static uint32_t spu_vspu_alloc(uint32_t taskid)
++{
++    static int off = -1;
++    if (off < 0) { const char* e = getenv("SPU_VSPU"); off = (e && e[0] == '0') ? 1 : 0; }
++    if (off) return 0x80000000u;
++    for (;;) {
++        const long m = s_vspu_mask;
++        uint32_t n = 0;
++        while (n < 6 && (m & (1L << n))) n++;
++        if (n >= 6) return 0x40000000u | (taskid % 6u);   /* all busy: not owned, not released */
++        if (__atomic_compare_exchange_n(&s_vspu_mask, (long*)&m, m | (1L << n), 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
++            return n;
++    }
++}
++static void spu_vspu_free(uint32_t v)
++{
++    if (v < 6) __atomic_and_fetch(&s_vspu_mask, ~(1L << v), __ATOMIC_ACQ_REL);
++}
++static void spu_async_run_inner_vspu(spu_async_job* j)
++{
++    const uint32_t v = spu_vspu_alloc(j->taskid);
++    s_tls_vspu = v;
++    spu_async_run_inner(j);
++    spu_vspu_free(v);
++    s_tls_vspu = 0;
++}
++
+ static void spu_async_run(spu_async_job* j)
+ {
+     const uint32_t ts = j->taskset_ea;
+@@ -897,7 +1046,7 @@ static void spu_async_run(spu_async_job* j)
+         for (LONG m = s_job_live_max; live > m; m = s_job_live_max)
+             if (InterlockedCompareExchange(&s_job_live_max, live, m) == m) break;
+         LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
+-        spu_async_run_inner(j);
++        spu_async_run_inner_vspu(j);
+         QueryPerformanceCounter(&b);
+         InterlockedDecrement(&s_job_live);
+         spu_job_stats_end(image, (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
+@@ -910,12 +1059,12 @@ static void spu_async_run(spu_async_job* j)
+     if (PS3_FT_ON()) {
+         const uint32_t image = (uint32_t)j->image_id, task = j->taskid;
+         const uint64_t t0 = ps3_ft_now();
+-        spu_async_run_inner(j);
++        spu_async_run_inner_vspu(j);
+         ps3_ft_span(PS3_FT_SPU_BUSY, 64u + image, image, task, t0, ps3_ft_now());
+         ts_live_add(ts, -1);
+         return;
+     }
+-    spu_async_run_inner(j);
++    spu_async_run_inner_vspu(j);
+     ts_live_add(ts, -1);
+ }
+ 
+@@ -923,6 +1072,7 @@ static void spu_async_run_inner(spu_async_job* j)
+ {
+     g_spu_cur_taskset = j->taskset_ea;
+     spu_taskset_mark(j->taskset_ea, j->taskid, 1);
++    if (j->taskset_ea && j->image_id != 22) spu_taskset2_set_running(j->taskset_ea, j->taskid);
+     /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
+      * back to a fresh per-dispatch LS when disabled / no taskset. */
+     spu_ts_ls_slot* ts_slot = NULL;
+@@ -1118,7 +1268,7 @@ static void spu_async_run_inner(spu_async_job* j)
+                  * globals, which the next CreateTask clobbers -- the race that made
+                  * both audio tasks run task 1's descriptor). */
+                 if (j->taskset_ea) {
+-                    spurs_pm_build_context(ls, j->taskset_ea, j->taskid, 0, 0);
++                    spurs_pm_build_context(ls, j->taskset_ea, j->taskid, s_tls_vspu & 0xFFFFu, 0);
+                     if (ps3_log_hot(&s_log_hot[1])) {   /* one line per task run: verbose only, capped (fix 130) */
+                         fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
+                                 "taskset=0x%08X task=%u\n", j->image_id,
+@@ -1498,7 +1648,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
  #  if defined(__linux__)
      madvise((void*)bottom, top - bottom, MADV_DONTNEED);
  #  else
@@ -5053,7 +5262,7 @@ index 38f2b29f..f8110417 100644
  #  endif
  #else
      (void)lo; (void)hi;
-@@ -1519,7 +1573,12 @@ static void* spu_async_thread(void* p)
+@@ -1519,7 +1684,12 @@ static void* spu_async_thread(void* p)
              spu_mfc_forget_range(lo, hi);
          }
          if (!spu_task_pool_on()) break;
@@ -5067,7 +5276,7 @@ index 38f2b29f..f8110417 100644
          spu_async_task_tls_reset();
          j = spu_pool_park(&w);
      }
-@@ -2285,3 +2344,21 @@ static void spu_async_task_tls_reset(void)
+@@ -2285,3 +2455,21 @@ static void spu_async_task_tls_reset(void)
      s_ts_held = 0;
      spu_channels_task_tls_reset();
  }
