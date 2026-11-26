@@ -130,9 +130,14 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   LD_SURF_DUMP now also writes each zeta snapshot as .pgm with min/max/near counts.
 - Saves: Dark Souls keeps three rotating copies (01/101/201USER.DAT, plus 1USER/2USER); the Data List can hold
   several characters -- logs/path_roo.txt picks the second slot (a 3-poll DOWN tap; a 40-poll hold auto-repeats).
-- Open (user report): depth of field "not right", fog gates, the black firebomb's fire. All three read scene depth
-  (DoF CoC, soft particles); the scene depth is a 2048x720 zeta (1024x720, 2x MSAA) the game samples as A8R8G8B8
-  (`unit 0 fmt 0xA5 2048x720 zeta=5`): check the depth-as-colour (zdepth_argb) layout / MSAA handling first.
+- **Fixed: fog gates opaque grey with a shifted character-shaped hole, Firelink smoke with a hard edge** (user
+  screenshots). Soft effects fade against a 512x360 half-res depth (zeta 0x2B40000) the game builds from its scene
+  depth read as A8R8G8B8. That depth zeta (0x2280000) is first cleared at 1280x720, then drawn and sampled at
+  1024x720; the snapshot is 1280 wide with the scene in its top-left 1024, and zdepth_argb packed the WHOLE
+  snapshot, so the normalized 1024x720 read squeezed the scene to 0.8x: the half-res depth held a second
+  silhouette at 0.8x (LD_SURF_DUMP zeta .pgm showed it) and only 80% of the width. zdepth_argb now packs the
+  sampled texture's size from the snapshot's top-left (as the RSX reads VRAM). The half-res depth is clean and
+  full-width. Fog gates not seen in a test run yet (no save next to one).
 - Open: Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
   the per-slot state byte in its lock line (0x606BB580 / 0x606BB600, slot = r82) is 2 or 0x11, it expects 1
   or 0x12 -- another task already took that slot, likely a task started again while running ("start task 3"
