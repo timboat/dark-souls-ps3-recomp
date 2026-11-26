@@ -137,7 +137,8 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   snapshot, so the normalized 1024x720 read squeezed the scene to 0.8x: the half-res depth held a second
   silhouette at 0.8x (LD_SURF_DUMP zeta .pgm showed it) and only 80% of the width. zdepth_argb now packs the
   sampled texture's size from the snapshot's top-left (as the RSX reads VRAM). The half-res depth is clean and
-  full-width. Fog gates not seen in a test run yet (no save next to one).
+  full-width. Confirmed by the user in play (fog gates, Asylum smoke, the Fireball explosion on the Asylum Demon);
+  a scripted black firebomb throw at Firelink (logs/path_bomb.txt, SQUARE) shows normal flames.
 - Open: Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
   the per-slot state byte in its lock line (0x606BB580 / 0x606BB600, slot = r82) is 2 or 0x11, it expects 1
   or 0x12 -- another task already took that slot, likely a task started again while running ("start task 3"
