@@ -9,6 +9,22 @@ Windows and Linux / Steam Deck from one tree.
 Status: private while the macOS, Linux and Windows versions are finished. macOS plays into the Undead Asylum
 (docs/MACOS.md); Windows boots to the title screen and menus.
 
+## Install on a Mac (Apple silicon): one click
+
+1. Download this repository (Code > Download ZIP) and unzip it where you want the game to live (not in
+   Downloads; it needs about 15 GB).
+2. Double-click **Unhollowed.app** in that folder. The first time, macOS blocks it because it is not notarized:
+   on macOS 15, open **System Settings > Privacy & Security** and click **Open Anyway**; on macOS 14 and earlier,
+   right-click the app and choose **Open**.
+3. Drop your **Dark Souls (USA)** disc image on the window (the Redump `.iso`, or the `.zip` it came in). Keep its
+   `.dkey` file next to it, or paste the disc key. Click **Install**.
+4. The app installs what is missing (Apple's command-line tools, Homebrew and its packages; it asks first), then
+   builds the game from your disc. The first install takes about 20 to 40 minutes. Then click **PLAY**.
+
+Everything else (the PS3 firmware's audio codecs, the decryption keys, the toolkit) comes from your disc or is
+downloaded during the install. The terminal way is the same thing: `DSR_ISO=<your .iso> mac/install.sh`, then
+`mac/play.sh`. Details: [mac/installer/README.md](mac/installer/README.md) and [docs/MACOS.md](docs/MACOS.md).
+
 ## Bring your own disc
 
 This repository contains **no game data, keys, EBOOT, lifted code or assets**, and never will. Everything is

@@ -6,15 +6,17 @@
 #   DSR_ISO=<Redump .iso> DSR_KEY=<32 hex digits or a .dkey file> mac/setup.sh
 #   mac/setup.sh [step ...]                                                   # only those steps
 #
-# Steps, in order (default: all): deps venv game decrypt toolkit lift build
+# Steps, in order (default: all): deps venv game firmware decrypt toolkit lift build
 #   deps     Xcode command-line tools + Homebrew cmake ninja sdl2 glslang spirv-cross python (ffmpeg for movies)
 #   venv     .venv with cryptography (disc decryption)
-#   game     the disc image -> game/ (tools/iso_extract.py --all, tools/udf_rename.py); skipped once done
+#   game     the disc image -> game/ (tools/iso_extract.py --all, tools/udf_rename.py); skipped once done.
+#            A decrypted image needs no key (tools/iso_extract.py status tells which kind it is)
+#   firmware dev_flash/ (FMOD's MP3 / ATRAC codecs) from the disc's own PS3_UPDATE/PS3UPDAT.PUP
+#            (tools/install_firmware.py); skipped once there
 #   decrypt  game/PS3_GAME/USRDIR/EBOOT.BIN -> EBOOT.elf (tools/fetch_keys.py once, tools/decrypt_self.py),
 #            checked against the tested ELF (DSR_ANY_EBOOT=1: warn only)
 #   toolkit  deps/ps3recomp at the tested commit + patches/ps3recomp-local.patch + patches/darksouls-runtime.patch
-#   lift     PPU + SPU code to C (port/recompiled, port/spu); the FMOD plugin overlays from port/spu_lsovl_db
-#            if you copied one over (see docs/MACOS.md)
+#   lift     PPU + SPU code to C (port/recompiled, port/spu), FMOD's SPU plugins position-independent
 #   build    cmake + ninja -> port/build_mac/DarkSoulsRecomp and DarkSoulsRecomp_window
 #
 # Re-running continues where it stopped: each step skips what is already done; the build is incremental.
@@ -41,14 +43,26 @@ ELF=$USRDIR/EBOOT.elf
 
 for p in /usr/local/bin /opt/homebrew/bin; do [ -d "$p" ] && path=("$p" ${path:#$p}); done
 export PATH
-if [ -z "$PY" ]; then
-    for c in python3.14 python3.13 python3.12 python3.11 python3.10; do
-        command -v $c >/dev/null && { PY=$(command -v $c); break; }
-    done
-fi
 BREW=${HOMEBREW_PREFIX:-$(brew --prefix 2>/dev/null)}; BREW=${BREW:-/opt/homebrew}
+# Every Python 3.10+ on this Mac, conda's last: a conda Python's venv can fail to load cryptography's OpenSSL
+# bindings, and an Anaconda / Miniconda install is often first on the PATH. The venv step takes the first one
+# that works; PY=<python3> picks one.
+pys=()
+if [ -n "$PY" ]; then pys=("$PY")
+else
+    conda=()
+    for v in 3.14 3.13 3.12 3.11 3.10; do
+        for c in "$BREW/opt/python@$v/bin/python$v" ${(f)"$(whence -ap python$v 2>/dev/null)"}; do
+            [ -x "$c" ] || continue
+            (( ${pys[(Ie)$c]} + ${conda[(Ie)$c]} )) && continue
+            if [[ "$c" == *conda* ]]; then conda+=("$c"); else pys+=("$c"); fi
+        done
+    done
+    pys+=($conda)
+fi
+PY=${pys[1]:-}
 
-ALL=(deps venv game decrypt toolkit lift build)
+ALL=(deps venv game firmware decrypt toolkit lift build)
 if (( $# )); then steps=("$@"); else steps=($ALL); fi
 for s in $steps; do (( ${ALL[(Ie)$s]} )) || { print -u2 -r -- "unknown step '$s' ($ALL)"; exit 2; }; done
 
@@ -77,11 +91,17 @@ for s in $steps; do
         # import the cipher module, not just the package: a conda Python's wheel can fail to load OpenSSL there
         vcheck='import sys; from cryptography.hazmat.primitives.ciphers import Cipher; assert sys.version_info >= (3, 10)'
         if ! "$VPY" -c "$vcheck" >/dev/null 2>&1; then
-            [ -n "$PY" ] || fail "no Python 3.10 or newer (brew install python@3.12)"
-            rm -rf "$VENV"; "$PY" -m venv "$VENV" || fail "could not create $VENV"
-            "$VPY" -m pip install --quiet --disable-pip-version-check 'cryptography>=41' ||
-                fail "pip could not install cryptography (internet connection?)"
-            "$VPY" -c "$vcheck" || fail "cryptography does not load with $PY: rerun with PY=<another python3> (not conda)"
+            (( ${#pys} )) || fail "no Python 3.10 or newer (brew install python@3.12)"
+            ok=0
+            for PY in $pys; do
+                rm -rf "$VENV"
+                "$PY" -m venv "$VENV" >/dev/null 2>&1 || { print -r -- "  $PY: could not create a venv"; continue; }
+                "$VPY" -m pip install --quiet --disable-pip-version-check 'cryptography>=41' ||
+                    fail "pip could not install cryptography (internet connection?)"
+                if "$VPY" -c "$vcheck" >/dev/null 2>&1; then ok=1; break; fi
+                print -r -- "  $PY: cryptography does not load with it, trying the next Python"
+            done
+            (( ok )) || { rm -rf "$VENV"; fail "no Python here loads cryptography (brew install python@3.12, then run this again)"; }
         fi
         print -r -- "  $("$VPY" --version 2>&1) in $VENV" ;;
     game)
@@ -89,21 +109,59 @@ for s in $steps; do
         need_venv
         if [ -f "$ROOT/game/.extracted" ]; then print -r -- "  already extracted (game/)"; continue; fi
         [ -n "$DSR_ISO" ] && [ -f "$DSR_ISO" ] || fail "set DSR_ISO to your Dark Souls disc image (.iso)"
-        key=${DSR_KEY:-}
-        if [ -z "$key" ]; then
-            dk=${DSR_ISO:r}.dkey
-            [ -f "$dk" ] && key=$dk
-        fi
-        [ -f "$key" ] && key=$(xxd -p -c 32 "$key" | head -n 1)
-        [[ "$key" =~ '^[0-9A-Fa-f]{32}$' ]] ||
-            fail "need the disc key: DSR_KEY=<32 hex digits> or a .dkey next to the image (Redump's \"Disc Key\" for your disc)"
+        st=$("$VPY" tools/iso_extract.py "$DSR_ISO" status) || true
+        keyarg=()
+        case $st in
+        decrypted) print -r -- "  decrypted disc image: no disc key needed" ;;
+        encrypted)
+            key=${DSR_KEY:-}
+            if [ -z "$key" ]; then
+                for dk in "${DSR_ISO:r}".dkey "${DSR_ISO:r}".key; do [ -f "$dk" ] && { key=$dk; break; }; done
+            fi
+            [ -f "$key" ] && key=$(xxd -p -c 32 "$key" | head -n 1)
+            [[ "$key" =~ '^[0-9A-Fa-f]{32}$' ]] ||
+                fail "need the disc key: DSR_KEY=<32 hex digits> or a .dkey next to the image (Redump's \"Disc Key\" for your disc)"
+            st=$("$VPY" tools/iso_extract.py "$DSR_ISO" status --key "$key") || true
+            [ "$st" = key-ok ] || fail "the disc key does not decrypt this image (is the .dkey for this exact disc?)"
+            keyarg=(--key "$key") ;;
+        *) fail "$DSR_ISO is not a PS3 game disc image (Dark Souls, BLUS-30782)" ;;
+        esac
         free=$(( $(df -k "$ROOT" | awk 'NR==2 {print $4}') / 1024 / 1024 ))
         (( free >= 8 )) || fail "need about 8 GB free for game/ ($free GB free)"
         rm -rf "$ROOT/game"
-        "$VPY" -u tools/iso_extract.py "$DSR_ISO" get game --key "$key" --all || fail "extraction failed"
+        "$VPY" -u tools/iso_extract.py "$DSR_ISO" get game "${keyarg[@]}" --all || fail "extraction failed"
+        # the disc's firmware update too (the firmware step reads it; --all leaves PS3_UPDATE out), so nothing
+        # after this step needs the disc image again
+        "$VPY" tools/iso_extract.py "$DSR_ISO" get game "${keyarg[@]}" /PS3_UPDATE/PS3UPDAT.PUP >/dev/null ||
+            fail "could not copy the disc's PS3_UPDATE/PS3UPDAT.PUP"
         "$VPY" -u tools/udf_rename.py "$DSR_ISO" game || fail "renaming to the disc's real file names failed"
         [ -f "$USRDIR/EBOOT.BIN" ] || fail "no EBOOT.BIN after extraction: is this Dark Souls (BLUS-30782)?"
         touch "$ROOT/game/.extracted" ;;
+    firmware)
+        say "firmware (dev_flash/ from the disc's PS3 update)"
+        need_venv
+        FLASH=${DSR_DEV_FLASH:-$ROOT/dev_flash}
+        if [ -f "$FLASH/sys/external/flashMP3.pic" ] && [ -f "$FLASH/sys/external/flashATRAC.pic" ]; then
+            print -r -- "  already there (${FLASH:t}/)"; continue
+        fi
+        if [ -f "$ROOT/game/PS3_UPDATE/PS3UPDAT.PUP" ]; then src=(--pup "$ROOT/game/PS3_UPDATE/PS3UPDAT.PUP")
+        elif [ -n "$DSR_ISO" ] && [ -f "$DSR_ISO" ]; then src=(--iso "$DSR_ISO")
+        else fail "the disc's firmware update is needed once more: choose your disc image again"; fi
+        mkdir -p "${KEYS:h}"
+        if [ -e "$FLASH" ]; then
+            # a dev_flash/ without the codecs: add sys/external, keep everything else in it
+            rm -rf "$ROOT/dev_flash.fw" "$ROOT/dev_flash.fw.partial"
+            "$VPY" tools/install_firmware.py "${src[@]}" -o "$ROOT/dev_flash.fw" --keys "$KEYS" --only sys/external >/dev/null ||
+                fail "could not install the firmware from the disc's update"
+            mkdir -p "$FLASH/sys/external"; cp -n "$ROOT"/dev_flash.fw/sys/external/* "$FLASH/sys/external/"
+            rm -rf "$ROOT/dev_flash.fw"
+        else
+            rm -rf "$FLASH.partial"
+            "$VPY" tools/install_firmware.py "${src[@]}" -o "$FLASH" --keys "$KEYS" >/dev/null ||
+                fail "could not install the firmware from the disc's update"
+        fi
+        chmod 600 "$KEYS" 2>/dev/null || true
+        print -r -- "  ${FLASH:t}/ ok" ;;
     decrypt)
         say "decrypt (EBOOT.BIN -> EBOOT.elf)"
         need_venv
@@ -132,11 +190,14 @@ for s in $steps; do
             git -C deps/ps3recomp checkout -q -f "$PS3RECOMP_COMMIT" || fail "commit $PS3RECOMP_COMMIT not found"
             git -C deps/ps3recomp clean -q -fd
             # A patch made on the Windows PC can carry CRLF hunks (its checkout is CRLF); the files here are LF,
-            # so retry with the CRs stripped when the patch does not apply as-is.
+            # so retry with those sections made LF (tools/patch_eol.py) when the patch does not apply as-is.
             for p in ps3recomp-local darksouls-runtime; do
                 pf=$ROOT/patches/$p.patch
                 if ! git -C deps/ps3recomp apply --check --whitespace=nowarn "$pf" 2>/dev/null; then
-                    tr -d '\r' < "$pf" > deps/$p.lf.patch; pf=$ROOT/deps/$p.lf.patch
+                    # only the sections whose file is LF here (some toolkit files really are CRLF)
+                    "${VPY:-python3}" tools/patch_eol.py "$pf" deps/ps3recomp > deps/$p.lf.patch ||
+                        fail "could not read $p.patch"
+                    pf=$ROOT/deps/$p.lf.patch
                 fi
                 git -C deps/ps3recomp apply --whitespace=nowarn "$pf" || fail "$p.patch did not apply"
             done
@@ -177,16 +238,13 @@ for s in $steps; do
         done
         # frame pacing hooks for DSR_60FPS (the original 30 fps code runs without it)
         "$VPY" tools/patch_lifted_fps.py port/recompiled || fail "patch_lifted_fps.py failed"
-        ovl_in=(port/spu_lsovl_db/*.json(N) logs/lsdump/*.bin(N))   # (N): an empty match is not an error
-        if (( ${#ovl_in} )); then
-            mkdir -p logs/lsdump
-            extra=()
-            for pic in "${DSR_DEV_FLASH:-$ROOT/dev_flash}"/sys/external/flash{MP3,ATRAC}.pic; do [ -f "$pic" ] && extra+=("$pic"); done
-            "$VPY" tools/lift_ls_overlays.py deps/ps3recomp logs/lsdump port/spu/images port/spu ${extra:+--extra} "${extra[@]}" |
-                tail -n 4 || fail "lift_ls_overlays.py failed"
-        else
-            print -r -- "  no port/spu_lsovl_db: FMOD's DSP plugins run in the SPU interpreter (choppy audio)"
-        fi
+        # FMOD's DSP plugins + the dev_flash MP3/ATRAC codecs, lifted position-independent from their ELFs (they run
+        # wherever FMOD loads them); LS dumps from DSR_DIAG=1 runs (logs/lsdump) only add callback entries
+        mkdir -p logs/lsdump
+        extra=()
+        for pic in "${DSR_DEV_FLASH:-$ROOT/dev_flash}"/sys/external/flash{MP3,ATRAC}.pic; do [ -f "$pic" ] && extra+=("$pic"); done
+        "$VPY" tools/lift_ls_overlays.py deps/ps3recomp logs/lsdump port/spu/images port/spu ${extra:+--extra} "${extra[@]}" |
+            tail -n 2 || fail "lift_ls_overlays.py failed"
         print -r -- "  $(grep -o '[0-9]* functions lifted' port/lift.log | tail -n 1)" ;;
     build)
         say "build (cmake + ninja -> port/build_mac)"

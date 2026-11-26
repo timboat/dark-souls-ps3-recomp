@@ -26,22 +26,25 @@ a `[controller]` section in mac/input.toml remaps them. Keyboard and mouse keep 
 - Your Dark Souls disc image (Redump `.iso`, BLUS-30782 v1.00, CRC32 `928348b2`) and its disc key: a `.dkey`
   file next to the image, or `DSR_KEY=<32 hex digits>`.
 
-## Optional files from the Windows PC (your own copies, never committed)
+## The one-click way
 
-- `dev_flash/sys/external/flashMP3.pic` (and `flashATRAC.pic`): PS3 firmware codecs FMOD loads. Put them at
-  `dev_flash/sys/external/` in the repo folder. Without them the game runs but its MP3 music codec is missing.
-  On the Mac alone: the disc carries its firmware (`PS3_UPDATE/PS3UPDAT.PUP`, 3.70); install that PUP in RPCS3
-  (`rpcs3 --installfw <PUP>`) and copy RPCS3's `dev_flash/` (~/Library/Application Support/rpcs3/dev_flash) here.
-- `port/spu_lsovl_db/`: the FMOD DSP plugins already identified on Windows (see NOTES "Choppy audio"). Copy
-  the folder over before `mac/setup.sh` and the lift step builds them in; without it the Mac collects its own
-  with `DSR_DIAG=1` (below).
+Double-click **Unhollowed.app** in the repo folder and drop your disc image on it: it checks and installs the
+prerequisites (asking first), runs the steps below and then offers PLAY. See mac/installer/README.md.
+
+## What the install makes from your disc
+
+- `dev_flash/`: the PS3 firmware the game loads its MP3 / ATRAC codecs from (FMOD's music), made by
+  `tools/install_firmware.py` from the disc's own `PS3_UPDATE/PS3UPDAT.PUP` (3.70) -- the `firmware` step. No
+  RPCS3 needed; the result is byte-identical to RPCS3's install of the same PUP.
+- A decrypted disc image (made on a PS3, or a dumper's "decrypt" option) needs no disc key:
+  `tools/iso_extract.py <image> status` tells which kind an image is.
 
 ## Build
 
 ```sh
 git clone https://github.com/timboat/unhollowed.git && cd unhollowed
 chmod +x mac/*.sh
-DSR_ISO="/path/to/Dark Souls (USA) (En,Fr,Es).iso" mac/setup.sh
+DSR_ISO="/path/to/Dark Souls (USA) (En,Fr,Es).iso" mac/install.sh   # = mac/setup.sh with a disk check, .zip support, a lock
 ```
 
 Steps: deps, venv, game, decrypt, toolkit, lift, build. Run it again after an error and it continues; run a

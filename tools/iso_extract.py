@@ -1,6 +1,14 @@
 """Probe/extract files from a PS3 disc ISO (plain regions read from sector 0; encrypted sectors
 are AES-128-CBC with the disc key, IV = sector number). Needs the `cryptography` package for --key.
 usage: iso_extract.py <iso> probe | list | get <out_dir> [--key HEX] (--all | PATH ...)
+       iso_extract.py <iso> status [--key HEX]
+A decrypted image (the same layout with the encrypted regions already decrypted, e.g. a backup made on a
+PS3 or by a dumper's "decrypt" option, or one whose sector-0 table lists the whole disc as plain) is
+extracted without --key; with --key it would be decrypted twice.
+`status` tells which kind an image is, from the first sector of PS3_GAME/USRDIR/EBOOT.BIN (an SCE file:
+"SCE\0"). It prints one word and exits 0: `decrypted` (no key needed), `encrypted` (a key is needed;
+no --key given) or `key-ok` (encrypted, and --key decrypts it). A wrong --key prints `key-wrong` and exits
+1; an image that is not a PS3 game disc exits 2.
 """
 import struct, sys, os
 SECT = 2048
@@ -39,11 +47,34 @@ def files_of(f):
     walk(struct.unpack('<I', root[2:6])[0], struct.unpack('<I', root[10:14])[0], '/')
     return {k: v[:3] for k, v in out.items()}
 
+def status(f, regs, fl, key=None):
+    e = fl.get('/PS3_GAME/USRDIR/EBOOT.BIN')
+    if e is None:
+        return 'not-ps3', 2
+    lba = e[0]
+    f.seek(lba * SECT); s = f.read(SECT)
+    if len(s) < SECT:
+        return 'not-ps3', 2
+    if s[:4] == b'SCE\0' or any(st <= lba <= en for st, en in regs):
+        return 'decrypted', 0
+    if key is None:
+        return 'encrypted', 0
+    return ('key-ok', 0) if dec(key, s, lba)[:4] == b'SCE\0' else ('key-wrong', 1)
+
 def main():
     a = sys.argv[1:]; key = None
     if '--key' in a:
         i = a.index('--key'); key = bytes.fromhex(a[i + 1]); del a[i:i + 2]
     f = open(a[0], 'rb'); s0 = f.read(SECT); f.seek(SECT); s1 = f.read(SECT)
+    if a[1] == 'status':
+        f.seek(16 * SECT); pvd = f.read(SECT)
+        try:
+            if pvd[1:6] != b'CD001' or s1[:12] != b'PlayStation3': raise ValueError('not a PS3 disc image')
+            regs = regions(s0); fl = files_of(f)
+        except (struct.error, IndexError, ValueError, RecursionError):
+            print('not-ps3'); sys.exit(2)
+        word, rc = status(f, regs, fl, key)
+        print(word); sys.exit(rc)
     regs = regions(s0)
     fl = files_of(f)
     if a[1] == 'probe':
@@ -71,4 +102,5 @@ def main():
                         w.write(s[:min(SECT, left)]); left -= SECT; l += 1
             if len(paths) < 20 or n % 50 == 0: print('got', p, sz, flush=True)
 
-main()
+if __name__ == '__main__':
+    main()

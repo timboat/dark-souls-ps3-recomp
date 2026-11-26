@@ -14,6 +14,12 @@ network or TLS in between), takes the APP entries (key revision, erk, riv) out
 of KeyVault::LoadSelfAPPKeys, and writes them in scetool's key-file format
 for tools/decrypt_self.py.
 
+It also takes the firmware-package key (SCEPKG_ERK / SCEPKG_RIV) from
+rpcs3/Crypto/key_vault.h at the same commit (also checked by its SHA-256) and
+writes it as a [scepkg] block (type=PKG), for tools/install_firmware.py,
+which unpacks the disc's PS3UPDAT.PUP into dev_flash/. A key file written
+before this, without that block, is completed on the next run.
+
 The key file goes to a per-user folder outside the repository, readable only
 by you (mode 600):
 
@@ -42,6 +48,9 @@ RPCS3_COMMIT = 'b8ca6d953f734900c23f2cfbe79a36e598171553'
 KEY_VAULT_SHA256 = 'a2947ff6b681258c198552ec6344e16685e2df649018206daa3f41a0a1aadbd7'
 KEY_VAULT_URL = ('https://raw.githubusercontent.com/RPCS3/rpcs3/%s/rpcs3/Crypto/key_vault.cpp'
                  % RPCS3_COMMIT)
+KEY_VAULT_H_SHA256 = 'd5d0cede74c7900bb23ca8d60066194648ed4b976eaee60315c0bcbed7dc2aaf'
+KEY_VAULT_H_URL = ('https://raw.githubusercontent.com/RPCS3/rpcs3/%s/rpcs3/Crypto/key_vault.h'
+                   % RPCS3_COMMIT)
 
 # The key revisions the game's executables use: 0x0001 for the disc's EBOOT.BIN
 # and game.self (01.00), 0x0002 for the v1.7 update's game.self. Every APP
@@ -120,7 +129,20 @@ def parse_app_keys(text):
     return keys
 
 
-def key_file_text(keys, source):
+def parse_pkg_key(text):
+    """(erk hex, riv hex) from key_vault.h's SCEPKG_ERK[0x20] / SCEPKG_RIV[0x10] arrays."""
+    def arr(name, n):
+        m = re.search(r'\b%s\s*\[\s*0x%X\s*\]\s*=\s*\{([^}]*)\}' % (name, n), text)
+        if not m:
+            raise FetchError('key_vault.h has no %s' % name)
+        b = [int(x, 16) for x in re.findall(r'0x([0-9A-Fa-f]{1,2})\b', m.group(1))]
+        if len(b) != n:
+            raise FetchError('key_vault.h: %s has %d bytes, expected %d' % (name, len(b), n))
+        return bytes(b).hex().upper()
+    return arr('SCEPKG_ERK', 0x20), arr('SCEPKG_RIV', 0x10)
+
+
+def key_file_text(keys, source, pkg=None, pkg_source=None):
     out = ['# SELF keys for program type APP (appldr), in scetool\'s key-file format,',
            '# for tools/decrypt_self.py. Written by tools/fetch_keys.py from',
            '# %s' % source,
@@ -128,6 +150,10 @@ def key_file_text(keys, source):
     for rev, erk, riv in keys:
         out += ['[appldr_%04X]' % rev, 'type=SELF', 'revision=%04X' % rev, 'self_type=APP',
                 'erk=%s' % erk, 'riv=%s' % riv, '']
+    if pkg:
+        out += ['# Firmware-package key (SCEPKG), for tools/install_firmware.py, from',
+                '# %s' % pkg_source,
+                '[scepkg]', 'type=PKG', 'erk=%s' % pkg[0], 'riv=%s' % pkg[1], '']
     return '\n'.join(out)
 
 
@@ -150,14 +176,15 @@ def write_private(path, text):
 
 
 def usable(path):
-    """True when the key file is there and has the APP keys the game needs."""
+    """True when the key file is there and has the APP keys the game needs and the SCEPKG key."""
     try:
         with open(path, encoding='ascii', errors='replace') as f:
             text = f.read()
     except OSError:
         return False
     revs = {int(r, 16) for r in re.findall(r'^revision=([0-9A-Fa-f]+)\s*$', text, re.M)}
-    return all(r in revs for r in NEEDED_REVISIONS)
+    has_pkg = bool(re.search(r'^type=PKG\s*$', text, re.M | re.I))
+    return all(r in revs for r in NEEDED_REVISIONS) and has_pkg
 
 
 def main(argv=None):
@@ -165,6 +192,7 @@ def main(argv=None):
     ap.add_argument('--out', default=default_path(), help='key file to write (default: %(default)s)')
     ap.add_argument('--force', action='store_true', help='download and write it even if it is there')
     ap.add_argument('--source', help='a key_vault.cpp already on disk (still checked by its SHA-256)')
+    ap.add_argument('--source-h', help='a key_vault.h already on disk (still checked by its SHA-256)')
     ap.add_argument('--timeout', type=float, default=60, help='download timeout, seconds (default 60)')
     a = ap.parse_args(argv)
     path = os.path.abspath(os.path.expanduser(a.out))
@@ -186,7 +214,19 @@ def main(argv=None):
             raise FetchError('key_vault.cpp is not the expected file '
                              '(SHA-256 %s, expected %s); nothing was written' % (got, KEY_VAULT_SHA256))
         keys = parse_app_keys(raw.decode('utf-8', 'replace'))
-        write_private(path, key_file_text(keys, source))
+        if a.source_h:
+            with open(a.source_h, 'rb') as f:
+                raw_h = f.read()
+            source_h = os.path.abspath(a.source_h)
+        else:
+            raw_h = download(KEY_VAULT_H_URL, a.timeout)
+            source_h = KEY_VAULT_H_URL
+        got = hashlib.sha256(raw_h).hexdigest()
+        if got != KEY_VAULT_H_SHA256:
+            raise FetchError('key_vault.h is not the expected file '
+                             '(SHA-256 %s, expected %s); nothing was written' % (got, KEY_VAULT_H_SHA256))
+        pkg = parse_pkg_key(raw_h.decode('utf-8', 'replace'))
+        write_private(path, key_file_text(keys, source, pkg, source_h))
     except (FetchError, OSError) as e:
         log('error: %s' % e)
         return 1

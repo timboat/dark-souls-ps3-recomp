@@ -42,6 +42,10 @@ self_keys.txt
 /gamedata/
 *.PFD
 /dev_flash/
+/dev_flash.partial/
+/dev_flash.fw/
+/dev_flash.fw.partial/
+__pycache__/
 /no_flash/
 /cache/
 /.venv/
