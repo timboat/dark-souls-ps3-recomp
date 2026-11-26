@@ -9,8 +9,8 @@ Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is
   3. the lifted-code patches, all idempotent: patch_lifted_jq.py (job queue push/sync -> runtime),
      patch_lifted_regions.py (Edge's loops as C loops), patch_lifted_zp.py (zero-product float sites),
      patch_lifted_fps.py (DSR_60FPS frame pacing)
-  4. FMOD's DSP plugins at their runtime LS address (lift_ls_overlays.py), when port/spu_lsovl_db or
-     logs/lsdump holds any
+  4. FMOD's DSP plugins + dev_flash codecs, lifted position-independent (lift_ls_overlays.py); extra
+     callback entries from port/spu_lsovl_db / logs/lsdump when present
 
   python tools/lift_all.py [--jobs N] [--force] [--dev-flash DIR]
 
@@ -80,16 +80,12 @@ def main():
         run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
 
-    ovl = glob.glob('port/spu_lsovl_db/*.json') + glob.glob('logs/lsdump/*.bin')
-    if ovl:
-        print('==> FMOD plugins at their LS address', flush=True)
-        os.makedirs('logs/lsdump', exist_ok=True)
-        extra = [p for p in (os.path.join(a.dev_flash, 'sys', 'external', n) for n in ('flashMP3.pic', 'flashATRAC.pic'))
-                 if os.path.isfile(p)]
-        run([py, 'tools/lift_ls_overlays.py', 'deps/ps3recomp', 'logs/lsdump', 'port/spu/images', 'port/spu']
-            + (['--extra'] + extra if extra else []))
-    else:
-        print('==> no port/spu_lsovl_db: FMOD plugins run in the SPU interpreter (choppy audio)', flush=True)
+    print('==> FMOD plugins, position-independent', flush=True)
+    os.makedirs('logs/lsdump', exist_ok=True)
+    extra = [p for p in (os.path.join(a.dev_flash, 'sys', 'external', n) for n in ('flashMP3.pic', 'flashATRAC.pic'))
+             if os.path.isfile(p)]
+    run([py, 'tools/lift_ls_overlays.py', 'deps/ps3recomp', 'logs/lsdump', 'port/spu/images', 'port/spu']
+        + (['--extra'] + extra if extra else []))
     print('==> lift done', flush=True)
 
 

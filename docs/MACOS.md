@@ -32,9 +32,9 @@ a `[controller]` section in mac/input.toml remaps them. Keyboard and mouse keep 
   `dev_flash/sys/external/` in the repo folder. Without them the game runs but its MP3 music codec is missing.
   On the Mac alone: the disc carries its firmware (`PS3_UPDATE/PS3UPDAT.PUP`, 3.70); install that PUP in RPCS3
   (`rpcs3 --installfw <PUP>`) and copy RPCS3's `dev_flash/` (~/Library/Application Support/rpcs3/dev_flash) here.
-- `port/spu_lsovl_db/`: the FMOD DSP plugins already identified on Windows (see NOTES "Choppy audio"). Copy
-  the folder over before `mac/setup.sh` and the lift step builds them in; without it the Mac collects its own
-  with `DSR_DIAG=1` (below).
+- FMOD's SPU plugins (and the dev_flash MP3/ATRAC codecs) are now lifted once from their ELFs,
+  position-independent (`spu_lifter --pic`, 2026-11-25), so they run wherever FMOD loads them: no
+  `port/spu_lsovl_db/` copy is needed. That folder only adds callback entries found in LS dumps (`DSR_DIAG=1`).
 
 ## Build
 
