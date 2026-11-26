@@ -119,6 +119,20 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   loads and plays; `[sjlj] guest longjmp ... back to its setjmp` shows the error being caught every AI update.
   How it was found: PS3_NULL_READ_STACK=2 (new: walks r20-r31 -> the AI function name), then temporary
   prints in luaG_typeerror (L = 0) and an r23 check after every call in the VM (func_00E536C0 returned it 0).
+- **Fixed: no character shadows** (user report from Firelink, 2026-11-26). Dark Souls bakes the world's shadows
+  into lightmaps; only characters go into a 2048x2048 **D16** shadow map (fmt 0xB2 = DEPTH16 linear, zeta at
+  0xED0000) sampled with depth compare (zfunc 1). live draw only took D24 depth textures from the zeta snapshot,
+  so the D16 one went to guest decode, failed and was bound WHITE (`binds[white=11.4M]` in the user's log): every
+  shadow test passed. `ld_tex_is_depth()` now accepts D16 at the four D24-only sites (compare, snapshot size,
+  zeta-before-colour, snapshot bind): white binds 0, depth binds up. Diagnostics added: LD_SHADOW_LOG=1 (each
+  sampled format / zfunc / compare verdict / zeta match once), `[tex-white]` (each format bound white once),
+  `[prim-drop]` (dropped primitive types: only 1-vertex POINTS into the 2048x720 scene, ~5k per run), and
+  LD_SURF_DUMP now also writes each zeta snapshot as .pgm with min/max/near counts.
+- Saves: Dark Souls keeps three rotating copies (01/101/201USER.DAT, plus 1USER/2USER); the Data List can hold
+  several characters -- logs/path_roo.txt picks the second slot (a 3-poll DOWN tap; a 40-poll hold auto-repeats).
+- Open (user report): depth of field "not right", fog gates, the black firebomb's fire. All three read scene depth
+  (DoF CoC, soft particles); the scene depth is a 2048x720 zeta (1024x720, 2x MSAA) the game samples as A8R8G8B8
+  (`unit 0 fmt 0xA5 2048x720 zeta=5`): check the depth-as-colour (zdepth_argb) layout / MSAA handling first.
 - Open: Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
   the per-slot state byte in its lock line (0x606BB580 / 0x606BB600, slot = r82) is 2 or 0x11, it expects 1
   or 0x12 -- another task already took that slot, likely a task started again while running ("start task 3"
