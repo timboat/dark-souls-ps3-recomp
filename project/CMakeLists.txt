@@ -262,6 +262,29 @@ if(SPU_SOURCES)
         endif()
         if(DS_AVX2 AND DS_SPU_X86)
             list(APPEND DS_SPU_OPTS "-mavx2")
+            # DS_SPU_FMA (x86, default ON with AVX2): FMA3 for SPU_FLOAT_RZ's lean forms (runtime/spu/spu_x86_rz.h,
+            # the x86 counterpart of the Mac's RZ mode). Contraction stays off, as before: only the explicit
+            # _mm_fmadd_ps of the lean fma becomes an FMA. The two runtime files that run SPU float helpers (the
+            # dispatcher with its SMC microstep, and the interpreter, which hands back to lifted code mid-run)
+            # get the same flags, so every SPU float op in a run takes the same form.
+            option(DS_SPU_FMA "x86: build the SPU float lean forms (SPU_FLOAT_RZ=1) with FMA3" ON)
+            if(DS_SPU_FMA)
+                if(MSVC)
+                    set(DS_SPU_FMA_OPTS "-mavx2;-mfma;/clang:-ffp-contract=off")
+                else()
+                    set(DS_SPU_FMA_OPTS "-mavx2;-mfma;-ffp-contract=off")
+                endif()
+                list(APPEND DS_SPU_OPTS "-mfma")
+                if(MSVC)
+                    list(APPEND DS_SPU_OPTS "/clang:-ffp-contract=off")
+                else()
+                    list(APPEND DS_SPU_OPTS "-ffp-contract=off")
+                endif()
+                set_source_files_properties(
+                    "${PS3RECOMP_DIR}/runtime/spu/spu_channels.c" "${PS3RECOMP_DIR}/runtime/spu/spu_interp.c"
+                    DIRECTORY "${PS3RECOMP_DIR}"
+                    PROPERTIES COMPILE_OPTIONS "${DS_SPU_FMA_OPTS}")
+            endif()
         endif()
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${DS_SPU_OPTS}")
     endif()

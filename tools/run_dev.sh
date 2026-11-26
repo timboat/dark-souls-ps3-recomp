@@ -9,7 +9,7 @@ EXE="$ROOT/port/build/DarkSoulsRecomp.exe"
 [ -f "$EXE" ] || { echo "not built: $EXE"; exit 2; }
 mkdir -p "$ROOT/logs" "$ROOT/hdd0" "$ROOT/hdd1" "$ROOT/port/spu_miss"
 W() { cygpath -w "$1"; }
-export PS3_TITLE="Dark Souls (ps3recomp dev)"
+export PS3_TITLE="Unhollowed - Dark Souls native port (dev)"
 export PS3_HDD0_ROOT="$(W "$ROOT/hdd0")"
 export PS3_HDD1_ROOT="$(W "$ROOT/hdd1")"
 export RSX_LIVE_DRAW=1
@@ -25,6 +25,13 @@ export SPURS_JC_EVENTS=0          # chain-done events went to every attached que
 if [ -z "${PS3_DEV_FLASH:-}" ] && [ -d "$ROOT/../deps/rpcs3/dev_flash" ]; then
   export PS3_DEV_FLASH="$(W "$(cd "$ROOT/../deps/rpcs3/dev_flash" && pwd)")"
 fi
+# The Mac's settings (mac/play.sh), the same on Windows: 60 fps with 6 Edge workers (DSR_60FPS=0: 30 fps, 2),
+# the dispatcher sleeps while idle, SPU float in round toward zero (spu_x86_rz.h), the OSK name.
+export DSR_60FPS="${DSR_60FPS:-1}"
+[ "$DSR_60FPS" = 0 ] && EDGE_DEFAULT=2 || EDGE_DEFAULT=6
+export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-$EDGE_DEFAULT}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
+export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" SPU_FLOAT_RZ="${SPU_FLOAT_RZ:-1}"
+export OSK_TEXT="${OSK_TEXT:-${DSR_NAME:-Chosen}}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
 for kv in "$@"; do export "$kv"; done
 cd "$ROOT"
 "$EXE" "$(W "$ROOT/game/PS3_GAME/USRDIR/EBOOT.elf")" > logs/run_out.txt 2> logs/run_err.txt &
