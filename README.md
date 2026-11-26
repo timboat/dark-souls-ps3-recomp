@@ -7,7 +7,29 @@
 Windows and Linux / Steam Deck from one tree.
 
 Status: private while the macOS, Linux and Windows versions are finished. macOS plays into the Undead Asylum
-(docs/MACOS.md); Windows boots to the title screen and menus.
+(docs/MACOS.md). Windows plays too (docs/WINDOWS.md): new game with a name box, character creation, the
+opening movie, the Undead Asylum at 60 fps with clean audio, saves and CONTINUE.
+
+## Playing on Windows
+
+Build with `build.bat` (docs/WINDOWS.md), then run **`PLAY.bat`**. Saves go to `saves\` in this folder; a
+crash leaves `logs\last_run_err.txt` and `logs\crash_<pid>.dmp`.
+
+Controls: an XInput controller, or keyboard + mouse:
+
+| Action | Key | Action | Key |
+|---|---|---|---|
+| Move | W A S D | Camera | mouse (click the window to capture, F1 releases) or I J K L |
+| Attack (R1) | left click | Block (L1) | right click |
+| Strong attack (R2) | Shift | Parry (L2) | Ctrl |
+| Roll / dash / back | Space | Interact / confirm | E |
+| Two-hand | F | Use item | R |
+| Lock on (R3) | Tab or middle click | L3 | C |
+| Switch items / spells | arrow keys | START / SELECT | Enter / Backspace |
+| Fullscreen | Alt+Enter or F11 | | |
+
+Settings go in the environment before `PLAY.bat` (`DSR_60FPS=0` for the original 30 fps, `DSR_NAME`,
+`DSR_GPU_WARM=0`, `DSR_MOVIES=0`); the top of `PLAY.bat` lists them.
 
 ## Install on a Mac (Apple silicon): one click
 

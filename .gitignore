@@ -50,3 +50,10 @@ __pycache__/
 /cache/
 /.venv/
 /*.log
+/saves/
+/gamedata/
+/no_flash/
+/dev_flash/
+/cache/
+/build_*.log
+/scratch/

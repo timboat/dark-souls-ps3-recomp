@@ -88,5 +88,22 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   address with every pc-derived LS address as `SPU_PIC(a)` = a + `ctx->pic_delta`, and
   `spu_lsovl_register_pic` finds the bytes around a miss and sets the delta. All 21 (19 DSPs + MP3 + ATRAC)
   are lifted from the ELFs, no dumps needed. Run 33: **0 interpreted SPU entries**, audio 0% silent, 60 fps.
+- **Playable: `PLAY.bat`** (2026-11-26). The player launch from tools/run_dev.sh's settings: D3D12 live draw,
+  60 fps (DSR_60FPS=0: 30), 6 Edge workers, SPU_FLOAT_RZ, the souls keyboard + mouse layout and XInput,
+  LD_GPU_WARM=2 on by default (DSR_GPU_WARM=0 off), HDD1 cache cleared each run, dev_flash from dev_flash\ or
+  ..\deps\rpcs3\dev_flash, saves in `saves\` (PS3_GAMEDATA_ROOT; test runs keep using gamedata\, so moving it
+  aside never touches real saves), refuses a second copy. Verified with guarded runs: CONTINUE from the title
+  loads the save ("Data List": the character, level, Northern Undead Asylum) back into the cell; with
+  OSK_TEXT unset the runtime's Windows name box asks "Enter character name" at character creation (typed
+  "Ashen" via OSK_BOX_AUTO). With a save present the title shows two more boxes first ("Last time, the game
+  may have been closed...", the PSN notice): logs/path_continue.txt presses through them.
+- Scripted walk (logs/path_walk.txt: CONTINUE, then `L`/`R` stick holds and CROSS): out of the cell door and
+  down the corridor, 60.0 fps in 46 of 48 five-second windows, nothing interpreted (run 39).
+- One silent death in ~10 runs (run 37, the Asylum's first load, right after `[sem] create id=12`, as live
+  draw makes the scene's render targets): no [CRASH] line, no WER event, not a window close. The repeat ran
+  clean. A stack overflow dies exactly like that (the unhandled filter never runs), so boot_main now writes
+  `logs\crash_<pid>.dmp` for stack overflow / heap corruption / /GS (a vectored handler, the dump from a
+  fresh thread) and for every crash the filter reports; `PS3_CRASH_TEST=1` overflows a thread at startup to
+  check it (dump written, 1.1 MB).
 - Next: check the Asylum picture against the Mac (ghost,
   Edge holes), measure fps further in, saves / LOAD GAME, then packaging (SETUP / PLAY).
