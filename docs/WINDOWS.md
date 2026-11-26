@@ -149,6 +149,13 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   after the task's ready/enabled bits are cleared, and concurrently running taskset tasks get distinct
   cellSpursGetCurrentSpuId numbers 0-5 (LS 0x1C8; all were 0). Runs 75-77: 0 halts (17 in the 9 runs before);
   new-game route unchanged (60 fps, audio 0% silent). Switches: TS_RUN_STATE=0, SPU_VSPU=0; TS_EXIT_HIST=1.
+- **Launcher** (2026-11-26): `UnhollowedLauncher.exe` next to PLAY.bat (project/launcher, built by build.bat and
+  copied to the repo root). The Demon's Souls launcher's look (frameless, dark, Georgia, gold rules) with this port's
+  settings: Resolution 1x-4x (LD_RES_SCALE 1/1.25/1.5/2/3/4; 1x = 1280x720 targets), Frame rate 60 / 30 (DSR_60FPS),
+  Fullscreen (DES_FULLSCREEN), Keep the GPU warm (DSR_GPU_WARM, default on), Saves / Logs links. Saved in
+  launcher.ini; starts PLAY.bat hidden with DSR_LAUNCHER=1 (no pause / choice prompts), hides while the game runs and
+  reports a non-zero exit with the log path. --play = the saved settings without the window. Checked: the env it
+  passes (stub PLAY.bat), 2x at Firelink (2560x1440, 60 fps, sharp), 30 fps at 1.5x (steady 30.0).
 - Frame rate note: the firebomb route ends facing the Firelink ruins at ~52 fps (other views 60) -- view-dependent,
   not a regression; worth a profile later.
 - Old note on the Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:

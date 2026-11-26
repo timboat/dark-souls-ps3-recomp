@@ -418,9 +418,8 @@ foreach(u IN LISTS DS_PPU_O2_UNITS)
 endforeach()
 
 # ---------------------------------------------------------------------------
-# DemonsSoulsLauncher.exe (launcher/): the settings window, copied next to
-# PLAY.bat. Windows hosts only (also with DS_XWIN=1): Linux plays through
-# linux/play.sh.
+# UnhollowedLauncher.exe (launcher/): the settings window (resolution, frame
+# rate, fullscreen, GPU keep-warm), copied next to PLAY.bat. Windows hosts only.
 # ---------------------------------------------------------------------------
 if(WIN32 AND CMAKE_HOST_WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/launcher")
     add_subdirectory(launcher)
