@@ -414,10 +414,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..4d12a09b 100644
+index ffb6e54e..b9c21516 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,663 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,676 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -914,8 +914,16 @@ index ffb6e54e..4d12a09b 100644
 +    const int by_present = mode && mode[0] == '2';
 +    extern u32 rsx_live_draw_get_frames(void);
 +    u32 last = 0; unsigned still = 0; int dumped = 0;
++    /* DSR_HANGDUMP_TRACE=1: once a second, the frame bookkeeping -- flips requested, frames presented, label
++     * 0xFF (Dark Souls' frame fence) and the FIFO get / put -- to see when the game pulls ahead of the screen */
++    const char* tr = getenv("DSR_HANGDUMP_TRACE");
++    const int trace = tr && tr[0] == '1';
++    unsigned tick = 0;
 +    for (;;) {
 +        dsjq_sleep_ms(250);
++        if (trace && (++tick & 3u) == 0)
++            fprintf(stderr, "[frames] req %u presented %u labelFF %u get %08X put %08X\n", cellGcm_flip_request_count(),
++                    rsx_live_draw_get_frames(), vm_read32(0x20000FF0u), vm_read32(0x20002004u), vm_read32(0x20002000u));
 +        const u32 f = by_present ? rsx_live_draw_get_frames() : cellGcm_flip_request_count();
 +        if (f != last) { last = f; still = 0; dumped = 0; continue; }
 +        if (f < 200 || dumped || ++still < 8) continue;
@@ -972,6 +980,11 @@ index ffb6e54e..4d12a09b 100644
 +        hd_row("dispcmd", 0x01ADBB80, 0x80);
 +        { const u32 p = vm_read32(0x01ADBB80); if (p && p < 0x40000000u) hd_row("dispcmd->", p, 0x80); }
 +        gcm_hang_dump();
++        /* where the SPU programs are: the command dispatcher (image 2, spu_0001, writes PUT), Havok (8),
++         * FMOD (10), Edge zlib (1) -- ten samples of each, 50 ms apart, show the loop a stalled one spins in */
++        { extern void spu_debug_sample_image(int, int, unsigned);
++          const int imgs[] = { 2 };   /* only long-lived contexts: a per-task one (Havok's) may be freed */
++          for (unsigned k = 0; k < sizeof imgs / sizeof imgs[0]; k++) spu_debug_sample_image(imgs[k], 10, 50); }
 +        { extern void gcm_park_dbg_dump_now(void); gcm_park_dbg_dump_now(); }
 +        { extern void spu_taskset_debug_dump(void); spu_taskset_debug_dump(); }
 +        fflush(stderr);
@@ -1106,10 +1119,10 @@ index d626d4aa..0f1eef1e 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..702a3d40 100644
+index 99f5da2d..b8f3050f 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
-@@ -1010,6 +1010,66 @@ static u32 gcm_io2ea(u32 io)
+@@ -1010,6 +1010,82 @@ static u32 gcm_io2ea(u32 io)
  /* For the RSX method layer: semaphores aimed at main memory carry IO offsets. */
  u32 gcm_io_offset_to_ea(u32 io) { return gcm_io2ea(io); }
  
@@ -1118,6 +1131,22 @@ index 99f5da2d..702a3d40 100644
 +int g_gcm_park_dbg = 0;
 +__attribute__((constructor)) static void gcm_park_dbg_init(void) { const char* e = getenv("GCM_PARK_DBG"); g_gcm_park_dbg = (e && *e && *e != '0'); }
 +#define PARK_DBG_N 262144
++/* Label 0xFF tripwire (DSR_HANGDUMP set): Dark Souls throttles on label 0xFF (its frame fence, ~flip requests+20).
++ * A writer that puts it far past what the renderer has presented lets the game lap its command ring. Log who. */
++extern u32 rsx_live_draw_get_frames(void);
++u32 cellGcm_flip_request_count(void);
++void gcm_label_ff_check(const char* who, u32 ea, u32 size, u32 value, int img, u32 pc)
++{
++    static int on = -1; if (on < 0) on = getenv("DSR_HANGDUMP") ? 1 : 0;
++    const u32 la = GCM_LABEL_GUEST_BASE + 0xFFu * GCM_LABEL_STRIDE;
++    if (!on || la < ea || la + 4 > ea + size) return;
++    if (size > 4) value = vm_read32(la);
++    const u32 pres = rsx_live_draw_get_frames();
++    if (!pres || value < pres + 40u) return;
++    static int n = 0; if (n++ >= 30) return;
++    fprintf(stderr, "[label-ff] %s wrote %u (presented %u, flip requests %u) img=%d pc=%05X ea=%08X size=%u\n",
++            who, value, pres, cellGcm_flip_request_count(), img, pc, ea, size);
++}
 +static struct { u32 seq, ea, size, lsa, pc, img, ms; } s_pd[PARK_DBG_N];
 +static volatile u32 s_pd_seq;
 +void gcm_park_dbg_note_put(int img, u32 pc, u32 lsa, u32 ea, u32 size)
@@ -1176,7 +1205,7 @@ index 99f5da2d..702a3d40 100644
  /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
   * recycle path teleports these when it resets a ring without a JUMP command. */
  /* Milliseconds on a monotonic clock, for the runtime's own timeouts and rate
-@@ -1029,6 +1089,7 @@ unsigned long long ps3_ms_now(void)
+@@ -1029,6 +1105,7 @@ unsigned long long ps3_ms_now(void)
  static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
  static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
  static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
@@ -1184,7 +1213,7 @@ index 99f5da2d..702a3d40 100644
  /* The park the walker is waiting on (0 = none), the `put` it saw there, and
   * since when it has stood with that put: the jump-park grace in the walker. */
  static u32 park_off, park_put;
-@@ -1345,6 +1406,22 @@ static void nv3089_blit(void)
+@@ -1345,6 +1422,22 @@ static void nv3089_blit(void)
      u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
               : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
      u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
@@ -1207,7 +1236,7 @@ index 99f5da2d..702a3d40 100644
      if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
      /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
       * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
-@@ -1585,7 +1662,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+@@ -1585,7 +1678,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
   * chain that led there rather than raw memory around it. */
  #define GCM_TRACE_N 64
  static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
@@ -1217,7 +1246,15 @@ index 99f5da2d..702a3d40 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -1888,6 +1966,39 @@ void* cellGcm_fifo_kick_event(void)
+@@ -1773,6 +1867,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+                 else if (m == 0x6Cu) {
+                     atomic_thread_fence(memory_order_release);
+                     vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
++                    gcm_label_ff_check("resync replay", GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), 4, v, -1, io);
+                     labels++;
+                 } else if (m == 0x01A4u || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
+                     rsx_process_method(&s_resync_state, m, v);
+@@ -1888,6 +1983,43 @@ void* cellGcm_fifo_kick_event(void)
      return (void*)s_gcm_kick_ev;
  }
  
@@ -1230,8 +1267,12 @@ index 99f5da2d..702a3d40 100644
 +u32 gcm_ea_to_io(u32 ea) { return gcm_ea2io(ea); }
 +/* DSR_HANGDUMP (libs/spurs/cellSpursJq.c): the walker's view at a stall -- put / get / ref, where it is
 + * and the words there. Racy reads from another thread; diagnostics only. */
++/* cellGcmAddressToOffset keeps its last 16 conversions here (see there) */
++static struct { u32 ea, off, rc; } s_a2o_ring[16]; static volatile u32 s_a2o_n;
 +void gcm_hang_dump(void)
 +{
++    for (u32 k = 0; k < 16; k++) { const u32 j = (s_a2o_n + k) % 16u; if (!s_a2o_ring[j].ea) continue;
++        fprintf(stderr, "[hang] a2o ea=%08X -> off=%08X rc=%08X\n", s_a2o_ring[j].ea, s_a2o_ring[j].off, s_a2o_ring[j].rc); }
 +    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR), get = vm_read32(GCM_CONTROL_GUEST_ADDR + 4),
 +              ref = vm_read32(GCM_CONTROL_GUEST_ADDR + 8);
 +    fprintf(stderr, "[hang] gcm put=%08X get=%08X ref=%08X walker=%08X (ea %08X) flips=%u label[FF]=%08X\n", put, get, ref,
@@ -1257,7 +1298,7 @@ index 99f5da2d..702a3d40 100644
  /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
   * the kick above was created, signalled -- and waited on by nobody, so a
   * starved guest still paid the full tick. Waiting here instead costs nothing
-@@ -2370,6 +2481,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2370,6 +2502,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -1265,7 +1306,7 @@ index 99f5da2d..702a3d40 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2518,8 +2630,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2518,8 +2651,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -1278,7 +1319,7 @@ index 99f5da2d..702a3d40 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,12 +2810,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2696,12 +2831,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -1300,7 +1341,41 @@ index 99f5da2d..702a3d40 100644
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
-@@ -4569,14 +4692,29 @@ u32 cellGcmGetVBlankCount(void)
+@@ -2799,6 +2943,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                             vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
+                         atomic_thread_fence(memory_order_release);
+                         vm_write32(la, v);
++                        gcm_label_ff_check("walker RELEASE", la, 4, v, -1, s_fifo_getoff);
+                         { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
+                             fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
+                     }
+@@ -3613,6 +3758,7 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
+     /* Wait until the label reaches the expected value (instant in HLE). Labels
+      * live in guest memory (see cellGcmGetLabelAddress) so the game can poll. */
+     vm_write32(GCM_LABEL_GUEST_BASE + labelIndex * GCM_LABEL_STRIDE, labelValue);
++    gcm_label_ff_check("SetFlipCommandWithWaitLabel (immediate)", GCM_LABEL_GUEST_BASE + labelIndex * GCM_LABEL_STRIDE, 4, labelValue, -1, 0);
+ 
+     return cellGcmSetFlipCommand(bufferId);
+ }
+@@ -3738,7 +3884,17 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
+ /* NID: 0xDB769B32 */
+ static u32 gcm_io_alloc(u32 size);   /* defined below */
+ 
++/* The last 16 conversions (address, result, return code), printed by gcm_hang_dump: a title that flushes from
++ * the PPU (its own cellGcmFlush: put = AddressToOffset(context->current)) stores a stale offset when this fails. */
++static s32 gcm_address_to_offset_impl(u32 address, u32* offset);
+ s32 cellGcmAddressToOffset(u32 address, u32* offset)
++{
++    const s32 rc = gcm_address_to_offset_impl(address, offset);
++    const u32 off_ea = (u32)(uintptr_t)offset, i = s_a2o_n++ % 16u;
++    s_a2o_ring[i].ea = address; s_a2o_ring[i].off = off_ea ? vm_read32(off_ea) : 0xFFFFFFFFu; s_a2o_ring[i].rc = (u32)rc;
++    return rc;
++}
++static s32 gcm_address_to_offset_impl(u32 address, u32* offset)
+ {
+     /* `offset` is a GUEST address; write big-endian via vm_write32. */
+     uint32_t off_ea = (uint32_t)(uintptr_t)offset;
+@@ -4569,14 +4725,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -2086,6 +2161,93 @@ index 675adacd..e1a9bab2 100644
  void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
  
  /* --- test hooks ---------------------------------------------------------- */
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1c096137..41c9fe07 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -22,7 +22,7 @@
+ #include "rsx_live_draw.h"
+ #include "ps3emu/yz_runtime_config.h"
+ #include "ps3emu/yz_frontier_trace.h"
+-#include "ps3emu/log_first.h"
++#include "ps3emu/log_first.h"
+ 
+ #if !defined(_WIN32)
+ 
+@@ -124,9 +124,9 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #if defined(YZ_PERF_CLEAN) || defined(_MSC_VER)
+ #define LD_DIAG_ENABLED(name) 0
+ #else
+-/* Cached per call site: several of these sit on per-draw paths. */
+-#define LD_DIAG_ENABLED(name) ({ static int _ld_diag = -1; \
+-    if (_ld_diag < 0) _ld_diag = getenv(name) != NULL; _ld_diag; })
++/* Cached per call site: several of these sit on per-draw paths. */
++#define LD_DIAG_ENABLED(name) ({ static int _ld_diag = -1; \
++    if (_ld_diag < 0) _ld_diag = getenv(name) != NULL; _ld_diag; })
+ #endif
+ #include <string.h>
+ 
+@@ -357,7 +357,7 @@ typedef struct {
+     u8  tp_lod;         /* tp_state 2: log2(replacement width / guest width), see sampler_slot_tp */
+     u8  rearms;         /* times refreshes was reset for new art (saturating; dumps re-arm at most 8 times) */
+     u8  kbm_shown;      /* the icon set it is set up for: 0 = PS3 art, 1 = keyboard / mouse, 2 = Xbox (fix 163) */
+-    int kbm_idx;        /* texture pack slot of its keyboard / mouse icons (<dir>\kbm), -1 none (fix 91) */
++    int kbm_idx;        /* texture pack slot of its keyboard / mouse icons (<dir>\kbm), -1 none (fix 91) */
+     int xbox_idx;       /* texture pack slot of its Xbox button icons (<dir>\xbox), -1 none (fix 163) */
+ } texcache_t;
+ typedef struct {
+@@ -2741,7 +2741,15 @@ static int ld_kick_now(void)
+     }
+     ld_occ_resolve();
+     ld_ts_close();
+-    if (FAILED(g.list->lpVtbl->Close(g.list))) { g.ready = 0; return 0; }
++    { const HRESULT close_hr = g.list->lpVtbl->Close(g.list);
++      if (FAILED(close_hr)) {
++          /* This one used to switch the renderer off without a word (Dark Souls: presents stopped at the
++           * Asylum's first load while the game ran on). */
++          fprintf(stderr, "[d3d-fail] kick command-list Close hr=0x%08lX frame=%u\n",
++                  (unsigned long)close_hr, g_ld_frames);
++          ld_dump_dred("KickClose", close_hr);
++          g.ready = 0; return 0;
++      } }
+     ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
+     ld_ecl(lists, "ecl k");   /* fix 129 */
+     g.queue->lpVtbl->Signal(g.queue, g.fence, ++g.fence_value);
+@@ -5743,8 +5751,23 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     D3D12_TEXTURE_COPY_LOCATION s = {0}, d = {0};
+     s.pResource = src; s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+     d.pResource = dst; d.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+-    D3D12_BOX box = { sx * bsc, sy * bsc, 0, (sx + w) * bsc, (sy + h) * bsc, 1 };
+-    g.list->lpVtbl->CopyTextureRegion(g.list, &d, dx * bsc, dy * bsc, 0, &s, &box);
++    /* sq is the resolution scale in quarters (4 = 1x): scale with ld_sd, and
++     * clamp to both surfaces' host sizes. Multiplying by sq made the box 4x too
++     * big at 1x, CopyTextureRegion ran past the texture, the command list's
++     * Close failed with E_INVALIDARG and the renderer switched itself off at
++     * the Asylum's first scene copy (Windows fix, Unhollowed). */
++    D3D12_BOX box = { ld_sd(sx, bsc), ld_sd(sy, bsc), 0, ld_sd(sx + w, bsc), ld_sd(sy + h, bsc), 1 };
++    const u32 bdx = ld_sd(dx, bsc), bdy = ld_sd(dy, bsc);
++    {
++        const u32 smw = LD_HW(&g.surfaces[si]), smh = LD_HH(&g.surfaces[si]);
++        const u32 dmw = LD_HW(&g.surfaces[di]), dmh = LD_HH(&g.surfaces[di]);
++        if (box.right > smw) box.right = smw;
++        if (box.bottom > smh) box.bottom = smh;
++        if (box.right > box.left && bdx + (box.right - box.left) > dmw) box.right = box.left + (dmw > bdx ? dmw - bdx : 0);
++        if (box.bottom > box.top && bdy + (box.bottom - box.top) > dmh) box.bottom = box.top + (dmh > bdy ? dmh - bdy : 0);
++    }
++    if (box.right > box.left && box.bottom > box.top)
++        g.list->lpVtbl->CopyTextureRegion(g.list, &d, bdx, bdy, 0, &s, &box);
+     for (int k = 0; k < 2; k++) {
+         b[k].Transition.StateBefore = b[k].Transition.StateAfter;
+         b[k].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+@@ -11881,7 +11904,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                   fprintf(stderr, "\n");
+               }
+           } }
+-        if (sampled < 0 && LD_DIAG_ENABLED("LD_ALIAS_DBG")) {
++        if (sampled < 0 && LD_DIAG_ENABLED("LD_ALIAS_DBG")) {
+             static u32 n_dbg = 0;
+             if (PS3_LOG_FIRST(n_dbg, 24)) {
+                 fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
 index fda600ed..93b885da 100644
 --- a/libs/video/rsx_metal_backend.m
@@ -2935,7 +3097,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..e1bcca30 100644
+index b2cb61eb..8121fded 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -3018,7 +3180,38 @@ index b2cb61eb..e1bcca30 100644
  #else
      (void)outer;
  #endif
-@@ -469,7 +512,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+@@ -288,8 +331,30 @@ static void spu_honour_stop_request(spu_context* ctx)
+ 
+ /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
+  * (via spu_halt), 0 if it returned normally. */
++/* Debug registry: the last context that ran each image (spu_debug_sample_image, for hang dumps). Written on
++ * every run, read only by a dump thread; a stale pointer is harmless there (contexts are never freed while a
++ * title runs, and only fields are read). */
++static spu_context* volatile s_dbg_ctx_by_image[64];
++void spu_debug_sample_image(int image_id, int samples, unsigned gap_ms)
++{
++    if (image_id < 0 || image_id >= 64) return;
++    spu_context* c = s_dbg_ctx_by_image[image_id];
++    if (!c) { fprintf(stderr, "[spu-sample] img=%d: never ran\n", image_id); return; }
++    for (int s = 0; s < samples; s++) {
++        const uint32_t pc = c->pc & SPU_LS_MASK;
++        fprintf(stderr, "[spu-sample] img=%d #%d pc=%05X lr=%05X r3=%08X r4=%08X r5=%08X r6=%08X sp=%05X status=%d stop=%X LS[pc]:",
++                image_id, s, pc, c->gpr[0]._u32[0] & SPU_LS_MASK, c->gpr[3]._u32[0], c->gpr[4]._u32[0], c->gpr[5]._u32[0],
++                c->gpr[6]._u32[0], c->gpr[1]._u32[0] & SPU_LS_MASK, (int)c->status, (unsigned)c->stop_code);
++        for (uint32_t o = 0; o < 16 && pc + o + 3 < SPU_LS_SIZE; o += 4)
++            fprintf(stderr, " %02X%02X%02X%02X", c->ls[pc+o], c->ls[pc+o+1], c->ls[pc+o+2], c->ls[pc+o+3]);
++        fprintf(stderr, "\n");
++        if (s + 1 < samples) Sleep(gap_ms);
++    }
++}
++
+ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+ {
++    if (ctx && ctx->image_id >= 0 && ctx->image_id < 64) s_dbg_ctx_by_image[ctx->image_id] = ctx;
+     const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
+     int halted = 0;
+     /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
+@@ -469,7 +534,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
  #else
  static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
  #endif
@@ -3034,7 +3227,7 @@ index b2cb61eb..e1bcca30 100644
  {
      uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
      if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
-@@ -530,9 +581,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -530,9 +603,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -3055,7 +3248,7 @@ index b2cb61eb..e1bcca30 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
-@@ -933,6 +995,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +1017,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -3063,7 +3256,7 @@ index b2cb61eb..e1bcca30 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1202,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1224,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -3072,7 +3265,7 @@ index b2cb61eb..e1bcca30 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1256,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1278,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -3081,7 +3274,7 @@ index b2cb61eb..e1bcca30 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1554,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1576,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -3143,7 +3336,7 @@ index b2cb61eb..e1bcca30 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1617,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1639,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -3192,7 +3385,7 @@ index b2cb61eb..e1bcca30 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2806,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2828,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -3237,7 +3430,7 @@ index b2cb61eb..e1bcca30 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3824,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3846,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -3249,7 +3442,7 @@ index b2cb61eb..e1bcca30 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3932,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3954,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -3363,10 +3556,10 @@ index d2bc7bbf..c96350c6 100644
  /* ---------------------------------------------------------------------------
   * Preferred slot extraction
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 3b291330..9eae4962 100644
+index 3b291330..28056059 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
-@@ -721,14 +721,29 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -721,14 +721,33 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                         || (((lsa ^ (uint32_t)ea) & 15) != 0)
                         || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
            if (malformed) {
@@ -3382,6 +3575,10 @@ index 3b291330..9eae4962 100644
                            lsa, (uint32_t)ea, size);
                return 0;
            } } }
++    /* DSR_HANGDUMP: an SPU PUT over RSX label 0xFF (cellGcmSys.c gcm_label_ff_check) */
++    { extern void gcm_label_ff_check(const char*, uint32_t, uint32_t, uint32_t, int, uint32_t);
++      if ((cmd & 0x20) && !(cmd & 0x40) && (uint32_t)ea <= 0x20000FF0u && (uint32_t)ea + size > 0x20000FF0u)
++          gcm_label_ff_check("SPU PUT", (uint32_t)ea, size, 0, spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK); }
 +    /* GCM_PARK_DBG: remember recent SPU PUTs so a FIFO park the walker gives up
 +     * on can say which SPU writes landed around it (cellGcmSys.c). */
 +    { extern int g_gcm_park_dbg; extern void gcm_park_dbg_note_put(int, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -3398,7 +3595,7 @@ index 3b291330..9eae4962 100644
      /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
      if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
      /* Validate size */
-@@ -1706,6 +1721,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
+@@ -1706,6 +1725,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
                    s_since = now;
                    if (s_log) spu_dma_repeat_log_start(spu);
                }

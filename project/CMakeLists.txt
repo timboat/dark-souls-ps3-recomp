@@ -453,3 +453,10 @@ if(APPLE)
         "-framework AppKit" "-framework Metal" "-framework QuartzCore" "-framework IOSurface")
     install(TARGETS ${PROJECT_NAME}_window RUNTIME DESTINATION bin)
 endif()
+
+# DS_LINK_MAP (Windows, default ON): a linker map next to the exe (function -> address), so the watchdog's raw return
+# addresses ("ret rva=0x...") in a hang dump can be named without a PDB.
+option(DS_LINK_MAP "Write a linker map (DarkSoulsRecomp.map) for naming hang-dump addresses" ON)
+if(MSVC AND DS_LINK_MAP)
+    target_link_options(${PROJECT_NAME} PRIVATE "/MAP:$<TARGET_FILE_DIR:${PROJECT_NAME}>/${PROJECT_NAME}.map")
+endif()
