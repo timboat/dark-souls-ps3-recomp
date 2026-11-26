@@ -80,5 +80,13 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   Asylum cell with the HUD, **60.0 fps**, no hang dumps.
 - New diagnostics kept: `DSR_HANGDUMP=2` (dump when presents stop), `DSR_HANGDUMP_TRACE=1`, the
   AddressToOffset ring in the GCM hang dump, a label-0xFF tripwire, `DS_LINK_MAP` (port/build/DarkSoulsRecomp.map).
-- Next: lift the two FMOD plugin entries (0x20F20, 0x19558), check the Asylum picture against the Mac (ghost,
+- **FMOD plugins lifted position-independent.** The two leftover entries were the dev_flash MP3 decoder
+  (flashMP3.pic, 0x20F20) and spu_0012 (0x19558). Lifting them at their address only moved the miss: the next
+  run another plugin sat in that LS region (0x19710/0x197D0, ~540 interpreted entries/s), because FMOD loads
+  plugins from an LS heap (the same plugin was seen at two bases). Their .text is position-independent (a
+  dump's copy is byte-identical to the ELF), so `spu_lifter --pic` now lifts each plugin once at its ELF
+  address with every pc-derived LS address as `SPU_PIC(a)` = a + `ctx->pic_delta`, and
+  `spu_lsovl_register_pic` finds the bytes around a miss and sets the delta. All 21 (19 DSPs + MP3 + ATRAC)
+  are lifted from the ELFs, no dumps needed. Run 33: **0 interpreted SPU entries**, audio 0% silent, 60 fps.
+- Next: check the Asylum picture against the Mac (ghost,
   Edge holes), measure fps further in, saves / LOAD GAME, then packaging (SETUP / PLAY).

@@ -36,6 +36,9 @@ prerequisites (asking first), runs the steps below and then offers PLAY. See mac
 - `dev_flash/`: the PS3 firmware the game loads its MP3 / ATRAC codecs from (FMOD's music), made by
   `tools/install_firmware.py` from the disc's own `PS3_UPDATE/PS3UPDAT.PUP` (3.70) -- the `firmware` step. No
   RPCS3 needed; the result is byte-identical to RPCS3's install of the same PUP.
+- FMOD's SPU plugins (and the dev_flash MP3/ATRAC codecs) are lifted once from their ELFs, position-independent
+  (`spu_lifter --pic`, 2026-11-25), so they run wherever FMOD loads them: no `port/spu_lsovl_db/` copy is needed.
+  That folder only adds callback entries found in LS dumps (`DSR_DIAG=1`).
 - A decrypted disc image (made on a PS3, or a dumper's "decrypt" option) needs no disc key:
   `tools/iso_extract.py <image> status` tells which kind an image is.
 

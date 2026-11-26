@@ -3097,7 +3097,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..8121fded 100644
+index b2cb61eb..978e3c7c 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -3385,7 +3385,7 @@ index b2cb61eb..8121fded 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2828,44 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2828,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -3394,7 +3394,7 @@ index b2cb61eb..8121fded 100644
 + * valid while LS[lsa, lsa+size) holds exactly `bytes` (the relocated .text, from an LS dump).
 + * spu_lsovl_lookup runs only on a dispatch miss, so the compare (a few KB) is paid instead of
 + * interpreting the plugin. Registration happens from constructors, before any SPU runs. */
-+typedef struct { int image_id; uint32_t lsa, size; const uint8_t* bytes; } spu_lsovl;
++typedef struct { int image_id; uint32_t lsa, size; const uint8_t* bytes; int pic; uint32_t last; } spu_lsovl;
 +#define SPU_LSOVL_MAX 64
 +static spu_lsovl s_lsovl[SPU_LSOVL_MAX];
 +static int s_lsovl_n;
@@ -3403,7 +3403,40 @@ index b2cb61eb..8121fded 100644
 +    if (s_lsovl_n >= SPU_LSOVL_MAX || !size || lsa >= SPU_LS_SIZE || size > SPU_LS_SIZE - lsa) return;
 +    s_lsovl[s_lsovl_n].image_id = image_id; s_lsovl[s_lsovl_n].lsa = lsa;
 +    s_lsovl[s_lsovl_n].size = size; s_lsovl[s_lsovl_n].bytes = bytes;
++    s_lsovl[s_lsovl_n].pic = 0; s_lsovl[s_lsovl_n].last = lsa;
 +    __atomic_store_n(&s_lsovl_n, s_lsovl_n + 1, __ATOMIC_RELEASE);
++}
++/* spu_lsovl_register_pic(image_id, lsa, size, bytes): position-independent code (spu_lifter --pic)
++ * lifted at `lsa` (its ELF address). It is used wherever LS holds exactly `bytes` at a 16-byte aligned
++ * base around the missed pc; the lookup sets ctx->pic_delta = base - lsa, which the lifted code adds to
++ * every LS address it derives from its own pc. FMOD loads its DSP/codec plugins wherever its LS heap
++ * has room, so the base differs from run to run and a per-address lift kept missing. */
++void spu_lsovl_register_pic(int image_id, uint32_t lsa, uint32_t size, const uint8_t* bytes)
++{
++    if (s_lsovl_n >= SPU_LSOVL_MAX || size < 16 || size > SPU_LS_SIZE) return;
++    s_lsovl[s_lsovl_n].image_id = image_id; s_lsovl[s_lsovl_n].lsa = lsa;
++    s_lsovl[s_lsovl_n].size = size; s_lsovl[s_lsovl_n].bytes = bytes;
++    s_lsovl[s_lsovl_n].pic = 1; s_lsovl[s_lsovl_n].last = lsa;
++    __atomic_store_n(&s_lsovl_n, s_lsovl_n + 1, __ATOMIC_RELEASE);
++}
++/* Base of a --pic overlay covering pc in this LS, or ~0u. The last base it was found at is tried
++ * first (FMOD keeps a plugin where it loaded it), then every 16-byte aligned base whose range holds pc. */
++static uint32_t spu_lsovl_pic_base(spu_lsovl* o, const uint8_t* ls, uint32_t pc)
++{
++    uint32_t b = __atomic_load_n(&o->last, __ATOMIC_RELAXED);
++    if (pc >= b && pc - b < o->size && b + o->size <= SPU_LS_SIZE && memcmp(ls + b, o->bytes, o->size) == 0)
++        return b;
++    uint32_t w0; memcpy(&w0, o->bytes, 4);
++    const uint32_t lo = pc >= o->size ? pc - o->size + 1 : 0;
++    for (b = pc & ~15u;; b -= 16) {
++        if (b + o->size <= SPU_LS_SIZE && memcmp(ls + b, &w0, 4) == 0 &&
++            memcmp(ls + b, o->bytes, o->size) == 0) {
++            __atomic_store_n(&o->last, b, __ATOMIC_RELAXED);
++            return b;
++        }
++        if (b < lo + 16) break;
++    }
++    return ~0u;
 +}
 +void* spu_lsovl_lookup(spu_context* ctx, uint32_t pc)
 +{
@@ -3412,7 +3445,19 @@ index b2cb61eb..8121fded 100644
 +    if (s_off) return NULL;
 +    const int n = __atomic_load_n(&s_lsovl_n, __ATOMIC_ACQUIRE);
 +    for (int i = 0; i < n; i++) {
-+        const spu_lsovl* o = &s_lsovl[i];
++        spu_lsovl* o = &s_lsovl[i];
++        if (o->pic) {
++            const uint32_t b = spu_lsovl_pic_base(o, ctx->ls, pc);
++            if (b == ~0u) continue;
++            void* fn = (void*)spu_lookup(pc - b + o->lsa, o->image_id);
++            if (!fn) continue;
++            ctx->pic_delta = b - o->lsa;
++            static int _np = 0;
++            if (PS3_LOG_FIRST(_np, 32))
++                fprintf(stderr, "[spu-lsovl] img=%d LS 0x%05X -> pic overlay image %d at base 0x%05X (ELF 0x%X+0x%X)\n",
++                        ctx->image_id, pc, o->image_id, b, o->lsa, o->size);
++            return fn;
++        }
 +        if (pc < o->lsa || pc - o->lsa >= o->size) continue;
 +        if (memcmp(ctx->ls + o->lsa, o->bytes, o->size) != 0) continue;
 +        void* fn = (void*)spu_lookup(pc, o->image_id);
@@ -3430,7 +3475,7 @@ index b2cb61eb..8121fded 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3846,11 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3891,11 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -3442,7 +3487,7 @@ index b2cb61eb..8121fded 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +3954,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +3999,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -3479,10 +3524,10 @@ index b2cb61eb..8121fded 100644
                return;
            } }
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index d2bc7bbf..c96350c6 100644
+index d2bc7bbf..d42821ec 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
-@@ -442,6 +442,11 @@ typedef struct spu_context {
+@@ -442,6 +442,15 @@ typedef struct spu_context {
      volatile int      lr_waiting;
      volatile long     lr_seq;
      volatile uint64_t lr_notify_ns;
@@ -3491,10 +3536,14 @@ index d2bc7bbf..c96350c6 100644
 +     * The thread-local cache it replaces was invalidated by every other context's release, and each miss
 +     * took the registry's rwlock -- with ~9k Edge jobs/s, contended on every DMA. */
 +    void*             mfc_engine_cache;
++    /* Position-independent overlays (spu_lifter --pic, spu_lsovl_register_pic): the code was lifted at
++     * its ELF address and runs at that address + pic_delta. Set by spu_lsovl_lookup on each entry; only
++     * --pic code reads it. At the end so no other offset moves. */
++    uint32_t          pic_delta;
  } spu_context;
  
  /* event_status is written from more than one host thread: the SPU's own
-@@ -563,7 +568,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -563,7 +572,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * words and ctx->image_id/policy_mode/ls cannot be kept in registers across
   * them. Three gates (probe word, image_id==2 && policy_mode, watch count) were
   * 4 loads and 3 branches per lqd in a retail title's hottest job; one is a
@@ -3508,7 +3557,7 @@ index d2bc7bbf..c96350c6 100644
  
  /* The diagnostic gates the inline helpers below read. Defined here rather than
   * in spu_channels.c, as one merged definition per program (selectany / weak),
-@@ -639,8 +649,10 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
+@@ -639,8 +653,10 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
  static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
  {
      u128 v;
@@ -3519,7 +3568,7 @@ index d2bc7bbf..c96350c6 100644
      lsa &= SPU_LS_MASK & ~0xFu;
      const uint8_t* p = &ctx->ls[lsa];
  #if defined(__ARM_NEON)
-@@ -756,9 +768,35 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+@@ -756,9 +772,35 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
          p[i*4 + 3] = (uint8_t)w;
      }
  #endif
@@ -5198,3 +5247,158 @@ index 0ff11625..a0e36907 100644
              atomic_store(&g.ctl->pace_refreshes, (uint32_t)g.pace_k);
              const double now = CACurrentMediaTime();
              if (g.pace_k >= 2 && g.last_shown > 0) {
+diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
+index 35d8d428..002d5de1 100644
+--- a/tools/spu_lifter.py
++++ b/tools/spu_lifter.py
+@@ -529,6 +529,17 @@ class SPULifter:
+         # compute_link_returns(). Emitted as `return;` so they compose with the
+         # brsl->C-call nesting instead of branching to an unregistered PC.
+         self.link_return: set = set()
++        # --pic: the code is position-independent (only relative branches/loads; FMOD's SPU plugins),
++        # lifted once at its ELF address and run wherever the title placed it. Every LS address the
++        # lifter itself emits (links, return pcs, branch pcs, lqr/stqr) becomes SPU_PIC(a) =
++        # a + ctx->pic_delta; the runtime (spu_lsovl_register_pic) sets pic_delta on entry.
++        self.pic = False
++
++    def _pa(self, v: int, mask: int = 0) -> str:
++        """An LS address the code computes relative to its own pc, as emitted C."""
++        if not self.pic:
++            return f"0x{(v & mask) if mask else v:X}"
++        return f"(SPU_PIC(0x{v:X}) & 0x{mask:X}u)" if mask else f"SPU_PIC(0x{v:X})"
+ 
+     # ------------------------------------------------------------------ #
+     def lift_function(self, insns: list[SPUInstruction],
+@@ -559,7 +570,7 @@ class SPULifter:
+             if insn.addr in merged_starts:
+                 func.body_lines.append(
+                     f"    if (ctx->int_enable && (ctx->event_status & ctx->event_mask)) "
+-                    f"{{ ctx->pc = 0x{insn.addr:X}; g_spu_trampoline_fn = "
++                    f"{{ ctx->pc = {self._pa(insn.addr)}; g_spu_trampoline_fn = "
+                     f"{self.prefix}spu_func_{insn.addr:08X}; return; }}")
+             c = self._translate(insn, func)
+             if c:
+@@ -583,7 +594,7 @@ class SPULifter:
+                          and (last_insn.raw & 0x3FFF) in LV2_RESUMING_STOPS))
+                 and end in getattr(self, "func_starts", set())):
+             func.body_lines.append(
+-                f"    {{ SPU_DIRECT(ctx, 0x{end:X}, {self.prefix}spu_func_{end:08X}); }}")
++                f"    {{ SPU_DIRECT(ctx, {self._pa(end)}, {self.prefix}spu_func_{end:08X}); }}")
+ 
+         # Infinite no-op self-loop (the SPU `br .` halt idiom): a function whose
+         # whole body is nops + an unconditional branch back into itself does
+@@ -866,9 +877,11 @@ class SPULifter:
+             if disp is not None:
+                 return f"spu_ls_write128(ctx, {g(base)}._u32[0] + {disp}, {g(rt())});"
+         if mn in ("lqa", "lqr"):
+-            return f"{g(rt())} = spu_ls_read128(ctx, {_imm(ops[1])});"
++            a = (f"SPU_PIC({_imm(ops[1])})" if self.pic and mn == "lqr" else _imm(ops[1]))
++            return f"{g(rt())} = spu_ls_read128(ctx, {a});"
+         if mn in ("stqa", "stqr"):
+-            return f"spu_ls_write128(ctx, {_imm(ops[1])}, {g(rt())});"
++            a = (f"SPU_PIC({_imm(ops[1])})" if self.pic and mn == "stqr" else _imm(ops[1]))
++            return f"spu_ls_write128(ctx, {a}, {g(rt())});"
+         if mn == "lqx":
+             return f"{g(rt())} = spu_ls_read128(ctx, {g(ra())}._u32[0] + {g(rb())}._u32[0]);"
+         if mn == "stqx":
+@@ -902,7 +915,7 @@ class SPULifter:
+             tgt = self._branch_target(insn)
+             # Link register: preferred word only, other slots ZERO (real HW /
+             # RPCS3 v128::from32r) -- splatting corrupts full-quadword link use.
+-            link = f"{g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X});"   # wraps at the end of LS
++            link = f"{g(link_rt)} = spu_link({self._pa(addr + 4, 0x3FFFC)});"   # wraps at the end of LS
+             # SELF-LOOP TRAP: `brsl rX, .` (target == this instruction) is an
+             # infinite loop on real SPU (re-sets the link each pass, never
+             # advances) -- a trap, NOT a call. Emitting a host call recurses
+@@ -929,7 +942,7 @@ class SPULifter:
+                 # + image save/restore (adopt-on-serve cannot leak upward).
+                 return (f"{link} {{ int32_t _si = (int32_t)ctx->image_id; "
+                         f"ctx->host_depth++; {self.prefix}spu_func_{tgt:08X}(ctx); "
+-                        f"spu_drain_call(ctx, 0x{addr + 4:X}); ctx->host_depth--; spu_img_restore(ctx, _si); }}")
++                        f"spu_drain_call(ctx, {self._pa(addr + 4)}); ctx->host_depth--; spu_img_restore(ctx, _si); }}")
+             return f"{link} /* TODO spu: brsl unresolved target */;"
+         if mn in _COND_BR:
+             tgt = self._branch_target(insn)
+@@ -943,7 +956,7 @@ class SPULifter:
+             # Cross-function conditional branch = conditional tail: a direct
+             # tail call when the drain has nothing to do on this step, else
+             # the trampoline and unwind (SPU_DIRECT, spu_context.h).
+-            return (f"if ({cond}) {{ SPU_DIRECT(ctx, 0x{tgt:X}, "
++            return (f"if ({cond}) {{ SPU_DIRECT(ctx, {self._pa(tgt)}, "
+                     f"{self.prefix}spu_func_{tgt:08X}); }}")
+         # Interrupt enable/disable bits on the bi family (bie/bid, irete/iretd,
+         # bisle(d)...): bit 0x40000 = E (enable), 0x80000 = D (disable), taking
+@@ -991,17 +1004,21 @@ class SPULifter:
+             # SPU_DRAIN + image save/restore) so the callee's tail-chains drain
+             # here and its `bi $r0` returns via host return.
+             # read the target BEFORE writing the link: rt may be the same register as ra
+-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X}); "
+-                    f"int32_t _si = (int32_t)ctx->image_id; "
++            # --pic: the callee may enter another plugin, which sets its own pic_delta; this one's
++            # base comes back with the call.
++            _pds = "uint32_t _pd = ctx->pic_delta; " if self.pic else ""
++            _pdr = "ctx->pic_delta = _pd; " if self.pic else ""
++            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pa(addr + 4, 0x3FFFC)}); "
++                    f"{_pds}int32_t _si = (int32_t)ctx->image_id; "
+                     f"{_ied}ctx->pc = _tg; ctx->host_depth++; "
+-                    f"spu_indirect_branch(ctx); spu_drain_call(ctx, 0x{addr + 4:X}); "
+-                    f"ctx->host_depth--; spu_img_restore(ctx, _si); }}")
++                    f"spu_indirect_branch(ctx); spu_drain_call(ctx, {self._pa(addr + 4)}); "
++                    f"ctx->host_depth--; spu_img_restore(ctx, _si); {_pdr}}}")
+         # bisled: set link, branch to RA only if an external event is pending.
+         if mn in ("bisled",):
+             link_rt = insn.raw & 0x7F            # rt = link
+             tgt_reg = (insn.raw >> 7) & 0x7F     # ra = target (the disassembler's last operand is rb, not the target)
+             # read the target before writing the link: rt may alias ra
+-            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link(0x{(addr + 4) & 0x3FFFC:X}); "
++            return (f"{{ uint32_t _tg = {g(tgt_reg)}._u32[0]; {g(link_rt)} = spu_link({self._pa(addr + 4, 0x3FFFC)}); "
+                     f"if ((ctx->event_status & ctx->event_mask) != 0) {{ "
+                     f"{_ied}ctx->pc = _tg; "
+                     f"g_spu_trampoline_fn = spu_indirect_branch; return; }} }}")
+@@ -1057,7 +1074,7 @@ class SPULifter:
+         # drain has nothing to do on this step, else hand the target to the
+         # trampoline and unwind so the enclosing SPU_DRAIN re-enters (no
+         # host-stack growth either way; SPU_DIRECT, spu_context.h).
+-        return (f"{{ SPU_DIRECT(ctx, 0x{tgt:X}, {self.prefix}spu_func_{tgt:08X}); }}")
++        return (f"{{ SPU_DIRECT(ctx, {self._pa(tgt)}, {self.prefix}spu_func_{tgt:08X}); }}")
+ 
+     # ------------------------------------------------------------------ #
+     def emit_header(self) -> str:
+@@ -1079,6 +1096,9 @@ class SPULifter:
+ 
+     def emit_source(self,header_name: str) -> str:
+         lines = [SOURCE_PREAMBLE.format(header_name=header_name), ""]
++        if self.pic:
++            lines += ["/* --pic: lifted at the ELF address, run at ELF address + ctx->pic_delta. */",
++                      "#define SPU_PIC(a) ((uint32_t)(a) + ctx->pic_delta)", ""]
+         weak = "__attribute__((weak)) " if getattr(self, "weak_emit", False) else ""
+         for f in self.functions:
+             lines.append(f"void {weak}{f.name}(spu_context* ctx) {{")
+@@ -1101,7 +1121,7 @@ class SPULifter:
+             lines.append(" * branches that escape a function's range). */")
+             for t in externs:
+                 lines.append(f"void {self.prefix}spu_func_{t:08X}(spu_context* ctx) {{")
+-                lines.append(f"    ctx->pc = 0x{t:X}u; "
++                lines.append(f"    ctx->pc = {self._pa(t)}; "
+                              f"g_spu_trampoline_fn = spu_indirect_branch; return;")
+                 lines.append("}")
+             lines.append("")
+@@ -1188,6 +1208,10 @@ def main() -> None:
+                         "changes speed, not which code can be reached.")
+     p.add_argument("--max-group-insns", type=int, default=4000,
+                    help="Cap on instructions per merged group (keeps clang fast).")
++    p.add_argument("--pic", action="store_true",
++                   help="position-independent code (relative branches/loads only): emit every LS address "
++                        "the lifter derives from the pc as SPU_PIC(a) = a + ctx->pic_delta, so one lift runs "
++                        "at any base (FMOD SPU plugins; see spu_lsovl_register_pic)")
+     p.add_argument("--force-indirect", default="",
+                    help="Comma-separated `bi $rN` addresses to emit as GENERIC "
+                         "indirect dispatch, overriding the link-register-return "
+@@ -1311,6 +1335,7 @@ def main() -> None:
+     insns = disassemble_spu(data, base)
+ 
+     lifter = SPULifter(trace=args.trace, prefix=args.symbol_prefix)
++    lifter.pic = args.pic
+     lifter.bi_r0_jump = compute_bi_r0_jumps(insns, bounds)
+     if lifter.bi_r0_jump:
+         print(f"  {len(lifter.bi_r0_jump)} `bi $r0` computed-jump site(s) "
