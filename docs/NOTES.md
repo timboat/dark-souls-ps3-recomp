@@ -533,3 +533,16 @@ Metal) or the 3070 PC.
   NOTE_CRITICAL timer (Izalith plain 59.8 vs precise 59.7, Kiln 59.8 vs 59.9); the rsx_dispatch kind table +
   constant-window run (Izalith 59.9 vs 59.75, Kiln 59.7 vs 60.0). With Burg, Izalith and Kiln all at the 60 cap,
   further 1x work cannot show in fps; judge it by walker/Edge busy ms in PS3_FTRACE, or target 2x (GPU-bound).
+
+## 2x round (2026-11-28): GPU side
+
+- New diagnostic PS3RECOMP_METAL_PASS_TIME=1 (rsx_metal_backend.m): stage-boundary timestamp counters on every
+  render pass of the present command buffer, summed per pass position and printed every 2 s (12 costliest, size,
+  draws, fragment / vertex ms). At 2x (2560x1440) the frame is ~15 ms of GPU in 35 passes; the main scene pass
+  (the game's 2048x720 horizontal-AA target, 4096x1440 here, 500-800 draws) is 7.4-9.4 ms of it.
+- Shadow lookups as one gather (rsx_fp_decompiler.c fp_shadow_helper): the linear shadow helper read its 2x2
+  texels with four SampleLevels (and GetDimensions); now one GatherRed at (base + 1) / size. Bit-identical on the
+  GPU to the old helper over 704M lookups (R32Float and Depth32Float, nearest / linear, clamp / repeat / border /
+  mirror, all compare functions; scratchpad harness gather/g.m). 65 of 196 pipelines make four shadow lookups a
+  pixel. Kiln 2x: GPU 14.97 -> 14.15 ms/frame, 54.6 -> 56.0 fps; Izalith 2x unchanged (55.1 / 55.0: it is bound by
+  HighGraphics, ~15.5 ms running a frame at 1x and 2x alike). RSX_FP_SHADOW_GATHER=0 = the four SampleLevels.

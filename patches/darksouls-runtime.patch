@@ -2459,6 +2459,37 @@ index 675adacd..c24848d1 100644
  void rsx_draw_engine_guest_wrote(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
  
  /* --- test hooks ---------------------------------------------------------- */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 3d74415b..58b85938 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -549,6 +549,26 @@ static void fp_shadow_helper(Out* p, u32 unit, u32 cube_mask,
+     }
+     out_puts(p, "    float2 position = uv * size - 0.5;\n"
+         "    float2 base = floor(position); float2 fraction = position - base;\n");
++    /* The four texels in one gather: the 2x2 footprint at (base + 1) / size is the four texel
++     * centres the taps below read (w = base, z = +x, x = +y, y = +x+y), under the same sampler's
++     * address mode. Bit-identical on an M2 Pro to the four SampleLevels over 704M lookups (R32Float
++     * and Depth32Float, nearest and linear, clamp / repeat / border / mirror, every compare). At 2x
++     * these helpers were the main scene pass's texture traffic: 65 of 196 Dark Souls pipelines
++     * make four shadow lookups a pixel. RSX_FP_SHADOW_GATHER=0: the four SampleLevels. */
++    static int gather = -1;
++    if (gather < 0) { const char* e = getenv("RSX_FP_SHADOW_GATHER"); gather = !(e && *e == '0'); }
++    if (gather) {
++        snprintf(text, sizeof text,
++            "    float4 g = %s.GatherRed(rsx_samp[%u], (base + 1.0) / size);\n"
++            "    float c0 = _rsx_shadow_cmp%u(reference, g.w);\n"
++            "    float c1 = _rsx_shadow_cmp%u(reference, g.z);\n"
++            "    float c2 = _rsx_shadow_cmp%u(reference, g.x);\n"
++            "    float c3 = _rsx_shadow_cmp%u(reference, g.y);\n"
++            "    return (float4)lerp(lerp(c0, c1, fraction.x), lerp(c2, c3, fraction.x), fraction.y);\n}\n",
++            tex, unit, unit, unit, unit, unit);
++        out_puts(p, text);
++        return;
++    }
+     for (u32 tap = 0; tap < 4; tap++) {
+         snprintf(text, sizeof text,
+             "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
 index 1c096137..42dcaeee 100644
 --- a/libs/video/rsx_live_draw.c
@@ -2797,7 +2828,7 @@ index 1c096137..42dcaeee 100644
      /* LD_FRAME_DUMP=<dir> [+ LD_FRAME_DUMP_EVERY=<n>, default 300]: write the
       * PRESENTED surface to a .ppm every n flips. The engine could already dump
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
-index fda600ed..111d2df4 100644
+index fda600ed..851c5039 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
 @@ -528,6 +528,7 @@ void rsx_metal_backend_note_guest_frame(void) {}
@@ -3050,7 +3081,89 @@ index fda600ed..111d2df4 100644
  static int eng_record_targets_are(const EngRecord* r, const u32* rt, u32 nrt)
  {
      if (r->nrt != nrt) return 0;
-@@ -5040,18 +5162,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5027,9 +5149,81 @@ static int eng_record_is_rect_clear(const EngRecord* r)
+  * is what keeps a mid-frame clear ordered against the draws around it. */
+ static u32 s_ft_passes, s_ft_resolves, s_ft_copies;   /* PS3_FTRACE: per command buffer */
+ static void eng_encode_readback(id<MTLCommandBuffer> cb, const EngRecord* r);
++/* PS3RECOMP_METAL_PASS_TIME=1: GPU time of each render pass of the present command buffers, from stage-boundary
++ * timestamp counters, summed per pass position in the frame and printed every 2 s (the 12 costliest, with their
++ * size and draw count). A diagnostic only: nothing else reads it. */
++enum { PT_MAX_PASS = 256, PT_RING = 4 };
++typedef struct { u32 w, h, draws, fmt; } pt_meta;
++static int s_pt_on = -1;
++static id<MTLCounterSampleBuffer> s_pt_sb[PT_RING];
++static pt_meta s_pt_meta[PT_RING][PT_MAX_PASS];
++static u32 s_pt_n[PT_RING], s_pt_slot, s_pt_arm;
++static double s_pt_sum_v[PT_MAX_PASS], s_pt_sum_f[PT_MAX_PASS];
++static pt_meta s_pt_last[PT_MAX_PASS];
++static u32 s_pt_frames;
++static double s_pt_t0, s_pt_cb_sum;
++static int pt_enabled(void)
++{
++    if (s_pt_on >= 0) return s_pt_on;
++    s_pt_on = 0;
++    if (!getenv("PS3RECOMP_METAL_PASS_TIME") || !s_dev) return 0;
++    if (![s_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
++        fprintf(stderr, "[pass time] stage-boundary counter sampling not supported\n"); return 0; }
++    id<MTLCounterSet> ts = nil;
++    for (id<MTLCounterSet> c in [s_dev counterSets]) if ([[c name] isEqualToString:MTLCommonCounterSetTimestamp]) ts = c;
++    if (!ts) { fprintf(stderr, "[pass time] no timestamp counter set\n"); return 0; }
++    for (u32 r = 0; r < PT_RING; r++) {
++        MTLCounterSampleBufferDescriptor* d = [MTLCounterSampleBufferDescriptor new];
++        d.counterSet = ts; d.storageMode = MTLStorageModeShared; d.sampleCount = 4 * PT_MAX_PASS;
++        NSError* err = nil;
++        s_pt_sb[r] = [s_dev newCounterSampleBufferWithDescriptor:d error:&err];
++        if (!s_pt_sb[r]) { fprintf(stderr, "[pass time] sample buffer: %s\n", [[err description] UTF8String]); return 0; }
++    }
++    s_pt_on = 1;
++    return 1;
++}
++static void pt_collect(u32 slot, double cb_s)
++{
++    const u32 n = s_pt_n[slot];
++    if (!n) return;
++    NSData* data = [s_pt_sb[slot] resolveCounterRange:NSMakeRange(0, 4 * n)];
++    if (!data) return;
++    const MTLCounterResultTimestamp* t = (const MTLCounterResultTimestamp*)[data bytes];
++    for (u32 k = 0; k < n; k++) {
++        const uint64_t v0 = t[4 * k].timestamp, v1 = t[4 * k + 1].timestamp,
++                       f0 = t[4 * k + 2].timestamp, f1 = t[4 * k + 3].timestamp;
++        if (v1 >= v0 && v1 != MTLCounterErrorValue) s_pt_sum_v[k] += (double)(v1 - v0);
++        if (f1 >= f0 && f1 != MTLCounterErrorValue) s_pt_sum_f[k] += (double)(f1 - f0);
++        s_pt_last[k] = s_pt_meta[slot][k];
++    }
++    s_pt_frames++; s_pt_cb_sum += cb_s;
++    const double now = CACurrentMediaTime();
++    if (!s_pt_t0) s_pt_t0 = now;
++    if (now - s_pt_t0 < 2.0) return;
++    /* timestamps are GPU ticks; Apple GPUs count nanoseconds */
++    double tot = 0; for (u32 k = 0; k < PT_MAX_PASS; k++) tot += s_pt_sum_f[k];
++    fprintf(stderr, "[pass time] %u frames: cb %.2f ms, sum of fragment spans %.2f ms, %u passes\n",
++            s_pt_frames, s_pt_cb_sum / s_pt_frames * 1e3, tot / s_pt_frames * 1e-6, n);
++    u8 used[PT_MAX_PASS] = {0};
++    for (int r = 0; r < 12; r++) {
++        int b = -1;
++        for (u32 k = 0; k < PT_MAX_PASS; k++) if (!used[k] && s_pt_sum_f[k] > 0 && (b < 0 || s_pt_sum_f[k] > s_pt_sum_f[b])) b = (int)k;
++        if (b < 0) break;
++        used[b] = 1;
++        fprintf(stderr, "  pass %3d  %4ux%-4u fmt %3u draws %4u  frag %.3f ms  vert %.3f ms\n", b, s_pt_last[b].w,
++                s_pt_last[b].h, s_pt_last[b].fmt, s_pt_last[b].draws, s_pt_sum_f[b] / s_pt_frames * 1e-6,
++                s_pt_sum_v[b] / s_pt_frames * 1e-6);
++    }
++    memset(s_pt_sum_v, 0, sizeof s_pt_sum_v); memset(s_pt_sum_f, 0, sizeof s_pt_sum_f);
++    s_pt_frames = 0; s_pt_cb_sum = 0; s_pt_t0 = now;
++}
++
+ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+ {
+     u32 i = 0;
++    const u32 pt_slot = s_pt_slot;
++    const int pt = s_pt_arm && pt_enabled();
++    if (pt) s_pt_n[pt_slot] = 0;
+     s_ft_passes = s_ft_resolves = s_ft_copies = 0;
+     while (i < s_eng_rec_count) {
+         if (s_eng_rec[i].kind == ENG_REC_READBACK) {
+@@ -5040,18 +5234,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              const EngRecord* r = &s_eng_rec[i++];
              id<MTLTexture> src = eng_obj(r->rt[0]);
              id<MTLTexture> dst = eng_obj(r->resolve_dst);
@@ -3079,7 +3192,7 @@ index fda600ed..111d2df4 100644
              [copy endEncoding];
              continue;
          }
-@@ -5197,6 +5324,25 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5197,6 +5396,25 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              tex[attach++] = t;
          }
          id<MTLTexture> zbuf = eng_obj(depth);
@@ -3105,7 +3218,7 @@ index fda600ed..111d2df4 100644
          if (!attach && !zbuf) { s_eng_encoding_failed = 1; if (i < s_eng_rec_count && s_eng_rec[i].kind == ENG_REC_DRAW) i++; continue; }
          /* A pipeline always declares the depth attachment, so a draw pass
           * always has to have one; the display's shared buffer is the fallback
-@@ -5207,6 +5353,11 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5207,6 +5425,11 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
          for (u32 k = 0; k < attach; k++) {
              rp.colorAttachments[k].texture     = tex[k];
              rp.colorAttachments[k].storeAction = MTLStoreActionStore;
@@ -3117,7 +3230,24 @@ index fda600ed..111d2df4 100644
              int cleared = -1;
              for (u32 c = 0; c < n_cc; c++) if (cc_surf[c] == rt[k]) cleared = (int)c;
              if (cleared >= 0) {
-@@ -5251,8 +5402,17 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5238,6 +5461,16 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+             rp.renderTargetHeight = [zbuf height];
+         }
+         if (s_occ_recorded) rp.visibilityResultBuffer = s_occ_buf;
++        u32 pt_k = ~0u;
++        if (pt && s_pt_n[pt_slot] < PT_MAX_PASS) {
++            pt_k = s_pt_n[pt_slot]++;
++            MTLRenderPassSampleBufferAttachmentDescriptor* a = rp.sampleBufferAttachments[0];
++            a.sampleBuffer = s_pt_sb[pt_slot];
++            a.startOfVertexSampleIndex = 4 * pt_k; a.endOfVertexSampleIndex = 4 * pt_k + 1;
++            a.startOfFragmentSampleIndex = 4 * pt_k + 2; a.endOfFragmentSampleIndex = 4 * pt_k + 3;
++            id<MTLTexture> t0 = attach ? tex[0] : zbuf;
++            s_pt_meta[pt_slot][pt_k] = (pt_meta){ (u32)[t0 width], (u32)[t0 height], 0, (u32)[t0 pixelFormat] };
++        }
+ 
+         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+         /* A draw's pipeline declares as many colour attachments as its record
+@@ -5251,11 +5484,21 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              continue;
          }
          s_ft_passes++;
@@ -3135,7 +3265,24 @@ index fda600ed..111d2df4 100644
                 (s_eng_rec[i].depth == depth ||
                  (!s_eng_rec[i].depth && zbuf == s_depth))) {
              eng_encode_draw(enc, &s_eng_rec[i], stage);
-@@ -5704,10 +5864,22 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
++            if (pt_k != ~0u) s_pt_meta[pt_slot][pt_k].draws++;
+             i++;
+         }
+         [enc endEncoding];
+@@ -5696,7 +5939,12 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+         }
+         const uint64_t ft_e0 = PS3_FT_ON() ? ps3_ft_now() : 0;
+         const u32 ft_nrec = s_eng_rec_count;
++        s_pt_arm = windowed_present;
++        const u32 pt_slot = s_pt_slot;
+         eng_encode_records(cb, stage);
++        s_pt_arm = 0;
++        const int pt_used = s_pt_on == 1 && windowed_present;
++        if (pt_used) s_pt_slot = (s_pt_slot + 1) % PT_RING;
+         eng_occ_hand_off(cb);
+         eng_geom_hand_off(cb);
+         if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
+@@ -5704,10 +5952,23 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
          if (windowed_present) {
              dispatch_semaphore_t sem = s_inflight;
@@ -3144,6 +3291,7 @@ index fda600ed..111d2df4 100644
                  if (host_slot >= 0)
                      host_frame_done(host_slot, host_gen,
                                      [done status] == MTLCommandBufferStatusCompleted);
++                if (pt_used) pt_collect(pt_slot, [done GPUEndTime] - [done GPUStartTime]);
 +                if (s_gpu_time_log) {   /* PS3RECOMP_METAL_GPU_TIME=1: GPU execution time of the frames */
 +                    static double sum, mx, t0; static unsigned n;
 +                    const double g = [done GPUEndTime] - [done GPUStartTime], now = CACurrentMediaTime();
@@ -3158,7 +3306,7 @@ index fda600ed..111d2df4 100644
                  dispatch_semaphore_signal(sem);
              }];
              eng_stage_hand_off(cb, stage);
-@@ -5747,6 +5919,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+@@ -5747,6 +6008,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          }
          s_eng_rec_count  = 0;
          s_eng_stage_used = 0;
@@ -3166,7 +3314,7 @@ index fda600ed..111d2df4 100644
          s_eng_stage_peak -= s_eng_stage_peak >> 8;   /* forget a heavy frame over ~3 s */
          eng_collect_retired_objects();
      }
-@@ -6156,12 +6329,15 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -6156,12 +6418,15 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
@@ -3182,7 +3330,7 @@ index fda600ed..111d2df4 100644
      .bind_ps_constants    = eng_bind_ps_constants,
      .bind_textures        = eng_bind_textures,
      .bind_vertex_textures = eng_bind_vertex_textures,
-@@ -6446,11 +6622,27 @@ int rsx_metal_backend_pump_messages(void)
+@@ -6446,11 +6711,27 @@ int rsx_metal_backend_pump_messages(void)
  #if !TARGET_OS_IPHONE
      if ([NSThread isMainThread])
          return pump_messages_impl();
