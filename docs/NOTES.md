@@ -517,3 +517,15 @@ Metal) or the 3070 PC.
       park to put, and the job queue buffers, when a park is given up); size-0 MFC rejects no longer use up the
       reject log's cap (they are legal no-ops: split-transfer tails); the three job queue NIDs are registered
       (logging, return 0 -- same result as before).
+
+## Fifth round, part 2 (2026-11-28): the join wake and the walker bundle
+
+- **cellSpursJoinTask2 wakes on task exit** (libs/spurs/cellSpurs.c, runtime/spu/spu_workload.c): the joiner sleeps
+  on an exit sequence (WaitOnAddress, 1 ms timeout kept) instead of usleep(1000), which slept ~1.5 ms on macOS.
+  Main joined 2-3 short tasks a frame and oversept ~3.4 ms/frame while HighGraphics waited on main.
+  SPURS_JOIN_POLL=1 = old poll. In-game A/B (40 s, alternating): Burg 57.3 -> 59.9, Izalith 57.7 -> 59.4, Kiln 59.8 -> 60.0.
+- **RSX walker bundle** (exact; harness hashes identical): acting-method bitmap scan in the walker's run split
+  (cellGcmSys.c), NEON dense remap path (2.72 -> 1.42 us per Edge-like draw), shared element list in
+  rsx_vertex_fetch_many (2.78 -> 2.07 us). Izalith 59.25 -> 59.7, Kiln 59.65 -> 59.85, Burg at the cap.
+- Not landed yet: precise guest usleep on macOS (kqueue NOTE_CRITICAL timer; nanosleep oversleeps ~25-30%),
+  written but unmeasured; unverified rsx-fp-memo / rsx-texhash-lanes; edge-jobctx-fixed; hg-store-fastpath.

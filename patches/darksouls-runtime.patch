@@ -251,7 +251,7 @@ index 2ab88b8e..8b25b29e 100644
      info->availableModes[0].channel = CELL_AUDIO_OUT_CHNUM_2;
      info->availableModes[0].fs      = CELL_AUDIO_OUT_FS_48KHZ;
 diff --git a/libs/spurs/cellSpurs.c b/libs/spurs/cellSpurs.c
-index 59ebed19..fcd5b650 100644
+index 59ebed19..c6768424 100644
 --- a/libs/spurs/cellSpurs.c
 +++ b/libs/spurs/cellSpurs.c
 @@ -923,6 +923,20 @@ static s32 spurs_create_taskset(CellSpurs* spurs, CellSpursTaskset* taskset,
@@ -301,7 +301,7 @@ index 59ebed19..fcd5b650 100644
      attr->tasksetSize = CSTS_STRUCT_END;
      printf("[cellSpurs] _TasksetAttributeInitialize(rev=%u)\n", revision);
      return CELL_OK;
-@@ -3795,3 +3813,92 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
+@@ -3795,3 +3813,109 @@ s32 _cellSpursLFQueuePushBody(u64 queue_ea, u64 buffer_ea, u32 isBlocking)
          printf("[cellSpurs] _LFQueuePushBody(q=0x%08X buf=0x%08X blocking=%u) -> slot %d\n", q, src, isBlocking, pos);
      return CELL_OK;
  }
@@ -377,8 +377,25 @@ index 59ebed19..fcd5b650 100644
 +    u32 ts = (u32)(uintptr_t)taskset;
 +    if (!ts) return CELL_SPURS_TASK_ERROR_NULL_POINTER;
 +    if (taskId >= 128) return (s32)CELL_SPURS_TASK_ERROR_SRCH;
++    /* Sleep until a task exits (spu_task_exit_wake, spu_workload.c) instead of polling every 1 ms: on macOS
++     * usleep(1000) slept ~1.5 ms, and Dark Souls' main thread joins 2-3 short tasks a frame that end within
++     * ~0.1 ms of the join -- ~3.5 ms a frame of main blocked past the exits, with HighGraphics waiting in
++     * cond_wait for main. The bit is re-read after every wake; the 1 ms timeout keeps the old poll for a bit
++     * cleared some other way. SPURS_JOIN_POLL=1 = the old poll. */
++    static int poll_only = -1;
++    if (poll_only < 0) { const char* e = getenv("SPURS_JOIN_POLL"); poll_only = e && *e == '1'; }
 +    for (int spins = 0; spurs_task2_alive(ts, taskId); spins++) {
 +        if (spins == 20000) printf("[cellSpurs] JoinTask2(taskset=0x%08X id=%u) still waiting after ~20 s\n", ts, taskId);
++        if (!poll_only) {
++            /* waiters, then the sequence, then the bit: an exit that saw no waiter bumped the sequence
++             * before this load, and its cleared bit is visible to the re-read below */
++            __atomic_fetch_add(&g_spu_task_exit_waiters, 1u, __ATOMIC_SEQ_CST);
++            const uint32_t seq = __atomic_load_n(&g_spu_task_exit_seq, __ATOMIC_SEQ_CST);
++            if (spurs_task2_alive(ts, taskId))
++                WaitOnAddress((volatile void*)&g_spu_task_exit_seq, (void*)&seq, sizeof seq, 1);
++            __atomic_fetch_sub(&g_spu_task_exit_waiters, 1u, __ATOMIC_SEQ_CST);
++            continue;
++        }
 +#ifdef _WIN32
 +        Sleep(1);
 +#else
@@ -1119,7 +1136,7 @@ index d626d4aa..0f1eef1e 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..b8f3050f 100644
+index 99f5da2d..c539e28b 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1010,6 +1010,82 @@ static u32 gcm_io2ea(u32 io)
@@ -1298,7 +1315,37 @@ index 99f5da2d..b8f3050f 100644
  /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
   * the kick above was created, signalled -- and waited on by nobody, so a
   * starved guest still paid the full tick. Waiting here instead costs nothing
-@@ -2370,6 +2502,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2187,6 +2319,29 @@ static inline int gcm_3d_acts(u32 m)
+ {
+     return gcm_legacy_method_has_effect(m) || m == 0x0050u || m == 0x01A8u || m == 0x1800u;
+ }
++/* The first j in [i, count) whose word of an incrementing header from `method` gcm_3d_acts on, or
++ * count: the per-word scan the walker's run split did, as a search of the acting methods' bitmap
++ * (built from gcm_3d_acts itself, so the two cannot disagree; a header's method <= 0x1FFC and
++ * count <= 0x7FF keep every word below 0x4000). Built on first use; release/acquire on the flag,
++ * though the walker is serialised by s_gcm_fifo_lock anyway. */
++static u64 s_gcm_acts_bits[0x4000u / 4u / 64u];
++static int s_gcm_acts_ready;
++static inline u32 gcm_3d_next_acting(u32 method, u32 i, u32 count)
++{
++    if (!__atomic_load_n(&s_gcm_acts_ready, __ATOMIC_ACQUIRE)) {
++        u64 bits[0x4000u / 4u / 64u] = {0};
++        for (u32 m = 0; m < 0x4000u; m += 4u)
++            if (gcm_3d_acts(m)) bits[m >> 8] |= 1ull << ((m >> 2) & 63u);
++        memcpy(s_gcm_acts_bits, bits, sizeof bits);
++        __atomic_store_n(&s_gcm_acts_ready, 1, __ATOMIC_RELEASE);
++    }
++    const u32 b0 = method >> 2, e = b0 + count;
++    for (u32 b = b0 + i; b < e; b = (b | 63u) + 1u) {
++        const u64 w = s_gcm_acts_bits[b >> 6] >> (b & 63u);
++        if (w) { const u32 j = b + (u32)__builtin_ctzll(w); return j < e ? j - b0 : count; }
++    }
++    return count;
++}
+ 
+ /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
+  * plus the methods whose answer the walker writes itself. */
+@@ -2370,6 +2525,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -1306,7 +1353,7 @@ index 99f5da2d..b8f3050f 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2518,8 +2651,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2518,8 +2674,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -1319,7 +1366,7 @@ index 99f5da2d..b8f3050f 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,12 +2831,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2696,12 +2854,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -1341,7 +1388,7 @@ index 99f5da2d..b8f3050f 100644
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
-@@ -2799,6 +2943,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2799,6 +2966,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
                          atomic_thread_fence(memory_order_release);
                          vm_write32(la, v);
@@ -1349,7 +1396,25 @@ index 99f5da2d..b8f3050f 100644
                          { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                              fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                      }
-@@ -3613,6 +3758,7 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
+@@ -2860,7 +3028,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                     const u32 sb = subch << 13;
+                     for (u32 i = 0; i < count; ) {
+                         u32 j = i;
+-                        if (type == 0) { while (j < count && !gcm_3d_acts(method + j * 4)) j++; }
++                        if (type == 0) j = gcm_3d_next_acting(method, i, count);
+                         else if (!gcm_3d_acts(method)) j = count;
+                         if (j > i) {
+                             g_gcm_live_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
+@@ -2895,7 +3063,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                     const u32 sb = subch << 13;
+                     for (u32 i = 0; i < count; ) {
+                         u32 j = i;
+-                        if (type == 0) { while (j < count && !gcm_3d_acts(method + j * 4)) j++; }
++                        if (type == 0) j = gcm_3d_next_acting(method, i, count);
+                         else if (!gcm_3d_acts(method)) j = count;
+                         if (j > i) {
+                             rsx_draw_engine_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
+@@ -3613,6 +3781,7 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
      /* Wait until the label reaches the expected value (instant in HLE). Labels
       * live in guest memory (see cellGcmGetLabelAddress) so the game can poll. */
      vm_write32(GCM_LABEL_GUEST_BASE + labelIndex * GCM_LABEL_STRIDE, labelValue);
@@ -1357,7 +1422,7 @@ index 99f5da2d..b8f3050f 100644
  
      return cellGcmSetFlipCommand(bufferId);
  }
-@@ -3738,7 +3884,17 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
+@@ -3738,7 +3907,17 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
  /* NID: 0xDB769B32 */
  static u32 gcm_io_alloc(u32 size);   /* defined below */
  
@@ -1375,7 +1440,7 @@ index 99f5da2d..b8f3050f 100644
  {
      /* `offset` is a GUEST address; write big-endian via vm_write32. */
      uint32_t off_ea = (uint32_t)(uintptr_t)offset;
-@@ -4569,14 +4725,29 @@ u32 cellGcmGetVBlankCount(void)
+@@ -4569,14 +4748,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -3151,10 +3216,10 @@ index fda600ed..111d2df4 100644
      return pump_messages_impl();
  #endif
 diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
-index 81e7e565..91f71fc3 100644
+index 81e7e565..b20c084a 100644
 --- a/libs/video/rsx_vertex_compact.c
 +++ b/libs/video/rsx_vertex_compact.c
-@@ -385,6 +385,36 @@ static inline void rsx_fetch_copy(void* dst, const u8* src, u32 bytes)
+@@ -385,14 +385,84 @@ static inline void rsx_fetch_copy(void* dst, const u8* src, u32 bytes)
              vst1q_f32(v, vbslq_f32(keep, got, dflt));                           \
          }                                                                       \
      }
@@ -3162,17 +3227,29 @@ index 81e7e565..91f71fc3 100644
 + * per vertex and no frequency arithmetic, the forms rsx_vertex_fetch_window
 + * uses. Two thirds of the indexed draws take this path, not the window one. */
 +#define RSX_MANY_LOOP(N, ...)                                                   \
-+    for (u32 i = 0; i < count; i++) {                                           \
-+        float* v = (float*)(out + (size_t)i * stride + slot * 16u);             \
-+        const u32 el = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first; \
-+        if (el > span) {                                                        \
-+            if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0; \
-+            continue;                                                           \
++    if (els && els_lo >= first && els_hi - first <= span) {                     \
++        /* Every reference inside the stable range: the loop below would take  \
++         * no fallback either, so it is the same decode without the test. */   \
++        for (u32 i = 0; i < count; i++) {                                       \
++            float* v = (float*)(out + (size_t)i * stride + slot * 16u);         \
++            const u8* s = base + (size_t)(els[i] - first) * fstride;            \
++            float32x4_t got;                                                    \
++            __VA_ARGS__;                                                        \
++            vst1q_f32(v, vbslq_f32(keep, got, dflt));                           \
 +        }                                                                       \
-+        const u8* s = base + (size_t)el * fstride;                              \
-+        float32x4_t got;                                                        \
-+        __VA_ARGS__;                                                            \
-+        vst1q_f32(v, vbslq_f32(keep, got, dflt));                               \
++    } else {                                                                    \
++        for (u32 i = 0; i < count; i++) {                                       \
++            float* v = (float*)(out + (size_t)i * stride + slot * 16u);         \
++            const u32 el = ((refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu) - first; \
++            if (el > span) {                                                    \
++                if (!rsx_vertex_fetch_attr_value(plan, attr, &refs[i], v)) return 0; \
++                continue;                                                       \
++            }                                                                   \
++            const u8* s = base + (size_t)el * fstride;                          \
++            float32x4_t got;                                                    \
++            __VA_ARGS__;                                                        \
++            vst1q_f32(v, vbslq_f32(keep, got, dflt));                           \
++        }                                                                       \
 +    }
 +#define RSX_MANY_CASES(M) \
 +    switch (n) { case 1: M(1); break; case 2: M(2); break; case 3: M(3); break; default: M(4); break; }
@@ -3190,8 +3267,44 @@ index 81e7e565..91f71fc3 100644
 +              : vdivq_f32(vaddq_f32(vmulq_f32(c, vdupq_n_f32(2.0f)), vdupq_n_f32(1.0f)), vdupq_n_f32(65535.0f)); })
  #endif
  
++#define RSX_MANY_ELS_MAX 4096u   /* references handled with the shared element list (16 KB of stack) */
  int rsx_vertex_fetch_many(
-@@ -414,6 +444,22 @@ int rsx_vertex_fetch_many(
+     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs, u32 count,
+     u8* out)
+ {
+     if (!plan || (!refs && count) || (!out && plan->layout.stride && count))
+         return 0;
++#if defined(__aarch64__)
++    /* The plain element of every reference, (vertex_id + base_index) & 0xFFFFF, once for all
++     * the attributes, with its least and greatest: an attribute whose stable range holds them
++     * all decodes without a range test per vertex (and the others test as before). */
++    u32 els_buf[RSX_MANY_ELS_MAX];
++    const u32* els = NULL;
++    u32 els_lo = 0, els_hi = 0;
++    if (plan->layout.count >= 2u && count >= 16u && count <= RSX_MANY_ELS_MAX) {
++        const uint32x4_t m20 = vdupq_n_u32(0x000FFFFFu);
++        uint32x4_t lo = vdupq_n_u32(0xFFFFFFFFu), hi = vdupq_n_u32(0);
++        u32 i = 0;
++        for (; i + 4u <= count; i += 4u) {
++            const uint32x4x2_t r = vld2q_u32((const u32*)(refs + i));
++            const uint32x4_t e = vandq_u32(vaddq_u32(r.val[0], r.val[1]), m20);
++            vst1q_u32(els_buf + i, e);
++            lo = vminq_u32(lo, e); hi = vmaxq_u32(hi, e);
++        }
++        els_lo = vminvq_u32(lo); els_hi = vmaxvq_u32(hi);
++        for (; i < count; i++) {
++            const u32 e = (refs[i].vertex_id + refs[i].base_index) & 0x000FFFFFu;
++            els_buf[i] = e;
++            els_lo = e < els_lo ? e : els_lo;
++            els_hi = e > els_hi ? e : els_hi;
++        }
++        els = els_buf;
++    }
++#endif
+     const u32 stride = plan->layout.stride;
+     for (u32 slot = 0; slot < plan->layout.count; slot++) {
+         const u32 attr = plan->layout.attrs[slot];
+@@ -414,6 +484,22 @@ int rsx_vertex_fetch_many(
          const int plain = rsx_vertex_freq_plain(fetch->desc.frequency, modulo);
          const u32 n = fetch->desc.size < 4 ? fetch->desc.size : 4;
  #if defined(__aarch64__)
@@ -3214,7 +3327,7 @@ index 81e7e565..91f71fc3 100644
          if (type == RSX_VTX_TYPE_FLOAT) {
              RSX_FETCH_LOOP_NEON({ u32 t[4] = {0, 0, 0, 0}; rsx_fetch_copy(t, src, n * 4u);
                  got = vreinterpretq_f32_u8(vrev32q_u8(vld1q_u8((const u8*)t))); })
-@@ -467,6 +513,104 @@ int rsx_vertex_fetch_many(
+@@ -467,6 +553,104 @@ int rsx_vertex_fetch_many(
  #undef RSX_FETCH_LOOP
  #if defined(__aarch64__)
  #undef RSX_FETCH_LOOP_NEON
@@ -3319,6 +3432,80 @@ index 81e7e565..91f71fc3 100644
  #endif
  
  static u64 rsx_vertex_remap_hash(u64 value)
+@@ -503,14 +687,36 @@ int rsx_vertex_remap_build(
+      * hash table: a stamped array over the range, owned by this remap object, so independent renderers do not share stamps.
+      * Same output as the table below, in the same order. */
+     {
+-        u32 lo = UINT_MAX, hi = 0, base = refs[0].base_index, same = 1;
+-        for (u32 o = 0; o < count; o++) {
+-            const u32 id = refs[o].vertex_id;
+-            if (id < lo) lo = id;
+-            if (id > hi) hi = id;
+-            if (refs[o].base_index != base || (u64)hi - lo >= (1u << 20)) {
+-                same = 0; break; // The hash fallback is already certain.
++        /* One pass for the range and the base test, eight references at a time and without
++         * the old early exit: a base mismatch anywhere, or a range of 2^20 or more (which a
++         * prefix reaches only if the whole list does), sends the list to the table below
++         * either way, and a list that stays here gets the same lo / hi. */
++        const u32 base = refs[0].base_index;
++        u32 lo, hi, same;
++        {
++            const uint32x4_t vb = vdupq_n_u32(base);
++            uint32x4_t lo0 = vdupq_n_u32(UINT_MAX), lo1 = lo0, hi0 = vdupq_n_u32(0), hi1 = hi0;
++            uint32x4_t bx0 = vdupq_n_u32(0), bx1 = bx0;
++            const u32* w = (const u32*)refs;   /* { vertex_id, base_index } pairs */
++            u32 o = 0;
++            for (; o + 8u <= count; o += 8u) {
++                const uint32x4x2_t a = vld2q_u32(w + (size_t)2u * o);
++                const uint32x4x2_t b = vld2q_u32(w + (size_t)2u * o + 8u);
++                lo0 = vminq_u32(lo0, a.val[0]); hi0 = vmaxq_u32(hi0, a.val[0]);
++                lo1 = vminq_u32(lo1, b.val[0]); hi1 = vmaxq_u32(hi1, b.val[0]);
++                bx0 = vorrq_u32(bx0, veorq_u32(a.val[1], vb));
++                bx1 = vorrq_u32(bx1, veorq_u32(b.val[1], vb));
++            }
++            lo = vminvq_u32(vminq_u32(lo0, lo1));
++            hi = vmaxvq_u32(vmaxq_u32(hi0, hi1));
++            u32 bx = vmaxvq_u32(vorrq_u32(bx0, bx1));
++            for (; o < count; o++) {
++                const u32 id = refs[o].vertex_id;
++                lo = id < lo ? id : lo;
++                hi = id > hi ? id : hi;
++                bx |= refs[o].base_index ^ base;
+             }
++            same = bx == 0 && (u64)hi - lo < (1u << 20);
+         }
+         const u32 span = hi - lo + 1u;
+         if (same && hi >= lo && span && span <= (1u << 20)) {
+@@ -532,17 +738,24 @@ int rsx_vertex_remap_build(
+                     memset(remap->dense_stamp, 0, (size_t)remap->dense_capacity * sizeof(u32));
+                     remap->dense_generation = 1;
+                 }
++                /* The arrays in locals: through the struct, every store to refs[] or the
++                 * occurrence map made the compiler load the three pointers and the
++                 * generation again for the next reference. */
++                u32* const stamp = remap->dense_stamp;
++                u32* const value = remap->dense_value;
++                u32* const occ = remap->occurrence_to_unique;
++                const u32 gen = remap->dense_generation;
+                 u32 unique = 0;
+                 for (u32 o = 0; o < count; o++) {
+                     const rsx_vertex_ref ref = refs[o];
+                     const u32 at = ref.vertex_id - lo;
+-                    if (remap->dense_stamp[at] == remap->dense_generation) {
+-                        remap->occurrence_to_unique[o] = remap->dense_value[at];
++                    if (stamp[at] == gen) {
++                        occ[o] = value[at];
+                     } else {
+-                        remap->dense_stamp[at] = remap->dense_generation;
+-                        remap->dense_value[at] = unique;
++                        stamp[at] = gen;
++                        value[at] = unique;
+                         refs[unique] = ref;
+-                        remap->occurrence_to_unique[o] = unique;
++                        occ[o] = unique;
+                         unique++;
+                     }
+                 }
 diff --git a/libs/video/rsx_vertex_compact.h b/libs/video/rsx_vertex_compact.h
 index 929b33ad..2928add8 100644
 --- a/libs/video/rsx_vertex_compact.h
@@ -5342,7 +5529,7 @@ index 5a808252..d913f94d 100644
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index 38f2b29f..bb4b42f6 100644
+index 38f2b29f..43ccd27c 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -283,16 +283,30 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
@@ -5504,7 +5691,27 @@ index 38f2b29f..bb4b42f6 100644
      for (int i = 0; i < n_start; i++) {
          if (ps3_log_hot(&s_log_hot[0])) { const uint8_t* a = vm_base + taskset_ea + 0x80 + 0x30 * start_t[i];   /* TaskInfo args */
            fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
-@@ -698,6 +788,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
+@@ -690,6 +780,19 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+     s_ts_held = 0; ts_unlock();
+ }
+ 
++/* A PPU thread in cellSpursJoinTask2 (libs/spurs/cellSpurs.c) sleeps on this sequence instead of polling the
++ * enabled bit every 1 ms. Bumped once a task's bits are cleared and its exit record written; the joiner
++ * re-reads the bit after every wake, so a wake only ends its sleep early (the 1 ms poll stays as the
++ * timeout). Dekker with the joiner: it counts itself in waiters, then reads the sequence, then the bit. */
++volatile uint32_t g_spu_task_exit_seq;
++volatile uint32_t g_spu_task_exit_waiters;
++void spu_task_exit_wake(void)
++{
++    __atomic_fetch_add(&g_spu_task_exit_seq, 1u, __ATOMIC_SEQ_CST);
++    if (__atomic_load_n(&g_spu_task_exit_waiters, __ATOMIC_SEQ_CST))
++        WakeByAddressAll((void*)&g_spu_task_exit_seq);
++}
++
+ /* Start any task that is enabled + ready/pending but not running. The scan
+  * otherwise runs only when a task exits, and a task an SPU creates after the
+  * last exit (Havok's master recreates its workers) was never noticed. */
+@@ -698,6 +801,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
      if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
  }
  
@@ -5535,7 +5742,7 @@ index 38f2b29f..bb4b42f6 100644
  /* ---- Taskset shutdown ------------------------------------------------------
   * cellSpursShutdownTaskset used to be a no-op, so a taskset's tasks outlived it:
   * each one keeps a host thread running its lifted loop, and when the title frees
-@@ -884,6 +998,41 @@ static void spu_job_stats_end(int image, LONG64 us)
+@@ -884,6 +1011,41 @@ static void spu_job_stats_end(int image, LONG64 us)
      }
  }
  #endif
@@ -5577,7 +5784,7 @@ index 38f2b29f..bb4b42f6 100644
  static void spu_async_run(spu_async_job* j)
  {
      const uint32_t ts = j->taskset_ea;
-@@ -897,7 +1046,7 @@ static void spu_async_run(spu_async_job* j)
+@@ -897,7 +1059,7 @@ static void spu_async_run(spu_async_job* j)
          for (LONG m = s_job_live_max; live > m; m = s_job_live_max)
              if (InterlockedCompareExchange(&s_job_live_max, live, m) == m) break;
          LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
@@ -5586,7 +5793,7 @@ index 38f2b29f..bb4b42f6 100644
          QueryPerformanceCounter(&b);
          InterlockedDecrement(&s_job_live);
          spu_job_stats_end(image, (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
-@@ -910,12 +1059,12 @@ static void spu_async_run(spu_async_job* j)
+@@ -910,12 +1072,12 @@ static void spu_async_run(spu_async_job* j)
      if (PS3_FT_ON()) {
          const uint32_t image = (uint32_t)j->image_id, task = j->taskid;
          const uint64_t t0 = ps3_ft_now();
@@ -5601,7 +5808,7 @@ index 38f2b29f..bb4b42f6 100644
      ts_live_add(ts, -1);
  }
  
-@@ -923,6 +1072,7 @@ static void spu_async_run_inner(spu_async_job* j)
+@@ -923,6 +1085,7 @@ static void spu_async_run_inner(spu_async_job* j)
  {
      g_spu_cur_taskset = j->taskset_ea;
      spu_taskset_mark(j->taskset_ea, j->taskid, 1);
@@ -5609,7 +5816,7 @@ index 38f2b29f..bb4b42f6 100644
      /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
       * back to a fresh per-dispatch LS when disabled / no taskset. */
      spu_ts_ls_slot* ts_slot = NULL;
-@@ -1118,7 +1268,7 @@ static void spu_async_run_inner(spu_async_job* j)
+@@ -1118,7 +1281,7 @@ static void spu_async_run_inner(spu_async_job* j)
                   * globals, which the next CreateTask clobbers -- the race that made
                   * both audio tasks run task 1's descriptor). */
                  if (j->taskset_ea) {
@@ -5618,7 +5825,16 @@ index 38f2b29f..bb4b42f6 100644
                      if (ps3_log_hot(&s_log_hot[1])) {   /* one line per task run: verbose only, capped (fix 130) */
                          fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
                                  "taskset=0x%08X task=%u\n", j->image_id,
-@@ -1498,7 +1648,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
+@@ -1264,7 +1427,7 @@ static void spu_async_run_inner(spu_async_job* j)
+                     "(job ran to completion, did not loop) taskset=0x%08X task=%u\n",
+                     j->image_id, rc, j->taskset_ea, j->taskid);
+             spu_serial_release();
+-            if (j->taskset_ea) spu_taskset_task_exited(j->taskset_ea, j->taskid);
++            if (j->taskset_ea) { spu_taskset_task_exited(j->taskset_ea, j->taskid); spu_task_exit_wake(); }
+         }
+         /* Persistent LS is retained in its taskset slot for the next task; a
+          * per-dispatch LS is freed. */
+@@ -1498,7 +1661,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
  #  if defined(__linux__)
      madvise((void*)bottom, top - bottom, MADV_DONTNEED);
  #  else
@@ -5642,7 +5858,7 @@ index 38f2b29f..bb4b42f6 100644
  #  endif
  #else
      (void)lo; (void)hi;
-@@ -1519,7 +1684,12 @@ static void* spu_async_thread(void* p)
+@@ -1519,7 +1697,12 @@ static void* spu_async_thread(void* p)
              spu_mfc_forget_range(lo, hi);
          }
          if (!spu_task_pool_on()) break;
@@ -5656,7 +5872,7 @@ index 38f2b29f..bb4b42f6 100644
          spu_async_task_tls_reset();
          j = spu_pool_park(&w);
      }
-@@ -2285,3 +2455,21 @@ static void spu_async_task_tls_reset(void)
+@@ -2285,3 +2468,21 @@ static void spu_async_task_tls_reset(void)
      s_ts_held = 0;
      spu_channels_task_tls_reset();
  }
@@ -5678,6 +5894,23 @@ index 38f2b29f..bb4b42f6 100644
 +                (uint32_t)(ts[0xB0+0x14]<<24|ts[0xB0+0x15]<<16|ts[0xB0+0x16]<<8|ts[0xB0+0x17]));
 +    }
 +}
+diff --git a/runtime/spu/spu_workload.h b/runtime/spu/spu_workload.h
+index 09c982f9..f15e3edf 100644
+--- a/runtime/spu/spu_workload.h
++++ b/runtime/spu/spu_workload.h
+@@ -151,6 +151,12 @@ int spu_workload_dispatch(const uint8_t* image, uint32_t image_size,
+ int spu_workload_dispatch_async(const uint8_t* image, uint32_t image_size,
+                                 uint32_t args_ea);
+ 
++/* Task exits for cellSpursJoinTask2's sleep (spu_workload.c): the sequence is bumped after an exiting
++ * task's enabled bit is cleared; a joiner counts itself in waiters while it sleeps on the sequence. */
++extern volatile uint32_t g_spu_task_exit_seq;
++extern volatile uint32_t g_spu_task_exit_waiters;
++void spu_task_exit_wake(void);
++
+ /* Number of currently registered lifted SPU binaries (diagnostics/tests). */
+ unsigned spu_workload_count(void);
+ 
 diff --git a/runtime/spu/spu_x86_rz.h b/runtime/spu/spu_x86_rz.h
 new file mode 100644
 index 00000000..f079711f
