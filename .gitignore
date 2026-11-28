@@ -57,3 +57,5 @@ __pycache__/
 /cache/
 /build_*.log
 /scratch/
+/UnhollowedLauncher.exe
+/launcher.ini

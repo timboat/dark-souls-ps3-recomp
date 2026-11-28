@@ -35,7 +35,8 @@ the work run as NEON code), and the GPU commands go straight to Metal. How it go
 
 ## Playing on Windows
 
-Build with `build.bat` (docs/WINDOWS.md), then run **`PLAY.bat`**. Saves go to `saves\` in this folder; a
+Build with `build.bat` (docs/WINDOWS.md), then run **`UnhollowedLauncher.exe`** (resolution 1x-4x, 60 or 30 fps,
+fullscreen; it remembers them in `launcher.ini`) or `PLAY.bat` directly. Saves go to `saves\` in this folder; a
 crash leaves `logs\last_run_err.txt` and `logs\crash_<pid>.dmp`.
 
 Controls: an XInput controller, or keyboard + mouse:

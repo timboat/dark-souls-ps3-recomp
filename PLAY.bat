@@ -20,6 +20,9 @@ rem                     powers off on GPU load steps; elsewhere it only costs so
 rem   DSR_DEV_FLASH=<dir>  a PS3 dev_flash folder (firmware; FMOD's MP3 codec for the music). Default:
 rem                     dev_flash\ here, else ..\deps\rpcs3\dev_flash.
 rem   DSR_MOVIES=0      skip the movies
+rem   LD_RES_SCALE=<1.25|1.5|2|3|4>  internal resolution (the launcher's Resolution)
+rem   DES_FULLSCREEN=1  start in borderless fullscreen
+rem UnhollowedLauncher.exe sets these and starts this file with DSR_LAUNCHER=1 (no prompts).
 rem Logs of the last run: logs\last_run_err.txt (and _prev for the run before).
 setlocal
 set "D=%~dp0"
@@ -28,18 +31,19 @@ set "EXE=%D%\port\build\DarkSoulsRecomp.exe"
 set "EBOOT=%D%\game\PS3_GAME\USRDIR\EBOOT.elf"
 if not exist "%EXE%" (
   echo DarkSoulsRecomp.exe is not built yet: run build.bat first.
-  pause
+  if not defined DSR_LAUNCHER pause
   exit /b 1
 )
 if not exist "%EBOOT%" (
   echo No game\PS3_GAME\USRDIR\EBOOT.elf: the decrypted game files are missing.
-  pause
+  if not defined DSR_LAUNCHER pause
   exit /b 1
 )
 tasklist /FI "IMAGENAME eq DarkSoulsRecomp.exe" /NH 2>nul | findstr /i /c:"DarkSoulsRecomp.exe" >nul || goto not_running
 echo.
 echo Dark Souls is still running from an earlier start (maybe stuck on a black screen), and a second
 echo copy cannot start next to it.
+if defined DSR_LAUNCHER exit /b 1
 choice /c YN /m "Close the running one and start again"
 if errorlevel 2 exit /b 1
 taskkill /F /IM DarkSoulsRecomp.exe >nul 2>&1
@@ -104,6 +108,6 @@ set "CODE=%errorlevel%"
 if not "%CODE%"=="0" (
   echo.
   echo Dark Souls stopped with code %CODE%. The log is logs\last_run_err.txt.
-  pause
+  if not defined DSR_LAUNCHER pause
 )
 exit /b %CODE%

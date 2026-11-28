@@ -1,0 +1,26 @@
+// The manifest turns on the modern control look (Common Controls 6) and system DPI awareness.
+1 24 "launcher.manifest"
+
+1 VERSIONINFO
+FILEVERSION 1,0,0,0
+PRODUCTVERSION 1,0,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "FileDescription", "Unhollowed launcher (Dark Souls native port)"
+      VALUE "FileVersion", "1.0"
+      VALUE "InternalName", "UnhollowedLauncher"
+      VALUE "OriginalFilename", "UnhollowedLauncher.exe"
+      VALUE "ProductName", "Unhollowed - Dark Souls native port"
+      VALUE "ProductVersion", "1.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

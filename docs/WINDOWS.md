@@ -137,8 +137,28 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   snapshot, so the normalized 1024x720 read squeezed the scene to 0.8x: the half-res depth held a second
   silhouette at 0.8x (LD_SURF_DUMP zeta .pgm showed it) and only 80% of the width. zdepth_argb now packs the
   sampled texture's size from the snapshot's top-left (as the RSX reads VRAM). The half-res depth is clean and
-  full-width. Fog gates not seen in a test run yet (no save next to one).
-- Open: Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
+  full-width. Confirmed by the user in play (fog gates, Asylum smoke, the Fireball explosion on the Asylum Demon);
+  a scripted black firebomb throw at Firelink (logs/path_bomb.txt, SQUARE) shows normal flames.
+- **Fixed: Havok physics task halts** (heqi at LS 0x204D0 in spu_0007, 1-5 per two-minute run). The check is
+  the SPU-side task JOIN on CellSpursTaskset2's task_exit_code[] record (taskset + 0x1980 + 16 * task, state in
+  byte 15): it accepts 1 (running: register 0x10 -> 0x11, wait) or 0x12 (exited). Our host exit wrote a plain 2,
+  so a worker that exited before Havok's master reached its join failed the assert (exit-record history in the
+  halt dump, run 73: worker 9 exited 45 us earlier; the workers it had already registered on went 0x11 -> 0x12).
+  Exit now writes 0x12. Also, closer to the real kernel: a started task's record is 1 (set in the start scan,
+  i.e. in the creating SPU's thread, and at task start), the joiner flag is kept on exit, the record is written
+  after the task's ready/enabled bits are cleared, and concurrently running taskset tasks get distinct
+  cellSpursGetCurrentSpuId numbers 0-5 (LS 0x1C8; all were 0). Runs 75-77: 0 halts (17 in the 9 runs before);
+  new-game route unchanged (60 fps, audio 0% silent). Switches: TS_RUN_STATE=0, SPU_VSPU=0; TS_EXIT_HIST=1.
+- **Launcher** (2026-11-26): `UnhollowedLauncher.exe` next to PLAY.bat (project/launcher, built by build.bat and
+  copied to the repo root). The Demon's Souls launcher's look (frameless, dark, Georgia, gold rules) with this port's
+  settings: Resolution 1x-4x (LD_RES_SCALE 1/1.25/1.5/2/3/4; 1x = 1280x720 targets), Frame rate 60 / 30 (DSR_60FPS),
+  Fullscreen (DES_FULLSCREEN), Keep the GPU warm (DSR_GPU_WARM, default on), Saves / Logs links. Saved in
+  launcher.ini; starts PLAY.bat hidden with DSR_LAUNCHER=1 (no pause / choice prompts), hides while the game runs and
+  reports a non-zero exit with the log path. --play = the saved settings without the window. Checked: the env it
+  passes (stub PLAY.bat), 2x at Firelink (2560x1440, 60 fps, sharp), 30 fps at 1.5x (steady 30.0).
+- Frame rate note: the firebomb route ends facing the Firelink ruins at ~52 fps (other views 60) -- view-dependent,
+  not a regression; worth a profile later.
+- Old note on the Havok physics SPU task (img 8 = spu_0007, taskset 0x606B9C00 tasks 0-4) halt-asserts at LS 0x204D0:
   the per-slot state byte in its lock line (0x606BB580 / 0x606BB600, slot = r82) is 2 or 0x11, it expects 1
   or 0x12 -- another task already took that slot, likely a task started again while running ("start task 3"
   many times). Not fatal; seen in some runs only, one with ~49 fps after the load. The halt dump now prints
