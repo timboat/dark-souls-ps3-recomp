@@ -3370,7 +3370,7 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 46a1ead0..94f5cbbc 100644
+index 46a1ead0..e5176e3a 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
 @@ -1582,8 +1582,23 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
@@ -3407,7 +3407,29 @@ index 46a1ead0..94f5cbbc 100644
  extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
  extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
  
-@@ -1697,6 +1711,33 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
+@@ -1611,6 +1625,21 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
+         }                                                                     \
+     } while (0)
+ 
++/* The lifted raw stores' slow path (stvx, stwbrx, dcbz, stvlx, ...; see
++ * VM_RAW_ST in the lifter prelude): one locked copy, then the lost-reservation
++ * event for each reserved line it touched. */
++extern "C" void vm_raw_st_coh(uint32_t ea, const void* src, uint32_t n)
++{
++    spu_lockline_lock();
++    memcpy(vm_base + ea, src, n);
++    const uint32_t first = ea & ~127u, last = (ea + n - 1u) & ~127u;
++    for (uint32_t l = first;; l += 128u) {
++        if (spu_coh_line_reserved(l)) spu_coh_notify_write_ppu(l);
++        if (l == last) break;
++    }
++    spu_lockline_unlock();
++}
++
+ extern "C" {
+ /* PPU_RWATCH=<hex>[,len] -- see the note in vm_read8. */
+ /* -2 until PPU_RWATCH is read, -1 when unset. File scope so the gate below is
+@@ -1697,6 +1726,33 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
        if (s_stk && !seen && s_nd < 4 && g_active_ctx) {
            s_done[s_nd++] = fn;
            ppu_dump_guest_stack(g_active_ctx, "null-read");
@@ -3441,7 +3463,7 @@ index 46a1ead0..94f5cbbc 100644
        } }
      fflush(stderr);
  }
-@@ -2595,8 +2636,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+@@ -2595,8 +2651,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
  
  /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
   * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
@@ -3450,7 +3472,7 @@ index 46a1ead0..94f5cbbc 100644
  extern "C" void ps3_indirect_call(ppu_context* ctx);
  extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
  {
-@@ -2625,29 +2664,30 @@ static int ps3_icall_fast_on(void)
+@@ -2625,29 +2679,30 @@ static int ps3_icall_fast_on(void)
      }
      return on;
  }
@@ -3493,7 +3515,7 @@ index 46a1ead0..94f5cbbc 100644
              depth--;
              return;
          }
-@@ -3165,8 +3205,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3165,8 +3220,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
              {
                  uint32_t sp = (uint32_t)ctx->gpr[1];
                  /* Raw stack dump (16 words) so we can see the frame layout. */
@@ -3507,7 +3529,7 @@ index 46a1ead0..94f5cbbc 100644
                        rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
                    fprintf(stderr, "%s\n", rd); }
                  /* Scan the stack for saved return addresses: any word that lands
-@@ -3175,7 +3219,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3175,7 +3234,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                   * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
                  char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
                  uint32_t last = 0;
@@ -6283,6 +6305,79 @@ index 0ff11625..a0e36907 100644
              atomic_store(&g.ctl->pace_refreshes, (uint32_t)g.pace_k);
              const double now = CACurrentMediaTime();
              if (g.pace_k >= 2 && g.last_shown > 0) {
+diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
+index 8a31a8ee..e640c64a 100644
+--- a/tools/ppu_lifter.py
++++ b/tools/ppu_lifter.py
+@@ -151,15 +151,36 @@ extern uint8_t* vm_base;
+ #define VM_RAW_LD(T, ea) ({ const uint8_t* _p = vm_base + (uint32_t)(ea); T _v; \
+     if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
+     else memcpy(&_v, _p, sizeof(T)); _v; })
+-#define VM_RAW_ST(T, ea, val) do { uint8_t* _p = vm_base + (uint32_t)(ea); T _v = (val); \
++/* A raw store to a line an SPU holds a reservation on goes out of line, as
++ * the vm_write* stores do (vm_mm_st_ok): under the lock-line lock, raising the
++ * lost-reservation event. Without it an SPU spinning on GETLLAR never saw a
++ * PPU stvx / stwbrx / dcbz / stvlx to that line, and a PUTLLC over it could
++ * succeed on stale data. Lines are 128 bytes; [ea, ea + n) may cross one. */
++extern const unsigned char* g_spu_coh_bits;
++void vm_raw_st_coh(uint32_t ea, const void* src, uint32_t n);
++static inline int vm_raw_coh_hit(uint32_t ea, uint32_t n) {
++    const unsigned char* bits = g_spu_coh_bits;
++    if (__builtin_expect(!bits, 1)) return 0;
++    const uint32_t a = ea >> 7, b = (ea + n - 1u) >> 7;
++    return (((bits[a >> 3] >> (a & 7)) | (bits[b >> 3] >> (b & 7))) & 1u) != 0; }
++#define VM_RAW_ST(T, ea, val) do { const uint32_t _ea = (uint32_t)(ea); T _v = (val); \
++    if (__builtin_expect(vm_raw_coh_hit(_ea, sizeof(T)), 0)) { vm_raw_st_coh(_ea, &_v, sizeof(T)); break; } \
++    uint8_t* _p = vm_base + _ea; \
+     if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
+     else memcpy(_p, &_v, sizeof(T)); } while (0)
+ static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
+     memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
+-static inline void vm_raw_st16(uint64_t ea, const void* src) {
++static inline void vm_raw_st16(uint64_t ea, const void* src) {   /* quadword-aligned: one line */
++    const unsigned char* bits = g_spu_coh_bits; const uint32_t l = (uint32_t)ea >> 7;
++    if (__builtin_expect(bits && ((bits[l >> 3] >> (l & 7)) & 1u), 0)) { vm_raw_st_coh((uint32_t)ea, src, 16); return; }
+     uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
+-    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
++    uint8_t* p = vm_base + (uint32_t)ea;
++    __atomic_store_n((uint64_t*)p, lo, __ATOMIC_RELAXED); __atomic_store_n((uint64_t*)(p + 8), hi, __ATOMIC_RELAXED); }
++static inline void vm_raw_stn(uint32_t ea, const void* src, uint32_t n) {   /* stvlx / stvrx / dcbz */
++    if (!n) return;
++    if (__builtin_expect(vm_raw_coh_hit(ea, n), 0)) { vm_raw_st_coh(ea, src, n); return; }
++    memcpy(vm_base + ea, src, n); }
+ extern int      vm_inline_ok;
+ extern int      vm_inline_st_ok;
+ extern uint32_t ppu_vm_size;
+@@ -2770,13 +2791,14 @@ class PPULifter:
+         if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
+             vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
+             ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
++            # stvlx: s[0 .. 16-sh) to [ea, end of the quadword); stvrx: s[16-sh .. 16)
++            # to [start of the quadword, ea). Each is one contiguous run.
+             if mn.startswith("stvl"):
+-                loop = "for (uint32_t i = 0; i < 16u - sh; i++) m[sh + i] = s[i];"
++                st = "vm_raw_stn((uint32_t)ea, s, 16u - sh);"
+             else:
+-                loop = "for (uint32_t i = 16u - sh; i < 16u; i++) m[i - (16u - sh)] = s[i];"
++                st = "vm_raw_stn((uint32_t)(ea & ~0xFULL), s + (16u - sh), sh);"
+             return (f"{{ uint64_t ea = {_xea(ra, rb)}; uint32_t sh = (uint32_t)(ea & 0xF); "
+-                    f"uint8_t* m = vm_base + (uint32_t)(ea & ~0xFULL); "
+-                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {loop} }}")
++                    f"const uint8_t* s = (const uint8_t*)&ctx->vr[{vs}]; {st} }}")
+ 
+         if mn == "lwaux":
+             rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
+@@ -2881,7 +2903,8 @@ class PPULifter:
+             ra = _reg_idx(ops[0])
+             rb = _reg_idx(ops[1])
+             return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
+-                    f"memset(vm_base + (uint32_t)ea, 0, 128); }}")
++                    f"if (__builtin_expect(vm_raw_coh_hit((uint32_t)ea, 128), 0)) {{ static const uint8_t z[128]; vm_raw_stn((uint32_t)ea, z, 128); }} "
++                    f"else memset(vm_base + (uint32_t)ea, 0, 128); }}")
+ 
+         if mn in ("dcbt", "dcbtst", "dcbf", "dcbst", "dcba", "icbi"):
+             return f"/* {mn}: cache hint, no-op */;"
 diff --git a/tools/spu_lifter.py b/tools/spu_lifter.py
 index 35d8d428..002d5de1 100644
 --- a/tools/spu_lifter.py

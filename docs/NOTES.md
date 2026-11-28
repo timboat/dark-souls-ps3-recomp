@@ -396,8 +396,20 @@ Metal) or the 3070 PC.
         the dispatcher drains every ~6 draws). Open leads: Edge LS in host word order (-5.5% Edge in a harness,
         ~130 raw LS sites in the runtime to convert), RSX staging-arena growth counters, a specialised
         fetch_many, pooled snapshot textures (~0.2-0.8 ms of kernel wiring per frame at 2x). Correctness bug
-        found on the way, not fixed: VM_RAW_ST stores (stvx, byte-reversed and element stores) skip the
-        coherence check, so an SPU holding that line's reservation never loses it.
+        found on the way (fixed in the next entry): VM_RAW_ST stores (stvx, byte-reversed and element stores)
+        skipped the coherence check, so an SPU holding that line's reservation never lost it.
+      - Raw PPU stores and SPU reservations (2026-11-28). The lifter's raw stores (stvx/stvxl, stwbrx, sthbrx,
+        stdbrx, stvebx/stvehx/stvewx, stvlx/stvrx, dcbz) wrote vm_base directly; the vm_write* stores test the
+        SPU reservation bitmap (vm_mm_st_ok) and go out of line on a reserved line. So a PPU stvx to a line an
+        SPU had GETLLAR'd neither took the lock-line lock nor raised the lost-reservation event: an SPU waiting
+        on that line would not wake, and its PUTLLC could succeed over the PPU's data. Now VM_RAW_ST,
+        vm_raw_st16 and a new vm_raw_stn test the bitmap (both ends of the range, which can cross a line) and a
+        reserved line goes to vm_raw_st_coh (ppu_loader.cpp): one copy under the lock, then
+        spu_coh_notify_write_ppu for each reserved line touched. stvlx/stvrx are one contiguous copy each now,
+        not byte loops. Dark Souls has 105k stvx sites and 1206 byte-reversed stores, no dcbz / stvlx / stvrx;
+        only ppu_recomp.h changes in the lift. Cost: none measured (Blighttown 1x, alternated: 59.9 / 59.9 fps
+        and 62.6 / 63.7 us/job with the fix, 60.0 / 59.9 and 62.9 / 63.4 without); the binary is 2.7 MB larger.
+        Nothing visibly depended on it; it closes a rare hang / stale-data window.
       - Line endings in patches/darksouls-runtime.patch (2026-11-25, merging the Windows work into mac-bringup): the
         patch regenerated on Windows has CRLF lines in its runtime/ppu/tests/boot_main.cpp and
         runtime/syscalls/sys_event.c sections (those files are CRLF in a Windows checkout), so `git apply` of it on
