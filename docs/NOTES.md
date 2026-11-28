@@ -546,3 +546,13 @@ Metal) or the 3070 PC.
   mirror, all compare functions; scratchpad harness gather/g.m). 65 of 196 pipelines make four shadow lookups a
   pixel. Kiln 2x: GPU 14.97 -> 14.15 ms/frame, 54.6 -> 56.0 fps; Izalith 2x unchanged (55.1 / 55.0: it is bound by
   HighGraphics, ~15.5 ms running a frame at 1x and 2x alike). RSX_FP_SHADOW_GATHER=0 = the four SampleLevels.
+- HighGraphics: leaner lifted store fast path (tools/ppu_lifter.py prelude, spu_coherency.c / spu_coh_bitmap.h,
+  ppu_loader.cpp, spu_channels.c, host_stubs.c). Three parts: the raw stores test the reservation bitmap at its
+  fixed address (g_spu_coh_bitmap, zero until the first reservation) instead of loading and NULL-testing
+  g_spu_coh_bits after every store; lvx / stvx use the function's PPU_MM_SNAP guest base rather than reloading
+  vm_base after each atomic access; vm_mm_st_ok tests one diagnostic word (g_st_diag, refreshed by the writers of
+  g_barrier_sync_watch / g_null_sweep_hi) instead of two. Same results: 114 + 60 functions hashed identically
+  under adversarial bitmap and diagnostic mutation (round-5 workflow), ~5% less lifted PPU time in that harness.
+  The relift is deterministic: after patch_lifted_fps / _sjlj every unit differs from the old tree only in the
+  5 prelude lines (header: 32). Binary 13 MB smaller. A/B alternated, 40 s: Izalith 1x 59.8 / 59.8 -> 60.0 / 60.0
+  (min 54-56 -> 59-60), Izalith 2x 55.9 / 55.6 -> 56.7 / 57.2, Burg 2x 59.7 -> 59.8.

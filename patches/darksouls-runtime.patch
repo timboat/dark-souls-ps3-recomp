@@ -3806,6 +3806,19 @@ index 733d77d1..302436ec 100644
  {
      s_reads++;
      for (u32 y = 0; y < h; y++)
+diff --git a/runtime/host/host_stubs.c b/runtime/host/host_stubs.c
+index 6e79ec31..1ac9ccf3 100644
+--- a/runtime/host/host_stubs.c
++++ b/runtime/host/host_stubs.c
+@@ -77,6 +77,8 @@ const char* ppu_vfs_root = ".";
+  * where most of these are reached from.
+  * -----------------------------------------------------------------------*/
+ uint32_t g_barrier_sync_watch = 0;
++uint32_t g_st_diag = 0;
++void ps3_st_diag_refresh(void) { g_st_diag = g_barrier_sync_watch; }
+ 
+ void lbp_breadcrumb_dump(const char* tag)   { (void)tag; }
+ void ppu_log_host_chain(const char* tag)    { (void)tag; }
 diff --git a/runtime/platform/ps3_sjlj.c b/runtime/platform/ps3_sjlj.c
 new file mode 100644
 index 00000000..661f673a
@@ -3934,10 +3947,40 @@ index c78fbe52..f787cf55 100644
      /* The generated registration unit is per-game and easy to leave out: the
       * weak stub above means a build without it links and starts, then fails
 diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
-index 46a1ead0..e5176e3a 100644
+index 46a1ead0..83edb8ec 100644
 --- a/runtime/ppu/ppu_loader.cpp
 +++ b/runtime/ppu/ppu_loader.cpp
-@@ -1582,8 +1582,23 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
+@@ -1435,6 +1435,11 @@ static inline int vm_oob(uint32_t a, uint32_t n)
+ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;
+ extern "C" void ppu_dump_guest_stack(ppu_context*, const char*);
+ extern "C" uint32_t g_null_sweep_hi = 0;   /* 0 = not sweeping */
++/* Nonzero while either store diagnostic is armed (g_null_sweep_hi, g_barrier_sync_watch): the
++ * lifted store fast path (vm_mm_st_ok) tests this one word. Every write of either refreshes it. */
++extern "C" uint32_t g_st_diag = 0;
++extern "C" uint32_t g_barrier_sync_watch;
++extern "C" void ps3_st_diag_refresh(void) { __atomic_store_n(&g_st_diag, g_barrier_sync_watch | g_null_sweep_hi, __ATOMIC_RELAXED); }
+ static uint32_t g_null_sweep_last = 0;
+ static unsigned g_null_sweep_tid = 0;
+ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
+@@ -1445,7 +1450,7 @@ static int vm_null_store_report(uint32_t a, uint32_t v, int width, void* ra)
+     if (!en) return 0;                                    /* let it land */
+     { static int sweep = -1;
+       if (sweep < 0) { const char* e = getenv("PS3_NULL_SWEEP"); sweep = e ? 1 : 0; }
+-      if (sweep) { g_null_sweep_hi = 1; g_null_sweep_last = a;
++      if (sweep) { g_null_sweep_hi = 1; ps3_st_diag_refresh(); g_null_sweep_last = a;
+                    g_null_sweep_tid = g_active_ctx
+                                     ? (unsigned)g_active_ctx->thread_id : 0u; } }
+     { static long n = 0;
+@@ -1506,7 +1511,7 @@ static int vm_null_sweep(uint32_t a)
+         if (a > g_null_sweep_last) g_null_sweep_last = a;
+         return 1;                       /* still the same sweep: drop */
+     }
+-    g_null_sweep_hi = 0;                /* pattern broken: it is over */
++    g_null_sweep_hi = 0; ps3_st_diag_refresh();   /* pattern broken: it is over */
+     { static int said = 0;
+       if (!said) { said = 1;
+           fprintf(stderr, "[null-write] sweep contained, ended at 0x%08X\n",
+@@ -1582,8 +1587,23 @@ static void pt_restore(uint32_t addr) { for (int i=0;i<g_pt_n;i++) if (g_pt_addr
  #endif
  /* Stack of currently-executing indirect-call (vtable) targets on this thread, so a
   * write hook can name the virtual method that is running when it writes a value. */
@@ -3963,7 +4006,7 @@ index 46a1ead0..e5176e3a 100644
  /* Nesting depth of ps3_indirect_call on this host thread (the recursion guard
   * in ps3_indirect_call_impl). A host coroutine that runs guest code and ends by
   * switching away from inside an indirect call never unwinds its frames, so one
-@@ -1593,7 +1608,6 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
+@@ -1593,7 +1613,6 @@ static PPU_THREAD_LOCAL int      g_vcall_sp = 0;
   * switches away and restoring it when it switches back; threads that never
   * switch keep using their thread-local count. The vcall stack pointer leaks
   * the same way. */
@@ -3971,7 +4014,7 @@ index 46a1ead0..e5176e3a 100644
  extern "C" int* ps3_ppu_dispatch_depth_slot(void) { return &g_dispatch_depth; }
  extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
  
-@@ -1611,6 +1625,21 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
+@@ -1611,6 +1630,21 @@ extern "C" int* ps3_ppu_vcall_sp_slot(void) { return &g_vcall_sp; }
          }                                                                     \
      } while (0)
  
@@ -3993,7 +4036,7 @@ index 46a1ead0..e5176e3a 100644
  extern "C" {
  /* PPU_RWATCH=<hex>[,len] -- see the note in vm_read8. */
  /* -2 until PPU_RWATCH is read, -1 when unset. File scope so the gate below is
-@@ -1697,6 +1726,33 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
+@@ -1697,6 +1731,33 @@ static inline void ppu_null_read_report(uint32_t a, int width, void* ra)
        if (s_stk && !seen && s_nd < 4 && g_active_ctx) {
            s_done[s_nd++] = fn;
            ppu_dump_guest_stack(g_active_ctx, "null-read");
@@ -4027,7 +4070,7 @@ index 46a1ead0..e5176e3a 100644
        } }
      fflush(stderr);
  }
-@@ -2595,8 +2651,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
+@@ -2595,8 +2656,6 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
  
  /* ps3_indirect_call_to: dispatch to an explicit guest target with CTR left as
   * the guest had it (b<cond>lrl branches through LR; CTR must not change). */
@@ -4036,7 +4079,7 @@ index 46a1ead0..e5176e3a 100644
  extern "C" void ps3_indirect_call(ppu_context* ctx);
  extern "C" void ps3_indirect_call_to(ppu_context* ctx, uint32_t target)
  {
-@@ -2625,29 +2679,30 @@ static int ps3_icall_fast_on(void)
+@@ -2625,29 +2684,30 @@ static int ps3_icall_fast_on(void)
      }
      return on;
  }
@@ -4079,7 +4122,7 @@ index 46a1ead0..e5176e3a 100644
              depth--;
              return;
          }
-@@ -3165,8 +3220,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3165,8 +3225,12 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
              {
                  uint32_t sp = (uint32_t)ctx->gpr[1];
                  /* Raw stack dump (16 words) so we can see the frame layout. */
@@ -4093,7 +4136,7 @@ index 46a1ead0..e5176e3a 100644
                        rp += snprintf(rd+rp, sizeof(rd)-rp, " %08X", g32(sp + i*4));
                    fprintf(stderr, "%s\n", rd); }
                  /* Scan the stack for saved return addresses: any word that lands
-@@ -3175,7 +3234,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
+@@ -3175,7 +3239,7 @@ static void ps3_indirect_call_impl(ppu_context* ctx)
                   * back-chain -- finds the real caller chain to the 0xC708C708 vcall. */
                  char gb[1400]; int gp = snprintf(gb, sizeof gb, "      GUEST-STACK(scan):");
                  uint32_t last = 0;
@@ -4482,7 +4525,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..afa7658c 100644
+index b2cb61eb..1969bda2 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -4664,6 +4707,17 @@ index b2cb61eb..afa7658c 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
+@@ -734,8 +842,8 @@ static SPU_NOINLINE_COLD void spu_atomic_diag_atom_ea(spu_context* ctx, uint32_t
+     { static int s_ae = -1; static uint32_t s_aea;
+       if (s_ae < 0) { const char* e = getenv("SPU_ATOM_EA");
+         s_aea = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_ae = s_aea ? 1 : 0;
+-        if (s_ae == 1) { extern uint32_t g_barrier_sync_watch;
+-            g_barrier_sync_watch = s_aea; } /* arm PUTLLC OK/FAIL verdict log */ }
++        if (s_ae == 1) { extern uint32_t g_barrier_sync_watch; extern void ps3_st_diag_refresh(void);
++            g_barrier_sync_watch = s_aea; ps3_st_diag_refresh(); } /* arm PUTLLC OK/FAIL verdict log */ }
+       if (s_ae == 1 && ((uint32_t)ea & ~127u) == s_aea) {
+           static int _n = 0, s_cap = -1;
+           /* SPU_ATOM_EA_MAX=<n>: lines to print (default 48, 0 = unlimited). */
 @@ -933,6 +1041,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
@@ -4690,7 +4744,7 @@ index b2cb61eb..afa7658c 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1600,61 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1600,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -4703,6 +4757,12 @@ index b2cb61eb..afa7658c 100644
 + * The sleep only delays the next read, as if the SPU ran slower: no guest-visible change. */
 +#if defined(__APPLE__)
 +#include <mach/mach_time.h>
++/* ppu_loader.cpp's g_st_diag refresh (the lifted store fast path's one diagnostic word). Weak no-op
++ * here for the fixtures that link this file without the loader; MSVC: an /alternatename as for
++ * ppu_resv_break_line in spu_coherency.c. */
++#if !defined(_MSC_VER)
++__attribute__((weak)) void ps3_st_diag_refresh(void) {}
++#endif
 +static uint64_t spu_llar_ticks_us(uint64_t us)
 +{
 +    static mach_timebase_info_data_t tb;
@@ -4752,7 +4812,7 @@ index b2cb61eb..afa7658c 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1663,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1669,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -4801,7 +4861,7 @@ index b2cb61eb..afa7658c 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2852,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2858,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -4891,7 +4951,7 @@ index b2cb61eb..afa7658c 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3915,14 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3921,14 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -4906,7 +4966,7 @@ index b2cb61eb..afa7658c 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4026,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4032,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -4942,6 +5002,35 @@ index b2cb61eb..afa7658c 100644
                spu_interp_run(ctx, p);
                return;
            } }
+diff --git a/runtime/spu/spu_coh_bitmap.h b/runtime/spu/spu_coh_bitmap.h
+index 4011536e..cd2655ea 100644
+--- a/runtime/spu/spu_coh_bitmap.h
++++ b/runtime/spu/spu_coh_bitmap.h
+@@ -32,6 +32,10 @@ extern "C" {
+ /* One bit per line over the 32-bit guest address space; spu_coherency.c
+  * publishes it on the first reservation and only ever sets bits. */
+ SPU_COH_SHARED const unsigned char* g_spu_coh_bits = 0;
++/* The bitmap g_spu_coh_bits points to once published (spu_coherency.c, 4 MiB of zero BSS). The
++ * lifted store paths test it at its fixed address (ppu_lifter.py): all zero while the pointer is
++ * still NULL, so the answer is the same, without reloading and testing the pointer per store. */
++extern unsigned char g_spu_coh_bitmap[];
+ 
+ static inline int spu_coh_line_reserved(uint32_t addr)
+ {
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index ae9ce6ac..0ceb010a 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -173,7 +173,8 @@ void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort();
+ #define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
+ #define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
+ 
+-static unsigned char s_coh_bitmap[SPU_COH_BITMAP_SZ];
++unsigned char g_spu_coh_bitmap[SPU_COH_BITMAP_SZ];   /* spu_coh_bitmap.h: the lifted store paths read it directly */
++#define s_coh_bitmap g_spu_coh_bitmap
+ 
+ /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
+  * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
 index d2bc7bbf..d42821ec 100644
 --- a/runtime/spu/spu_context.h
@@ -6923,10 +7012,10 @@ index 0ff11625..a0e36907 100644
              const double now = CACurrentMediaTime();
              if (g.pace_k >= 2 && g.last_shown > 0) {
 diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
-index 8a31a8ee..e640c64a 100644
+index 8a31a8ee..565648a2 100644
 --- a/tools/ppu_lifter.py
 +++ b/tools/ppu_lifter.py
-@@ -151,15 +151,36 @@ extern uint8_t* vm_base;
+@@ -151,15 +151,46 @@ extern uint8_t* vm_base;
  #define VM_RAW_LD(T, ea) ({ const uint8_t* _p = vm_base + (uint32_t)(ea); T _v; \
      if (!((uintptr_t)_p & (sizeof(T) - 1))) _v = __atomic_load_n((const T*)_p, __ATOMIC_RELAXED); \
      else memcpy(&_v, _p, sizeof(T)); _v; })
@@ -6937,10 +7026,14 @@ index 8a31a8ee..e640c64a 100644
 + * PPU stvx / stwbrx / dcbz / stvlx to that line, and a PUTLLC over it could
 + * succeed on stale data. Lines are 128 bytes; [ea, ea + n) may cross one. */
 +extern const unsigned char* g_spu_coh_bits;
++/* The bitmap itself (spu_coh_bitmap.h), at a fixed address and all zero until the first reservation:
++ * a test of it gives the same answer as the NULL test of g_spu_coh_bits followed by the bit, without
++ * reloading the pointer and testing it after every store (an atomic store makes the compiler reload
++ * every global). Not const: SPU threads set bits while lifted code runs. */
++extern unsigned char g_spu_coh_bitmap[];
 +void vm_raw_st_coh(uint32_t ea, const void* src, uint32_t n);
 +static inline int vm_raw_coh_hit(uint32_t ea, uint32_t n) {
-+    const unsigned char* bits = g_spu_coh_bits;
-+    if (__builtin_expect(!bits, 1)) return 0;
++    const unsigned char* bits = g_spu_coh_bitmap;
 +    const uint32_t a = ea >> 7, b = (ea + n - 1u) >> 7;
 +    return (((bits[a >> 3] >> (a & 7)) | (bits[b >> 3] >> (b & 7))) & 1u) != 0; }
 +#define VM_RAW_ST(T, ea, val) do { const uint32_t _ea = (uint32_t)(ea); T _v = (val); \
@@ -6948,17 +7041,25 @@ index 8a31a8ee..e640c64a 100644
 +    uint8_t* _p = vm_base + _ea; \
      if (!((uintptr_t)_p & (sizeof(T) - 1))) __atomic_store_n((T*)_p, _v, __ATOMIC_RELAXED); \
      else memcpy(_p, &_v, sizeof(T)); } while (0)
- static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
-     uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
+-static inline void vm_raw_ld16(void* dst, uint64_t ea) {   /* quadword-aligned */
+-    uint64_t lo = VM_RAW_LD(uint64_t, ea), hi = VM_RAW_LD(uint64_t, ea + 8);
++/* The _b forms take the guest base as an argument: a lifted function passes its PPU_MM_SNAP copy
++ * (the global is set before any guest code runs), so it is not reloaded after every atomic access. */
++static inline void vm_raw_ld16_b(uint8_t* vb, void* dst, uint64_t ea) {   /* quadword-aligned */
++    const uint8_t* p = vb + (uint32_t)ea; uint64_t lo, hi;
++    if (!((uintptr_t)p & 7u)) { lo = __atomic_load_n((const uint64_t*)p, __ATOMIC_RELAXED); hi = __atomic_load_n((const uint64_t*)(p + 8), __ATOMIC_RELAXED); }
++    else { memcpy(&lo, p, 8); memcpy(&hi, p + 8, 8); }
      memcpy(dst, &lo, 8); memcpy((uint8_t*)dst + 8, &hi, 8); }
 -static inline void vm_raw_st16(uint64_t ea, const void* src) {
-+static inline void vm_raw_st16(uint64_t ea, const void* src) {   /* quadword-aligned: one line */
-+    const unsigned char* bits = g_spu_coh_bits; const uint32_t l = (uint32_t)ea >> 7;
-+    if (__builtin_expect(bits && ((bits[l >> 3] >> (l & 7)) & 1u), 0)) { vm_raw_st_coh((uint32_t)ea, src, 16); return; }
++static inline void vm_raw_ld16(void* dst, uint64_t ea) { vm_raw_ld16_b(vm_base, dst, ea); }
++static inline void vm_raw_st16_b(uint8_t* vb, uint64_t ea, const void* src) {   /* quadword-aligned: one line */
++    const unsigned char* bits = g_spu_coh_bitmap; const uint32_t l = (uint32_t)ea >> 7;
++    if (__builtin_expect(((bits[l >> 3] >> (l & 7)) & 1u), 0)) { vm_raw_st_coh((uint32_t)ea, src, 16); return; }
      uint64_t lo, hi; memcpy(&lo, src, 8); memcpy(&hi, (const uint8_t*)src + 8, 8);
 -    VM_RAW_ST(uint64_t, ea, lo); VM_RAW_ST(uint64_t, ea + 8, hi); }
-+    uint8_t* p = vm_base + (uint32_t)ea;
++    uint8_t* p = vb + (uint32_t)ea;
 +    __atomic_store_n((uint64_t*)p, lo, __ATOMIC_RELAXED); __atomic_store_n((uint64_t*)(p + 8), hi, __ATOMIC_RELAXED); }
++static inline void vm_raw_st16(uint64_t ea, const void* src) { vm_raw_st16_b(vm_base, ea, src); }
 +static inline void vm_raw_stn(uint32_t ea, const void* src, uint32_t n) {   /* stvlx / stvrx / dcbz */
 +    if (!n) return;
 +    if (__builtin_expect(vm_raw_coh_hit(ea, n), 0)) { vm_raw_st_coh(ea, src, n); return; }
@@ -6966,7 +7067,40 @@ index 8a31a8ee..e640c64a 100644
  extern int      vm_inline_ok;
  extern int      vm_inline_st_ok;
  extern uint32_t ppu_vm_size;
-@@ -2770,13 +2791,14 @@ class PPULifter:
+@@ -173,6 +204,7 @@ extern uint32_t ppu_hle_inject_base;
+  * lost-reservation event. */
+ extern uint32_t             g_barrier_sync_watch;
+ extern uint32_t             g_null_sweep_hi;
++extern uint32_t             g_st_diag;   /* g_barrier_sync_watch | g_null_sweep_hi, kept by their writers: one load per store */
+ extern const unsigned char* g_spu_coh_bits;   /* SPU-reserved lines, NULL until the first */
+ #ifdef __cplusplus
+ }
+@@ -217,10 +249,9 @@ static inline int vm_mm_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+ static inline int vm_mm_st_ok(const ppu_mm* m, uint32_t ea, uint32_t n)
+ {
+     if (!__builtin_expect(vm_mm_in(m->st_span, ea, n), 1) ||
+-        __builtin_expect((g_barrier_sync_watch | g_null_sweep_hi) != 0, 0))
++        __builtin_expect(g_st_diag != 0, 0))
+         return 0;
+-    const unsigned char* bits = g_spu_coh_bits;
+-    if (bits) { const uint32_t line = ea >> 7; if ((bits[line >> 3] >> (line & 7)) & 1u) return 0; }
++    { const uint32_t line = ea >> 7; if ((g_spu_coh_bitmap[line >> 3] >> (line & 7)) & 1u) return 0; }
+     return 1;
+ }
+ static inline uint8_t vm_read8_mm(const ppu_mm* m, uint64_t a)
+@@ -605,6 +636,11 @@ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
+ /* Each lifted function opens with PPU_MM_SNAP; its loads and stores use that
+  * copy of the memory model (ppu_mm in ppu_recomp.h). */
+ #define PPU_MM_SNAP const ppu_mm _mm = ppu_mm_take(); (void)_mm;
++/* Inside a lifted function the raw accesses (lvx/stvx, the byte-reversed and element forms) use the
++ * snapshot's guest base too. vm_base is only ever named inside function bodies below this point. */
++#define vm_base (_mm.vb)
++#define vm_raw_ld16(d, ea) vm_raw_ld16_b(_mm.vb, d, ea)
++#define vm_raw_st16(ea, s) vm_raw_st16_b(_mm.vb, ea, s)
+ #ifndef PPU_NO_INLINE_LOADS
+ #undef vm_read8
+ #undef vm_read16
+@@ -2770,13 +2806,14 @@ class PPULifter:
          if mn in ("stvlx", "stvlxl", "stvrx", "stvrxl"):
              vs = int(ops[0][1:]) if ops[0].startswith("v") else _reg_idx(ops[0])
              ra, rb = _reg_idx(ops[1]), _reg_idx(ops[2])
@@ -6985,7 +7119,7 @@ index 8a31a8ee..e640c64a 100644
  
          if mn == "lwaux":
              rd, ra, rb = _reg_idx(ops[0]), _reg_idx(ops[1]), _reg_idx(ops[2])
-@@ -2881,7 +2903,8 @@ class PPULifter:
+@@ -2881,7 +2918,8 @@ class PPULifter:
              ra = _reg_idx(ops[0])
              rb = _reg_idx(ops[1])
              return (f"{{ uint64_t ea = ({_xea(ra,rb)}) & ~0x7FULL; "
