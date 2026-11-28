@@ -529,3 +529,7 @@ Metal) or the 3070 PC.
   rsx_vertex_fetch_many (2.78 -> 2.07 us). Izalith 59.25 -> 59.7, Kiln 59.65 -> 59.85, Burg at the cap.
 - Not landed yet: precise guest usleep on macOS (kqueue NOTE_CRITICAL timer; nanosleep oversleeps ~25-30%),
   written but unmeasured; unverified rsx-fp-memo / rsx-texhash-lanes; edge-jobctx-fixed; hg-store-fastpath.
+- Measured after the join wake and the walker bundle, no gain (dropped): precise guest usleep via a kqueue
+  NOTE_CRITICAL timer (Izalith plain 59.8 vs precise 59.7, Kiln 59.8 vs 59.9); the rsx_dispatch kind table +
+  constant-window run (Izalith 59.9 vs 59.75, Kiln 59.7 vs 60.0). With Burg, Izalith and Kiln all at the 60 cap,
+  further 1x work cannot show in fps; judge it by walker/Edge busy ms in PS3_FTRACE, or target 2x (GPU-bound).
