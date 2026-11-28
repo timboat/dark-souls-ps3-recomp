@@ -395,6 +395,12 @@ if(NOT MSVC AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MA
         set(DS_PPU_SIMD "${DS_PPU_SIMD};-mavx2;-mfma")
     endif()
 endif()
+# macOS arm64: no stack cookies in the lifted PPU code either (Apple clang puts a guard load and store in every
+# lifted prologue); mac/setup.sh also lists every unit in DS_PPU_O2_UNITS (-O2 measured ~9% less PPU time, same
+# results, docs/NOTES.md)
+if(APPLE AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    set(DS_PPU_SIMD ";-fno-stack-protector")
+endif()
 if(MSVC)
     set_source_files_properties(${RECOMP_SOURCES} PROPERTIES
         COMPILE_OPTIONS "/w;/bigobj${DS_PPU_SIMD}")

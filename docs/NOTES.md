@@ -370,6 +370,34 @@ Metal) or the 3070 PC.
         - Parking the FMOD poll set on a coherence-watch wake (os_sync_wait_on_address, 1 ms timeout): no gain
           (Kiln 55.45 vs 55.7, Izalith 54.23 vs 54.27); a yielding thread already gives its core away.
         - Don't use PPU_WWATCH_MAX=0 on a hot address: the log grew to 21 GB.
+      - Fourth round (2026-11-27): a design pass (five angles with prototypes, three judges) and three changes.
+        A/B against the binary before them, alternated, Blighttown standing (bt.sh):
+        - Fixed a regression from the position-independent FMOD plugins (22f440b): every Edge job ends by
+          branching to the planted return at LS 0x3FF00; spu_indirect_branch asked spu_lsovl_lookup about it before
+          its SPU_JOB_RETURN_LS check (which halts whatever is found), and the --pic overlays' base scan walks
+          back from 0x3FF00 over each of 19 overlays (~10k compares, ~11% of each Edge worker). Not looked up there
+          any more: Edge 73.8 -> 63.5 us/job.
+        - Lifted PPU code at -O2 (all 64 units; mac/setup.sh passes DS_PPU_O2_UNITS) and -fno-stack-protector on
+          arm64: ~9% less time in the hottest 120 HighGraphics/main functions, identical results in a harness
+          (full ctx + 4 MB guest memory + callee trace, 8 seeds). A full build 5.5 -> 7.5 min.
+        - Float-target readbacks (rsx_draw_engine.c eng_float_targets_begin / _collect): the last flip's deferred
+          copies were collected -- waiting for that frame's command buffer -- BEFORE the new frame was handed to
+          the backend, so only one frame was ever in flight; at 2x the GPU idled while the next frame was encoded
+          and submitted. Collected right after present now (the stores still precede every RSX command after
+          the flip). 2x Blighttown 49.1 -> 55.7 fps.
+        Standing tour after it (no frame dump), 1x / 2x: Blighttown 60.0 / 56.4, Burg 56.0 / 53.9, Izalith
+        57.7 / 53.0, Anor Londo 60.0 / 60.0, Firelink 60.0 / 59.7, Kiln 58.8 / 53.1 (2x before: 43-49 in the heavy
+        areas). Burg at 1x read lower than the last tour (58.0); it has ranged 55.8-58.0 between runs.
+        The 200 s walk: corridor and middle 60.0, late 56.8, audio 57.6% non-silent, 0 dropouts.
+        Measured dead ends this round (don't redo): SPU registers as native vector locals in regions (+12% Edge
+        time: clang keeps the union's lane accesses cheaper), a hybrid of the two, -O3 / -mcpu / misched for the
+        Edge TU, grouped or deferred float range checks, QoS classes / a smaller Edge pool / batched jobs,
+        DontCare load/store on depth and colour, the bloom chain at 1x, a fully pipelined RSX (same CPU total,
+        the dispatcher drains every ~6 draws). Open leads: Edge LS in host word order (-5.5% Edge in a harness,
+        ~130 raw LS sites in the runtime to convert), RSX staging-arena growth counters, a specialised
+        fetch_many, pooled snapshot textures (~0.2-0.8 ms of kernel wiring per frame at 2x). Correctness bug
+        found on the way, not fixed: VM_RAW_ST stores (stvx, byte-reversed and element stores) skip the
+        coherence check, so an SPU holding that line's reservation never loses it.
       - Line endings in patches/darksouls-runtime.patch (2026-11-25, merging the Windows work into mac-bringup): the
         patch regenerated on Windows has CRLF lines in its runtime/ppu/tests/boot_main.cpp and
         runtime/syscalls/sys_event.c sections (those files are CRLF in a Windows checkout), so `git apply` of it on

@@ -254,7 +254,10 @@ for s in $steps; do
         [ -f port/.lifted ] || fail "nothing lifted yet: run the lift step"
         mkdir -p hdd0 hdd1 logs
         # DS_AVX2=OFF: on arm64 the SPU/VMX helpers take their exact scalar paths
+        # every lifted PPU unit at -O2 (the target-wide -O1 is for build time; -O2 is ~9% less PPU time, same results)
+        o2=(port/recompiled/ppu_recomp_[0-9]*.cpp(N:t:r)); o2=(${o2#ppu_recomp_})
         cmake -S project -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Fast -DDS_BOOT_HARNESS=ON -DDS_AVX2=OFF \
+              -DDS_PPU_O2_UNITS="${(j:;:)o2}" \
               -DPS3RECOMP_FFMPEG_RUNTIME=ON \
               -DPS3RECOMP_DIR="$ROOT/deps/ps3recomp" -DRECOMP_DIR="$ROOT/port/recompiled" \
               -DSPU_DIR="$ROOT/port/spu" -DPython3_EXECUTABLE="$VPY" || fail "cmake could not configure the build"
