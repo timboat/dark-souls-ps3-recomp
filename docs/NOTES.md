@@ -410,6 +410,23 @@ Metal) or the 3070 PC.
         only ppu_recomp.h changes in the lift. Cost: none measured (Blighttown 1x, alternated: 59.9 / 59.9 fps
         and 62.6 / 63.7 us/job with the fix, 60.0 / 59.9 and 62.9 / 63.4 without); the binary is 2.7 MB larger.
         Nothing visibly depended on it; it closes a rare hang / stale-data window.
+      - Fifth round, part 1 (2026-11-28): the RSX walker. A PS3_FTRACE of Burg standing (17.9 ms median frame) has
+        HighGraphics blocked mostly on the RSX frame fence (event_queue_receive via func_00C3BB58) and the walker in
+        'drain' ~11.5 ms a frame, so the walker's CPU is on the frame's path there. Two exact changes:
+        - rsx_vertex_fetch_many: the plain-frequency case per (type, component count), the forms
+          rsx_vertex_fetch_window already used (constant-size reads, no frequency arithmetic per vertex; SNORM16 as
+          NEON too). Old vs new over 20k random layouts (all types, sizes 0-4, strides, out-of-range refs, both
+          PS3_S1_D3D modes): identical bytes. Edge-like draw 4.91 -> 2.66 us. In game within noise on its own
+          (Burg 55.6/56.2 vs 56.2/56.0; Kiln 58.9 vs 56.7, one pair).
+        - VS constant reuse: rsx_dispatch.const_gen counts writes to constants[] (the method path, the upload
+          path, the seed); sink_end rebuilds the 8 KB vp_cb only when it or the viewport words changed, and the
+          Metal backend binds its previous stage offset again (rebind_vs_constants; an arena epoch, bumped at
+          every hand-off / reset, says when that offset is gone). PS3RECOMP_ENG_VPCB_CHECK=1 compares the kept
+          block on every reuse: 4.3 M draws in Burg, 50.9% reused, 0 mismatches. Burg 55.6/55.9 -> 57.5/57.7
+          (min 50 -> 56), Izalith 56.6/56.9 -> 57.2/57.8, alternated.
+        - Dropped: stamp + value packed in one word for rsx_vertex_remap_build's dense path (exact, 2.73 vs 2.78 us).
+        - PS3_FTRACE now has the SPURS jobs too (spurs_job.c: kind 4, who = 200 + worker): Edge workers are ~61%
+          busy in Burg and Izalith, ~86% in Kiln.
       - Line endings in patches/darksouls-runtime.patch (2026-11-25, merging the Windows work into mac-bringup): the
         patch regenerated on Windows has CRLF lines in its runtime/ppu/tests/boot_main.cpp and
         runtime/syscalls/sys_event.c sections (those files are CRLF in a Windows checkout), so `git apply` of it on
