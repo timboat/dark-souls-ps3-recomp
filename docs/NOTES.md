@@ -556,3 +556,48 @@ Metal) or the 3070 PC.
   The relift is deterministic: after patch_lifted_fps / _sjlj every unit differs from the old tree only in the
   5 prelude lines (header: 32). Binary 13 MB smaller. A/B alternated, 40 s: Izalith 1x 59.8 / 59.8 -> 60.0 / 60.0
   (min 54-56 -> 59-60), Izalith 2x 55.9 / 55.6 -> 56.7 / 57.2, Burg 2x 59.7 -> 59.8.
+
+## 100 fps deep dive (2026-11-28): where the frame goes uncapped
+
+Seven investigation angles (uncap, native guest routines, lifter codegen, walker, Edge, sync, frame model) with
+adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reachable with exact small changes.
+- What caps the game today is its own vsync pacing, driven by the emulated vblank clock. The live wait is the C35
+  display class: HighGraphics' sys_semaphore_wait at lr 0x00D08BA8 via func_00C35E88 -> func_00D08B7C, posted by
+  the game's vblank handler func_00C35B7C (registered from func_00C35FD4). The interval setter is func_00C35EC8,
+  and its mode 5 is the engine's own no-vsync mode (interval 0, SetFlipMode(3)). The similar C69 class
+  (func_00C6A2F0 / func_00C69B50) is cold: 0 samples. Flip mode 2, the Metal in-flight limit, the host window's
+  present and cellGcmSetWaitFlip (not imported) are not caps.
+- Pure cap slack is small: walker idle with no Edge job running and HighGraphics in its vsync wait comes to only
+  1.35 / 0.27 / 0.10 ms per frame (Burg / Izalith / Kiln). The frame is a serial chain: HighGraphics gets the frame
+  from main, the walker starts on it (2.6-8 ms later), the walker runs it, HighGraphics waits on the fence, then
+  flips. Models put the uncapped game at roughly 60-68 fps today. Reaching 100 needs, together: main -5 ms,
+  HighGraphics -3.8, walker -5.9 plus present -1.5, Edge job time about -50% (Kiln is ~131 ms of work per frame on
+  10 cores), plus the HighGraphics-to-walker hand-off latency.
+- Uncapping is a behaviour change. ds_frame_dt feeds the main per-frame updates (func_001423A0), but a static
+  scan finds 1/30 loaded in about 20 other functions, 1/60 in 5, 30.0f in about 45 and 60.0f in about 25. Havok's
+  step source is unknown, and input windows are counted in frames. An opt-in DSR_UNCAPPED would force C35 mode 5,
+  and has to be tested in game for physics, animation and input breakage.
+- Larger rewrites that would move it: Edge as a native skin / transform / cull pipeline (bounded host-float
+  kernels measured at most -11%); Metal present / encode on its own thread (needs readback, geometry serial and
+  occlusion snapshot hand-off); GPU vertex pulling with per-layout pipelines (a generic decode prologue costs 2.5x
+  the GPU vertex time); the Havok SPU tasks given the Edge region / RZ treatment; more native HighGraphics ports
+  (its top 100 functions are only 51% of its time).
+- Landed: the walker decodes vertices and writes rebuilt indices straight into the Metal stage arena
+  (rsx_draw_engine.c draw_reserve / draw_reserved, rsx_metal_backend.m eng_draw_reserve). This drops the dc.verts
+  decode plus eng_stage_copy, and the draw record is the one eng_draw makes. A store of a surface into guest memory
+  while a decode is deferred (eng_surface_to_guest, eng_zdepth_to_guest) first decodes into dc.verts
+  (dc_defer_materialize), so vertices are read from the same bytes as before. Exact: 0 mismatches over 685k draws
+  in two harnesses, plus a code review of every guest write between fetch and draw. Walker drain per frame, 2 s
+  PS3_FTRACE, 2 runs each: Izalith 12.7 / 12.7 -> 12.5 / 12.4 ms, Kiln 14.0 / 13.6 -> 13.6 / 13.7. No fps change
+  shows at 2x (Izalith 55.8 / 57.3 vs 56.0 / 55.2, Kiln 54.8 / 55.8 vs 55.8 / 54.5; inside run spread).
+- Measured, no gain (dropped): Edge job context reuse (edge-jobctx-fixed: Edge busy per worker 13.7 / 13.6 ->
+  13.7 / 13.65 ms in Kiln). Native func_001B7D00, the 3-quadword vaddfp / compare / store routine, hooked by a
+  patch_lifted_native.py: exact over 200k cases, no HighGraphics or fps change.
+- Not exact (dropped): native memmove func_00112D1C as a host memcpy. It leaves r4-r12 at their inputs, and
+  after func_0084680C the variadic func_00CB1008 spills r6 / r7 into the caller's parameter save area, so guest
+  stack bytes differ. memcpy also loses the lifted copy's per-doubleword single-copy atomicity.
+- New dead ends: register promotion of guest GPR/FPR/CR into C locals (about 1% for +26-32% text);
+  preserve_all cold wrappers for out-of-line vm_* calls (+12% slower); an inline indirect-call fast path at every
+  bctrl; a lock-free no-op PUTLLC with exchange-claiming notifiers; dispatcher dispq-wait (HighGraphics stores 2-3x
+  dearer); parallel walker decode (the machine is throughput-bound); native 0xB60 normalise with only the exact
+  float helpers (10-18% slower); PS3_VBLANK_HZ=120 again (tick quantisation, no gain).

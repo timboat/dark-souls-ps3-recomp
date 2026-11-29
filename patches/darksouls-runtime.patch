@@ -1534,7 +1534,7 @@ index 5a56bddb..0a79ef85 100644
      rsx_dispatch_sink sink;
  
 diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
-index f4fe14d0..abcc8979 100644
+index f4fe14d0..fc0b9bda 100644
 --- a/libs/video/rsx_draw_engine.c
 +++ b/libs/video/rsx_draw_engine.c
 @@ -122,6 +122,9 @@ typedef struct {
@@ -1556,17 +1556,29 @@ index f4fe14d0..abcc8979 100644
      u8* fp_cb;
      u32 fp_cb_cap;
      u32* indices;
-@@ -261,6 +266,9 @@ static struct {
+@@ -261,6 +266,21 @@ static struct {
      rsx_vertex_layout_plan layout;
      rsx_vertex_fetch_plan fetch_plan;
      int fetch_ok;
 +    /* dc_fetch_window took the draw: verts are the element window in order and
 +     * g.indices already holds the rebased triangle list. */
 +    int window;
++    /* The decode is left for sink_end to do straight into the backend's
++     * staging (draw_reserve): 1 = the reference list, 2 = the window (e0 =
++     * win_e0, dc.n_verts elements). Only for a draw whose decode cannot fail
++     * (dc_decode_safe), so nothing the draw does before it changes. */
++    int decode_deferred;
++    u32 win_e0;
++    /* A store of a surface into guest memory (eng_surface_to_guest,
++     * eng_zdepth_to_guest) while a decode is deferred decodes into dc.verts
++     * first (dc_defer_materialize), so the vertices are read from the bytes
++     * the undeferred decode read: defer_mat = done, defer_stride = its stride. */
++    int defer_mat;
++    u32 defer_stride;
  
      /* INLINE_ARRAY stream for this group, when the vertices came down the
       * FIFO rather than from a vertex array. */
-@@ -873,6 +881,88 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
+@@ -873,6 +893,88 @@ static void eng_row_convert(u8* dst, const u8* src, u32 w, int rgba, int to_gues
      }
  }
  
@@ -1655,7 +1667,24 @@ index f4fe14d0..abcc8979 100644
  void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h)
  {
      if (!g.ready || !g.be->readback || !pitch || !w || !h) return;
-@@ -2146,8 +2236,11 @@ static int eng_surface_to_guest(u32 slot)
+@@ -2113,6 +2215,8 @@ static int eng_format_reinterprets_rgba8(u32 base_fmt)
+     }
+ }
+ 
++static void dc_defer_materialize(void);
++
+ /* Store a colour surface into guest memory, A,R,G,B per pixel at its own
+  * pitch. Returns 0 when it cannot, and the caller samples as before. */
+ static int eng_surface_to_guest(u32 slot)
+@@ -2121,6 +2225,7 @@ static int eng_surface_to_guest(u32 slot)
+     if (!s->guest_dirty) return 1;
+     if (s->fmt != RSX_BE_FMT_R8G8B8A8 || s->pitch < s->w * 4u || !g.be->readback)
+         return 0;
++    dc_defer_materialize();
+     rsx_draw_engine_guest_read(s->location, s->offset, s->pitch, s->w, s->h);
+     s->guest_dirty = 0;
+     eng_textures_touch(s->location, s->offset, s->pitch * s->h);
+@@ -2146,8 +2251,11 @@ static int eng_surface_to_guest(u32 slot)
   * exposure (invisible), and no wait for the GPU at every flip.
   * RSX_ENGINE_FLOAT_DEFER=0 keeps the store synchronous. */
  #define ENG_FLOAT_DEFER_MAX 16
@@ -1668,7 +1697,7 @@ index f4fe14d0..abcc8979 100644
  
  static void eng_float_store(const u8* rows, u32 location, u32 offset, u32 pitch,
                              u32 w, u32 h, u32 bpp)
-@@ -2171,18 +2264,12 @@ static void eng_float_store(const u8* rows, u32 location, u32 offset, u32 pitch,
+@@ -2171,18 +2279,12 @@ static void eng_float_store(const u8* rows, u32 location, u32 offset, u32 pitch,
      }
  }
  
@@ -1692,7 +1721,7 @@ index f4fe14d0..abcc8979 100644
      for (u32 k = 0; k < s_fdefer_n; k++) {
          const u32 row = s_fdefer[k].w * s_fdefer[k].bpp;
          u8* rows = eng_coherence_buffer(row * s_fdefer[k].h);
-@@ -2194,7 +2281,26 @@ static void eng_float_targets_to_guest(void)
+@@ -2194,7 +2296,26 @@ static void eng_float_targets_to_guest(void)
              eng_float_store(rows, s_fdefer[k].location, s_fdefer[k].offset, s_fdefer[k].pitch,
                              s_fdefer[k].w, s_fdefer[k].h, s_fdefer[k].bpp);
      }
@@ -1720,7 +1749,7 @@ index f4fe14d0..abcc8979 100644
      int waited = 0;
      for (u32 i = 0; i < g.n_surfaces; i++) {
          eng_surface* s = &g.surfaces[i];
-@@ -2202,17 +2308,12 @@ static void eng_float_targets_to_guest(void)
+@@ -2202,17 +2323,12 @@ static void eng_float_targets_to_guest(void)
          const u32 bpp = s->fmt == RSX_BE_FMT_R32F ? 4u
                        : s->fmt == RSX_BE_FMT_R32G32B32A32F ? 16u : 0u;
          if (!bpp || (u64)s->w * s->h > (u64)max_texels || s->pitch < s->w * bpp) continue;
@@ -1742,7 +1771,7 @@ index f4fe14d0..abcc8979 100644
                  s->guest_dirty = 0;
                  continue;
              }
-@@ -2220,6 +2321,17 @@ static void eng_float_targets_to_guest(void)
+@@ -2220,6 +2336,17 @@ static void eng_float_targets_to_guest(void)
          const u32 row = s->w * bpp;
          u8* rows = eng_coherence_buffer(row * s->h);
          if (!rows) return;
@@ -1760,7 +1789,15 @@ index f4fe14d0..abcc8979 100644
          if (!waited) { g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_GUEST_REFERENCE); waited = 1; }
          g.be->readback(g.be->user, s->handle, 0, 0, s->w, s->h, rows, row);
          s->guest_dirty = 0;
-@@ -2482,7 +2594,11 @@ static u32 eng_cube_mask(void)
+@@ -2275,6 +2402,7 @@ static int eng_zdepth_to_guest(u32 slot)
+     const u32 w = z->used_w < z->w ? z->used_w : z->w;
+     const u32 h = z->used_h < z->h ? z->used_h : z->h;
+     if (!w || !h || z->pitch < w * bpp) return 0;
++    dc_defer_materialize();
+     if (s_depth_cap < w * h) {
+         float* n = (float*)realloc(s_depth_rows, (size_t)w * h * sizeof(float));
+         if (!n) return 0;
+@@ -2482,7 +2610,11 @@ static u32 eng_cube_mask(void)
                                                   * title that writes several
                                                   * programs to one address in
                                                   * turn keeps each of them */
@@ -1773,7 +1810,7 @@ index f4fe14d0..abcc8979 100644
  typedef struct {
      u32 loc, off;           /* SET_SHADER_PROGRAM's program               */
      const u8* uc;           /* its bytes, as resolved for `size` of them   */
-@@ -2492,8 +2608,10 @@ typedef struct {
+@@ -2492,8 +2624,10 @@ typedef struct {
      u32 expand_cand;        /* rsx_fp_texture_expand_units, every mask set */
      u64 shash;              /* rsx_fp_structural_hash, FNV-basis seeded    */
      int nconst;             /* rsx_fp_collect_constants' answer            */
@@ -1786,7 +1823,7 @@ index f4fe14d0..abcc8979 100644
  } eng_fp_memo;
  static eng_fp_memo* s_fpm;                      /* SETS x WAYS, on first use */
  static u8 s_fpm_next[ENG_FPM_SETS];             /* each set's next way to refill */
-@@ -2575,13 +2693,35 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
+@@ -2575,13 +2709,35 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
              eng_guest_ptr(NULL, loc, off, e->size) == e->uc && !memcmp(e->copy, e->uc, e->size))
              return e;
      }
@@ -1826,7 +1863,7 @@ index f4fe14d0..abcc8979 100644
      static const u8 all[RSX_DSP_NUM_TEXTURES] = { 1,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,1 };
      e->loc = loc; e->off = off; e->uc = uc;
      memcpy(e->copy, uc, size);
-@@ -2589,9 +2729,7 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
+@@ -2589,9 +2745,7 @@ static const eng_fp_memo* eng_fp_memo_get(u32 loc, u32 off, const u8* fp16)
      e->gamma_cand = rsx_fp_texture_gamma_units(uc, size, all);
      e->expand_cand = rsx_fp_texture_expand_units(uc, size, all);
      e->shash = rsx_fp_structural_hash(uc, size, 1469598103934665603ull);
@@ -1837,15 +1874,41 @@ index f4fe14d0..abcc8979 100644
      if (e->nconst > 0) memcpy(e->consts, scratch.values, (size_t)e->nconst * 16u);
      e->size = size;
      return e;
-@@ -3183,6 +3321,7 @@ static void dc_reset(void)
+@@ -3183,6 +3337,8 @@ static void dc_reset(void)
      dc.n_arr = dc.n_idx = dc.n_packets = 0;
      dc.n_refs = dc.n_source_refs = dc.n_verts = dc.n_cuts = 0;
      dc.refs_remapped = 0;
 +    dc.window = 0;
++    dc.decode_deferred = 0;
      dc.fetch_ok = 1;
      dc.inl = NULL;
      dc.inl_bytes = 0;
-@@ -3772,12 +3911,392 @@ static void eng_vc_frame(void)
+@@ -3263,6 +3419,24 @@ static int dc_push_index_run(const u8* run, u32 count, int is_u32, u32 base_inde
+     return 1;
+ }
+ 
++static int dc_reserve_verts(u64 bytes);
++
++/* The deferred decode done now into dc.verts, as dc_fetch would have done it
++ * (sink_end then draws from dc.verts). Failure to reserve leaves it deferred
++ * with defer_mat = -1: the draw is dropped, as an undeferred draw whose
++ * reservation failed would have been. */
++static void dc_defer_materialize(void)
++{
++    if (!dc.decode_deferred || dc.defer_mat) return;
++    if (!dc_reserve_verts((u64)dc.n_verts * dc.defer_stride)) { dc.defer_mat = -1; return; }
++    if (dc.decode_deferred == 2)
++        (void)rsx_vertex_fetch_window(&dc.fetch_plan, dc.win_e0, dc.n_verts, dc.verts);
++    else
++        (void)rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_verts,
++                                    dc.defer_stride ? dc.verts : NULL);
++    dc.defer_mat = 1;
++}
++
+ static int dc_reserve_verts(u64 bytes)
+ {
+     if (bytes <= dc.verts_cap) return 1;
+@@ -3772,12 +3946,419 @@ static void eng_vc_frame(void)
  }
  #endif /* ENG_VCACHE */
  
@@ -2056,7 +2119,8 @@ index f4fe14d0..abcc8979 100644
 +    }
 +}
 +
-+static int dc_fetch_window(const rsx_vertex_layout_plan* layout)
++static int dc_decode_safe(const rsx_vertex_fetch_plan* plan);
++static int dc_fetch_window(const rsx_vertex_layout_plan* layout, int defer)
 +{
 +    if (dc.n_arr || !dc.n_idx || dc.n_immediate || dc.inl || dc.inl_bytes || !layout->count ||
 +        !layout->stride) {
@@ -2177,8 +2241,11 @@ index f4fe14d0..abcc8979 100644
 +        }
 +    }
 +    const u32 n_draw = n_total - n_total % 3u;
-+    if (!dc_reserve_verts((u64)span * layout->stride) || !dc_reserve_indices(n_draw) ||
-+        !rsx_vertex_fetch_window(&dc.fetch_plan, e_lo, span, dc.verts)) {
++    /* The checks above are rsx_vertex_fetch_window's own, so a deferred
++     * decode of this window cannot fail either. */
++    const int deferred = defer && dc_decode_safe(&dc.fetch_plan);
++    if ((!deferred && !dc_reserve_verts((u64)span * layout->stride)) || !dc_reserve_indices(n_draw) ||
++        (!deferred && !rsx_vertex_fetch_window(&dc.fetch_plan, e_lo, span, dc.verts))) {
 +        ws.b_fail++;
 +        return 0;
 +    }
@@ -2212,10 +2279,12 @@ index f4fe14d0..abcc8979 100644
 +    dc.refs_remapped = 1;         /* eng_topology_rebuild: drawn indexed */
 +    dc.n_verts = span;
 +    dc.window = 1;
++    dc.decode_deferred = deferred ? 2 : 0;
++    dc.win_e0 = e_lo;
 +    ws.taken++;
 +    ws.idx_taken += n_total;
 +    ws.verts_taken += span;
-+    if (s_win_check) dc_window_check(layout, n_total, is_u32, base_index, lo, span);
++    if (s_win_check && !deferred) dc_window_check(layout, n_total, is_u32, base_index, lo, span);
 +    return 1;
 +}
 +
@@ -2225,22 +2294,55 @@ index f4fe14d0..abcc8979 100644
   * rsx_live_draw.c's fetch_batches_hoisted (4165-4292). */
 -static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
 -{
-+static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap, u32 prim)
++/* Whether rsx_vertex_fetch_many / _window over this prepared plan returns 1
++ * whatever the guest bytes: only ATTR0 can fail (no default value), and only
++ * when it is enabled and its element is unreadable or its type unknown. With
++ * a stable range every reference's element lies inside it (the range is their
++ * least and greatest), so the source is always there. */
++static int dc_decode_safe(const rsx_vertex_fetch_plan* plan)
++{
++    for (u32 slot = 0; slot < plan->layout.count; slot++) {
++        if (plan->layout.attrs[slot] != 0) continue;
++        const rsx_vertex_fetch_attr* f = &plan->attr[0];
++        if (!f->desc.type || !f->desc.size) return 1;
++        return f->stable_base && f->desc.type >= RSX_VTX_TYPE_SNORM16 &&
++               f->desc.type <= RSX_VTX_TYPE_UINT8;
++    }
++    return 1;
++}
++
++static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap, u32 prim, int defer)
 +{
 +    dc.window = 0;
++    dc.decode_deferred = 0;
++    dc.defer_mat = 0;
++    dc.defer_stride = layout->stride;
++    if (dc.inl || dc.inl_bytes) defer = 0;
 +    if (!dc.n_immediate) {
 +        const int win = eng_window_mode();
 +        ws.fetches++;
 +        eng_window_report();
 +        if (allow_remap && prim == RSX_PRIMITIVE_TRIANGLES && dc.n_idx && !dc.n_arr) {
 +            ws.tri++;
-+            if (win && dc.fetch_ok && dc_fetch_window(layout)) return;
++            if (win && dc.fetch_ok && dc_fetch_window(layout, defer)) return;
 +        }
 +    }
      if (dc.n_immediate) {
          dc.n_source_refs = dc.n_immediate;
          if (!dc_reserve_verts((u64)dc.n_immediate * layout->stride)) {
-@@ -4069,6 +4588,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -3857,6 +4438,11 @@ static void dc_fetch(const rsx_vertex_layout_plan* layout, int allow_remap)
+ #ifdef ENG_VCACHE
+     if (vc.want && !vc.have) eng_vc_prehash();
+ #endif
++    if (defer && dc_decode_safe(&dc.fetch_plan)) {
++        dc.decode_deferred = 1;
++        dc.n_verts = dc.n_refs;
++        return;
++    }
+     if (!dc_reserve_verts((u64)dc.n_refs * layout->stride)) {
+         dc.fetch_ok = 0;
+         return;
+@@ -4069,6 +4655,14 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                  continue;
              }
          }
@@ -2255,7 +2357,7 @@ index f4fe14d0..abcc8979 100644
          if (own && zsrc < 0 && g.be->color_snapshot) {
              eng_surface* s = &g.surfaces[surface_at];
              rsx_dsp_surface sf;
-@@ -4105,6 +4632,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -4105,6 +4699,29 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
                                         (t.dimension == 3 && !t.cubemap) ? t.depth : 1u);
              continue;
          }
@@ -2285,7 +2387,7 @@ index f4fe14d0..abcc8979 100644
          if (sampled >= 0) {
              const u32 view = g.be->surface_view
                  ? g.be->surface_view(g.be->user, g.surfaces[sampled].handle,
-@@ -4113,6 +4663,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
+@@ -4113,6 +4730,13 @@ static u32 sink_bind_textures(const u32* target_slots, u32 n_targets,
              textures[u] = view ? view : g.surfaces[sampled].handle;
              continue;
          }
@@ -2299,7 +2401,7 @@ index f4fe14d0..abcc8979 100644
          if (base_fmt == RSX_TEX_FMT_DEPTH24_D8) {
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
-@@ -4472,6 +5029,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
+@@ -4472,6 +5096,22 @@ static void pd_note(const u32* targets, u32 n_targets, u32 zslot,
  static void pd_present(u32 presented)
  {
      if (s_pd.state == 0) pd_capturing();
@@ -2322,28 +2424,36 @@ index f4fe14d0..abcc8979 100644
      if (s_pd.state == 1 && !s_pd.after_s && g.guest_draws >= s_pd.min_draws) {
          if (pd_open_index())
              fprintf(s_pd.index, "frame %u (after a frame of %u guest draws)\n",
-@@ -4658,7 +5231,7 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4658,7 +5298,15 @@ static void sink_end(void* user, const rsx_dispatch* r)
          vc_hit = eng_vc_find(vc_key);
      if (!vc_hit)
  #endif
 -    dc_fetch(&layout, rebuild);
-+    dc_fetch(&layout, rebuild, prim);
++    {
++        /* Decode straight into the backend's staging at the draw, unless the
++         * converted-vertex cache wants this decode kept (it copies dc.verts). */
++        int defer = g.be->draw_reserve && g.be->draw_reserved;
++#ifdef ENG_VCACHE
++        if (vc.want) defer = 0;
++#endif
++        dc_fetch(&layout, rebuild, prim, defer);
++    }
  #ifdef ENG_VCACHE
      if (!vc_hit)
  #endif
-@@ -4737,9 +5310,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4737,9 +5385,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
                                                      vsamplers);
  
  #ifdef ENG_VCACHE
 -    if (indexed && !vc_hit) {
-+    if (indexed && !vc_hit && !dc.window) {
++    if (indexed && !vc_hit && !dc.window && !dc.decode_deferred) {
  #else
 -    if (indexed) {
-+    if (indexed && !dc.window) {
++    if (indexed && !dc.window && !dc.decode_deferred) {
  #endif
          if (!dc_reserve_indices(n_draw)) return;
          rsx_draw_engine_write_topology_indices(
-@@ -4766,8 +5339,29 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4766,8 +5414,29 @@ static void sink_end(void* user, const rsx_dispatch* r)
          xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
          xf[6] = vp.translate[2];
      }
@@ -2375,7 +2485,7 @@ index f4fe14d0..abcc8979 100644
  
      /* The buffered fragment constants, then fp_alpha: the layout
       * rsx_fp_decompile_buffered_ex compiled the shader against. */
-@@ -4809,7 +5403,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
+@@ -4809,7 +5478,9 @@ static void sink_end(void* user, const rsx_dispatch* r)
      for (u32 i = 0; i < n_targets; i++) handles[i] = g.surfaces[targets[i]].handle;
      g.be->bind_targets(g.be->user, handles, n_targets, depth_handle);
      g.be->bind_pipeline(g.be->user, pipeline);
@@ -2386,7 +2496,57 @@ index f4fe14d0..abcc8979 100644
      g.be->bind_ps_constants(g.be->user, g.fp_cb, fp_bytes);
      g.be->bind_textures(g.be->user, textures, samplers, tex_mask);
      g.be->bind_vertex_textures(g.be->user, vtextures, vsamplers, vtex_mask);
-@@ -5016,10 +5612,11 @@ static void eng_present(u32 buffer_id)
+@@ -4865,8 +5536,47 @@ static void sink_end(void* user, const rsx_dispatch* r)
+                                vc_hit->indexed ? vc_hit->n_draw : 0);
+     else
+ #endif
+-    g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
+-               indexed ? g.indices : NULL, indexed ? n_draw : 0);
++    if (dc.defer_mat < 0) {
++        /* materialized early and its reservation failed: dropped, as a draw
++         * whose undeferred decode could not reserve is */
++    } else if (dc.decode_deferred && !dc.defer_mat && uploaded <= dc.n_verts) {
++        /* The decode (and the rebuilt index list) written where the backend
++         * would have copied them: the same bytes, one copy fewer. */
++        u32* ip = NULL;
++        u8* vp = g.be->draw_reserve(g.be->user, uploaded * layout.stride,
++                                    indexed ? n_draw * 4u : 0u, &ip);
++        if (vp) {
++            if (dc.decode_deferred == 2)
++                (void)rsx_vertex_fetch_window(&dc.fetch_plan, dc.win_e0, uploaded, vp);
++            else
++                (void)rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, uploaded,
++                                            layout.stride ? vp : NULL);
++            if (indexed) {
++                if (dc.window)
++                    memcpy(ip, g.indices, (size_t)n_draw * 4u);
++                else
++                    rsx_draw_engine_write_topology_indices(
++                        prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
++                        dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL, ip);
++            }
++            g.be->draw_reserved(g.be->user, topology, uploaded, layout.stride,
++                                indexed ? n_draw : 0);
++        }
++    } else {
++        if (dc.decode_deferred) {   /* (uploaded > n_verts: never for a rebuilt or passed-through draw) */
++            dc_defer_materialize();
++            if (dc.defer_mat < 0) return;
++            if (indexed && !dc.window) {
++                if (!dc_reserve_indices(n_draw)) return;
++                rsx_draw_engine_write_topology_indices(
++                    prim, dc.n_source_refs, dc.cuts, dc.n_cuts,
++                    dc.refs_remapped ? dc.ref_remap.occurrence_to_unique : NULL, g.indices);
++            }
++        }
++        g.be->draw(g.be->user, topology, dc.verts, uploaded, layout.stride,
++                   indexed ? g.indices : NULL, indexed ? n_draw : 0);
++    }
++    dc.decode_deferred = 0;   /* drawn: a later guest store has nothing to wait for */
+     /* Counted only when the draw ran the guest's OWN programs, which is what
+      * the test hook means: a draw through the built-in pair is a draw, not
+      * evidence that the decompile-translate-compile path worked. */
+@@ -5016,10 +5726,11 @@ static void eng_present(u32 buffer_id)
                      i, g.surfaces[i].location, g.surfaces[i].offset,
                      g.surfaces[i].w, g.surfaces[i].h, g.surfaces[i].handle);
      }
@@ -2399,7 +2559,7 @@ index f4fe14d0..abcc8979 100644
      g.frames++;
  #ifdef ENG_VCACHE
      eng_vc_frame();
-@@ -5125,6 +5722,7 @@ void rsx_draw_engine_shutdown(void)
+@@ -5125,6 +5836,7 @@ void rsx_draw_engine_shutdown(void)
      if (g.ready && g.be->submit_and_wait)
          g.be->submit_and_wait(g.be->user, RSX_BE_FLUSH_SHUTDOWN);
      s_fdefer_n = 0;                       /* the backend frees its tickets' staging */
@@ -2407,7 +2567,7 @@ index f4fe14d0..abcc8979 100644
      for (u32 i = 0; i < g.n_textures; i++)
          if (g.textures[i].handle) g.be->texture_release(g.be->user, g.textures[i].handle);
      for (u32 i = 0; i < g.n_pipelines; i++)
-@@ -5147,6 +5745,8 @@ void rsx_draw_engine_shutdown(void)
+@@ -5147,6 +5859,8 @@ void rsx_draw_engine_shutdown(void)
      eng_vc_shutdown();
  #endif
      free(g.tex_staging); free(g.vp_cb); free(g.fp_cb); free(g.indices);
@@ -2417,7 +2577,7 @@ index f4fe14d0..abcc8979 100644
      free(s_vpp); s_vpp = NULL; s_vpc = NULL; s_vpp_next = 0;
      const rsx_draw_backend* be = g.be;
 diff --git a/libs/video/rsx_draw_engine.h b/libs/video/rsx_draw_engine.h
-index 675adacd..c24848d1 100644
+index 675adacd..ab00d36d 100644
 --- a/libs/video/rsx_draw_engine.h
 +++ b/libs/video/rsx_draw_engine.h
 @@ -196,6 +196,10 @@ typedef struct rsx_draw_backend {
@@ -2450,7 +2610,25 @@ index 675adacd..c24848d1 100644
      /* Optional. 3D textures (SET_TEXTURE_FORMAT dimension 3, CONTROL3 depth):
       * a volume of `depth` slices per level, each slice one upload of decoded
       * rows. A backend that leaves these NULL gets the first slice as a 2D
-@@ -410,6 +426,8 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
+@@ -336,6 +352,17 @@ typedef struct rsx_draw_backend {
+     int  (*image_save)(void* user, const char* path, const u8* rgba,
+                        u32 w, u32 h, u32 row_bytes);
+ 
++    /* Optional, both or neither: a draw whose vertices (and indices) the
++     * engine writes straight into the backend's staging instead of handing
++     * them to draw() to copy. draw_reserve returns room for `vbytes` of
++     * vertices and sets *indices_out to room for `ibytes` of indices (NULL
++     * when 0); the room stays valid until the next call into the backend,
++     * which is always draw_reserved with the same sizes, recording the draw as
++     * draw() would have recorded it with those bytes. NULL = no room: the
++     * draw is dropped, as draw() drops one it cannot stage. */
++    u8*  (*draw_reserve)(void* user, u32 vbytes, u32 ibytes, u32** indices_out);
++    void (*draw_reserved)(void* user, rsx_topology topology, u32 vertex_count,
++                          u32 stride, u32 index_count);
+ } rsx_draw_backend;
+ 
+ /* ---- the engine --------------------------------------------------------- */
+@@ -410,6 +437,8 @@ void rsx_draw_engine_note_flip(u32 buffer_id);
   * pitch, `w` and `h` in 32-bit pixels. Only 8-bit-per-channel surfaces laid
   * out with the same pitch take part; anything else is left alone. */
  void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32 h);
@@ -2828,7 +3006,7 @@ index 1c096137..42dcaeee 100644
      /* LD_FRAME_DUMP=<dir> [+ LD_FRAME_DUMP_EVERY=<n>, default 300]: write the
       * PRESENTED surface to a .ppm every n flips. The engine could already dump
 diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
-index fda600ed..851c5039 100644
+index fda600ed..66a501c4 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
 @@ -528,6 +528,7 @@ void rsx_metal_backend_note_guest_frame(void) {}
@@ -3017,7 +3195,53 @@ index fda600ed..851c5039 100644
      r->topology     = topo_to_metal(topology);
      r->vb_off       = vb_off;
      r->stride       = stride;
-@@ -4720,6 +4810,7 @@ static void eng_draw_geom(void* user, rsx_topology topology, u32 vb_off,
+@@ -4710,6 +4800,45 @@ static void eng_draw(void* user, rsx_topology topology, const void* vertices,
+     r->occ_q        = eng_occ_begin();
+ }
+ 
++/* eng_draw without its two copies (rsx_draw_backend.draw_reserve): the engine
++ * decodes the vertices and writes the indices straight into this room. One
++ * reservation for both, the indices ENG_ALIGN after the vertices, which are
++ * the offsets eng_draw's two eng_stage_copy calls give them, so the record is
++ * the one eng_draw would have made. */
++static u32 s_eng_resv_vb, s_eng_resv_ib;
++static u8* eng_draw_reserve(void* user, u32 vbytes, u32 ibytes, u32** indices_out)
++{
++    (void)user;
++    if (indices_out) *indices_out = NULL;
++    if (!vbytes) return NULL;
++    if (s_eng_rec_count >= ENG_MAX_RECORDS) { s_eng_dropped++; return NULL; }
++    const u64 vspan = ibytes ? (((u64)vbytes + ENG_ALIGN - 1u) & ~(u64)(ENG_ALIGN - 1u)) : vbytes;
++    if (vspan + ibytes > 0xFFFFFFFFull) return NULL;
++    u32 off = 0;
++    if (!eng_stage_reserve((u32)(vspan + ibytes), &off)) return NULL;
++    s_eng_resv_vb = off;
++    s_eng_resv_ib = ibytes ? off + (u32)vspan : 0u;
++    if (ibytes && indices_out) *indices_out = (u32*)(s_eng_stage + s_eng_resv_ib);
++    return s_eng_stage + off;
++}
++
++static void eng_draw_reserved(void* user, rsx_topology topology, u32 vertex_count,
++                              u32 stride, u32 index_count)
++{
++    (void)user;
++    EngRecord* r = &s_eng_rec[s_eng_rec_count++];
++    *r = s_eng_pending;
++    r->kind         = ENG_REC_DRAW;
++    (void)eng_pass_rs(r->rt[0], r->depth, r->pipeline, &r->rs_depth);
++    r->topology     = topo_to_metal(topology);
++    r->vb_off       = s_eng_resv_vb;
++    r->stride       = stride;
++    r->vertex_count = vertex_count;
++    r->ib_off       = s_eng_resv_ib;
++    r->index_count  = index_count;
++    r->occ_q        = eng_occ_begin();
++}
++
+ /* A draw whose vertices and indices already sit in the geometry buffer. */
+ static void eng_draw_geom(void* user, rsx_topology topology, u32 vb_off,
+                           u32 vertex_count, u32 stride, u32 ib_off, u32 index_count)
+@@ -4720,6 +4849,7 @@ static void eng_draw_geom(void* user, rsx_topology topology, u32 vb_off,
      EngRecord* r = &s_eng_rec[s_eng_rec_count++];
      *r = s_eng_pending;
      r->kind         = ENG_REC_DRAW;
@@ -3025,7 +3249,7 @@ index fda600ed..851c5039 100644
      r->topology     = topo_to_metal(topology);
      r->vb_off       = vb_off;
      r->stride       = stride;
-@@ -4796,6 +4887,7 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
+@@ -4796,6 +4926,7 @@ static void eng_clear_depth_stencil_rect(void* user, u32 depth, u32 flags,
  
  /* ---- replay -------------------------------------------------------------- */
  
@@ -3033,7 +3257,7 @@ index fda600ed..851c5039 100644
  static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
                              id<MTLBuffer> stage)
  {
-@@ -4821,8 +4913,16 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
+@@ -4821,8 +4952,16 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
                  clamp:0.0f];
      MTLViewport vp = { r->vp[0], r->vp[1], r->vp[2], r->vp[3], 0.0, 1.0 };
      [enc setViewport:vp];
@@ -3052,7 +3276,7 @@ index fda600ed..851c5039 100644
      [enc setVertexBuffer:stage offset:r->vb_off atIndex:MTL_VB_INDEX];
      /* A cached draw's vertices and indices are in the geometry buffer instead. */
      if (r->geom) [enc setVertexBuffer:s_geom_buf offset:r->vb_off atIndex:MTL_VB_INDEX];
-@@ -4870,6 +4970,28 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
+@@ -4870,6 +5009,28 @@ static void eng_encode_draw(id<MTLRenderCommandEncoder> enc, const EngRecord* r,
  }
  
  /* Is this record aimed at exactly these colour attachments, in this order? */
@@ -3081,7 +3305,7 @@ index fda600ed..851c5039 100644
  static int eng_record_targets_are(const EngRecord* r, const u32* rt, u32 nrt)
  {
      if (r->nrt != nrt) return 0;
-@@ -5027,9 +5149,81 @@ static int eng_record_is_rect_clear(const EngRecord* r)
+@@ -5027,9 +5188,81 @@ static int eng_record_is_rect_clear(const EngRecord* r)
   * is what keeps a mid-frame clear ordered against the draws around it. */
  static u32 s_ft_passes, s_ft_resolves, s_ft_copies;   /* PS3_FTRACE: per command buffer */
  static void eng_encode_readback(id<MTLCommandBuffer> cb, const EngRecord* r);
@@ -3163,7 +3387,7 @@ index fda600ed..851c5039 100644
      s_ft_passes = s_ft_resolves = s_ft_copies = 0;
      while (i < s_eng_rec_count) {
          if (s_eng_rec[i].kind == ENG_REC_READBACK) {
-@@ -5040,18 +5234,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5040,18 +5273,23 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              const EngRecord* r = &s_eng_rec[i++];
              id<MTLTexture> src = eng_obj(r->rt[0]);
              id<MTLTexture> dst = eng_obj(r->resolve_dst);
@@ -3192,7 +3416,7 @@ index fda600ed..851c5039 100644
              [copy endEncoding];
              continue;
          }
-@@ -5197,6 +5396,25 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5197,6 +5435,25 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              tex[attach++] = t;
          }
          id<MTLTexture> zbuf = eng_obj(depth);
@@ -3218,7 +3442,7 @@ index fda600ed..851c5039 100644
          if (!attach && !zbuf) { s_eng_encoding_failed = 1; if (i < s_eng_rec_count && s_eng_rec[i].kind == ENG_REC_DRAW) i++; continue; }
          /* A pipeline always declares the depth attachment, so a draw pass
           * always has to have one; the display's shared buffer is the fallback
-@@ -5207,6 +5425,11 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5207,6 +5464,11 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
          for (u32 k = 0; k < attach; k++) {
              rp.colorAttachments[k].texture     = tex[k];
              rp.colorAttachments[k].storeAction = MTLStoreActionStore;
@@ -3230,7 +3454,7 @@ index fda600ed..851c5039 100644
              int cleared = -1;
              for (u32 c = 0; c < n_cc; c++) if (cc_surf[c] == rt[k]) cleared = (int)c;
              if (cleared >= 0) {
-@@ -5238,6 +5461,16 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5238,6 +5500,16 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              rp.renderTargetHeight = [zbuf height];
          }
          if (s_occ_recorded) rp.visibilityResultBuffer = s_occ_buf;
@@ -3247,7 +3471,7 @@ index fda600ed..851c5039 100644
  
          id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
          /* A draw's pipeline declares as many colour attachments as its record
-@@ -5251,11 +5484,21 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
+@@ -5251,11 +5523,21 @@ static void eng_encode_records(id<MTLCommandBuffer> cb, id<MTLBuffer> stage)
              continue;
          }
          s_ft_passes++;
@@ -3269,7 +3493,7 @@ index fda600ed..851c5039 100644
              i++;
          }
          [enc endEncoding];
-@@ -5696,7 +5939,12 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+@@ -5696,7 +5978,12 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          }
          const uint64_t ft_e0 = PS3_FT_ON() ? ps3_ft_now() : 0;
          const u32 ft_nrec = s_eng_rec_count;
@@ -3282,7 +3506,7 @@ index fda600ed..851c5039 100644
          eng_occ_hand_off(cb);
          eng_geom_hand_off(cb);
          if (present_dst && dst) eng_blit_to_display(cb, present_dst, dst);
-@@ -5704,10 +5952,23 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+@@ -5704,10 +5991,23 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          if (ft_e0) ps3_ft_span(PS3_FT_GPU_ENCODE, 0, present_dst ? 1u : 0u, ft_nrec, ft_e0, ps3_ft_now());
          if (windowed_present) {
              dispatch_semaphore_t sem = s_inflight;
@@ -3306,7 +3530,7 @@ index fda600ed..851c5039 100644
                  dispatch_semaphore_signal(sem);
              }];
              eng_stage_hand_off(cb, stage);
-@@ -5747,6 +6008,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
+@@ -5747,6 +6047,7 @@ static void eng_encode_and_commit(id<MTLTexture> present_dst)
          }
          s_eng_rec_count  = 0;
          s_eng_stage_used = 0;
@@ -3314,7 +3538,7 @@ index fda600ed..851c5039 100644
          s_eng_stage_peak -= s_eng_stage_peak >> 8;   /* forget a heavy frame over ~3 s */
          eng_collect_retired_objects();
      }
-@@ -6156,12 +6418,15 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -6156,12 +6457,15 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
@@ -3330,7 +3554,16 @@ index fda600ed..851c5039 100644
      .bind_ps_constants    = eng_bind_ps_constants,
      .bind_textures        = eng_bind_textures,
      .bind_vertex_textures = eng_bind_vertex_textures,
-@@ -6446,11 +6711,27 @@ int rsx_metal_backend_pump_messages(void)
+@@ -6170,6 +6474,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+     .set_stencil_ref      = eng_set_stencil_ref,
+     .set_depth_bias       = eng_set_depth_bias,
+     .draw                 = eng_draw,
++    .draw_reserve         = eng_draw_reserve,
++    .draw_reserved        = eng_draw_reserved,
+     .clear_color          = eng_clear_color,
+     .clear_depth_stencil  = eng_clear_depth_stencil,
+     .clear_color_rect     = eng_clear_color_rect,
+@@ -6446,11 +6752,27 @@ int rsx_metal_backend_pump_messages(void)
  #if !TARGET_OS_IPHONE
      if ([NSThread isMainThread])
          return pump_messages_impl();
@@ -5031,6 +5264,683 @@ index ae9ce6ac..0ceb010a 100644
  
  /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
   * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
+diff --git a/runtime/spu/spu_coherency.c.orig b/runtime/spu/spu_coherency.c.orig
+new file mode 100644
+index 00000000..0ceb010a
+--- /dev/null
++++ b/runtime/spu/spu_coherency.c.orig
+@@ -0,0 +1,671 @@
++/*
++ * ps3recomp - PPU <-> SPU lock-line coherence
++ *
++ * See spu_coherency.h for what this is for. The state here is deliberately
++ * plain: a bit per 128-byte line, a small table of the SPU contexts that have
++ * ever reserved one, and the lock-line spinlock. Everything that WRITES it runs
++ * with the lock-line lock held (the SPU's GETLLAR, the PPU's coherent store),
++ * so the read-modify-write on a shared bitmap byte is serialized. Only
++ * spu_coh_is_reserved reads without the lock, which is the entire point: it is
++ * on every PPU store. The one other unlocked path is a GETLLAR that re-reserves
++ * a marked line (spu_coh_reserve_fast); its ordering argument is there.
++ */
++
++#include <stdlib.h>
++#include "spu_coherency.h"
++#include "spu_coh_bitmap.h"
++
++#include <stdint.h>
++#include <stdio.h>
++#include "ps3emu/log_first.h"
++#include "../platform/win32_compat.h"   /* mac port: GetTickCount64 comes from the compat shim */
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* ===========================================================================
++ * The lock-line lock
++ *
++ * Moved here from spu_channels.c, where it was a file-static and so could
++ * serialize SPU against SPU but not SPU against PPU -- which left the PPU free
++ * to write a line in the middle of a PUTLLC's compare-and-commit. Same
++ * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
++ * POSIX spins briefly and then parks on a mutex (see below).
++ * ===========================================================================*/
++#if defined(_MSC_VER)
++#include <intrin.h>
++#include <windows.h>   /* SwitchToThread */
++static volatile long g_lockline = 0;
++/* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
++ * pause, and yield after a long wait. The bare exchange loop let GH3's four
++ * idle job-policy pollers saturate the line and delay every other SPU atomic
++ * -- FMOD's mixer task among them, 25-40 ms at a time. */
++volatile long long g_lockline_wait_ticks, g_lockline_acquires, g_lockline_contended;   /* SPU_JOB_STATS */
++/* SPU_LOCK_SITES=<file>: acquisitions by caller (racy counts), written with the SPU_JOB_STATS line
++ * in rip_sample.py's format ("<exe offset hex> <count>") so it can be symbolised offline. */
++#include <intrin.h>
++#pragma intrinsic(_ReturnAddress)
++struct lockline_site { void* ra; long long n; };
++static struct lockline_site s_ll_sites[4096];
++static int s_ll_sites_on = -1;
++void spu_lockline_sites_dump(void)
++{
++    const char* path = getenv("SPU_LOCK_SITES");
++    if (!path) return;
++    FILE* f = fopen(path, "w");
++    if (!f) return;
++    const uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
++    fprintf(f, "# tid 0 \"lockline sites\" cpu 0 base 0x%llx\n", (unsigned long long)base);
++    for (int i = 0; i < 4096; i++)
++        if (s_ll_sites[i].ra && s_ll_sites[i].n)
++            fprintf(f, "%llx %lld\n", (unsigned long long)((uintptr_t)s_ll_sites[i].ra - base), s_ll_sites[i].n);
++    fclose(f);
++}
++/* SPU_JOB_STATS, read on the first acquisition. The wait time and the contended count are read
++ * only by that report (spu_workload.c), so the slow path takes QPC and does its two locked adds
++ * only when it is on (fix 77). */
++static int s_ll_stats = -1;
++/* Contended acquisition, out of line so the uncontended path stays flag tests and one exchange
++ * (fix 77). Spin, yield and retry are unchanged. */
++static __declspec(noinline) void spu_lockline_lock_slow(void)
++{
++    unsigned spins = 0;
++    LARGE_INTEGER a; a.QuadPart = 0;
++    if (s_ll_stats) QueryPerformanceCounter(&a);
++    do {
++        do {
++            _mm_pause();
++            if (++spins >= 4096) { spins = 0; SwitchToThread(); }
++        } while (g_lockline);
++    } while (_InterlockedExchange(&g_lockline, 1));
++    if (s_ll_stats) {
++        LARGE_INTEGER b; QueryPerformanceCounter(&b);
++        _InterlockedExchangeAdd64(&g_lockline_wait_ticks, b.QuadPart - a.QuadPart);
++        _InterlockedIncrement64(&g_lockline_contended);
++    }
++}
++void spu_lockline_lock(void)
++{
++    /* Statistics only, and only under SPU_JOB_STATS: a global counter written on
++     * every acquisition is one more line every core keeps stealing (2.5 M/s in
++     * Boletarian Palace; NOTES fix 36). */
++    { if (s_ll_stats < 0) s_ll_stats = getenv("SPU_JOB_STATS") ? 1 : 0;
++      if (s_ll_stats) g_lockline_acquires++; }
++    if (s_ll_sites_on) {
++        if (s_ll_sites_on < 0) s_ll_sites_on = getenv("SPU_LOCK_SITES") ? 1 : 0;
++        if (s_ll_sites_on) {
++            void* ra = _ReturnAddress();
++            struct lockline_site* s = &s_ll_sites[((uintptr_t)ra >> 2) & 4095];
++            s->ra = ra; s->n++;
++        }
++    }
++    if (!_InterlockedExchange(&g_lockline, 1)) return;
++    spu_lockline_lock_slow();
++}
++void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
++#elif defined(_WIN32)
++/* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
++#include <stdatomic.h>
++static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
++void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
++void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
++#else
++#include <pthread.h>
++#include <time.h>
++/* Every SPU reservation and every PPU coherent store takes this one lock, so
++ * it is acquired very often and held very briefly (a line copy and a short
++ * list walk). But its owner is an ordinary host thread: with more guest
++ * threads than cores it can be preempted while holding the lock, and a bare
++ * test-and-set loop then keeps every waiter spinning on a full core -- the
++ * cores the owner needs to run again -- for the rest of its time slice.
++ *
++ * So: retry for up to 20 us, with exponentially spaced attempts so the
++ * waiters do not keep pulling the lock's cache line away from its owner, and
++ * then park on the mutex. A running owner releases well inside the spin; a
++ * preempted one no longer costs the waiters their cores. The mutex keeps the
++ * same non-recursive exclusion and acquire/release publication. */
++static pthread_mutex_t g_lockline = PTHREAD_MUTEX_INITIALIZER;
++static inline uint64_t spu_lockline_now_ns(void)
++{
++#if defined(__APPLE__)
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
++#endif
++}
++static inline void spu_lockline_relax(void)
++{
++#if defined(__aarch64__)
++    __asm__ __volatile__("yield");
++#elif defined(__x86_64__) || defined(__i386__)
++    __builtin_ia32_pause();
++#endif
++}
++void spu_lockline_lock(void)
++{
++    if (!pthread_mutex_trylock(&g_lockline)) return;
++    const uint64_t give_up = spu_lockline_now_ns() + 20000u;
++    for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
++        for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
++        if (!pthread_mutex_trylock(&g_lockline)) return;
++        if (spu_lockline_now_ns() >= give_up) break;
++    }
++    if (pthread_mutex_lock(&g_lockline)) abort();
++}
++void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
++#endif
++
++/* ===========================================================================
++ * The reserved-line bitmap
++ *
++ * One bit per 128-byte line over the whole 32-bit guest address space: 4 MiB of
++ * zero-initialized BSS, of which only the pages around addresses an SPU has
++ * actually reserved are ever touched. The reference implementation scopes its
++ * bitmap to the one window a single title's SPURS structures live in; this
++ * runtime hands out guest memory from several disjoint regions (the ELF image,
++ * the sys_memory window at 0x40000000, the raw-SPU local-store windows), and a
++ * line outside a hardcoded window would be silently non-coherent, which is the
++ * failure this whole file exists to remove.
++ * ===========================================================================*/
++#define SPU_COH_LINES       (1u << (32 - SPU_COH_LINE_SHIFT))   /* 2^25 lines */
++#define SPU_COH_BITMAP_SZ   (SPU_COH_LINES / 8)                 /* 4 MiB */
++
++unsigned char g_spu_coh_bitmap[SPU_COH_BITMAP_SZ];   /* spu_coh_bitmap.h: the lifted store paths read it directly */
++#define s_coh_bitmap g_spu_coh_bitmap
++
++/* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
++ * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
++ * that runs no SPU code, and keeps every existing test that stores through
++ * vm_write* paying one compare against a hot global. Written under the lock;
++ * read unlocked, where a stale NULL costs at most one missed event on the very
++ * first reservation of the run. */
++
++/* Every live virtual context may retain a reservation between scheduling
++ * quanta; physical SPU count is not a bound on this set. All access is under
++ * the lock-line lock. Nodes are removed before their context's lifetime ends. */
++typedef struct spu_coh_entry {
++    spu_context* ctx;
++    struct spu_coh_entry* next;
++    int slot;                  /* 1 + held-line slot, 0 = none (fix 67) */
++} spu_coh_entry;
++static spu_coh_entry* s_coh_ctxs;
++
++/* Held-line table (Demon's Souls NOTES fix 67). HighGraphics stores ~2 M times a second into lines
++ * SPU kernels have reserved, and each store walked every listed context (~9), reading resv_valid /
++ * resv_ea from cache lines their SPU threads write all the time -- a cross-core miss each -- to find
++ * a holder 6% of the time. Each listed context now also publishes the line it may hold in one small
++ * table: line|1, or 0. A store reads that table (after its seq_cst fence) and walks only on a match.
++ *  - Publishing: the locked GETLLAR path writes the slot under the lock-line lock (every notifier
++ *    holds it); the lock-free path (spu_coh_reserve_fast) writes it before its seq_cst fence, the
++ *    same store-buffering argument as resv_valid below: a writer that reads 0 fenced first, so the
++ *    holder's copy already has the write.
++ *  - Clearing: only by the owning thread, after it dropped its own reservation (spu_coh_release),
++ *    or under the lock when the context leaves the list. Notifiers never clear a slot (they could
++ *    erase a fresh publication); a stale slot only costs a walk.
++ *  - A listed context without a slot (more than SPU_COH_SLOTS) makes every store walk.
++ * SPU_COH_HELD=0 = always walk, as before. */
++#define SPU_COH_SLOTS 64
++static volatile uint32_t s_coh_held[SPU_COH_SLOTS] __attribute__((aligned(64)));
++static unsigned char s_coh_slot_used[SPU_COH_SLOTS];       /* under the lock */
++static spu_context* s_coh_slot_ctx[SPU_COH_SLOTS];         /* under the lock: the slot's context */
++static volatile int s_coh_nslot;                           /* high-water, under the lock */
++static volatile int s_coh_unslotted;                       /* listed contexts with no slot */
++static int s_coh_held_on = -1, s_coh_ppu_break = -1;
++static unsigned long long s_coh_walks, s_coh_skips;        /* SPU_COH_STATS */
++
++static void spu_coh_cfg(void)
++{
++    if (s_coh_held_on < 0) { const char* e = getenv("SPU_COH_HELD"); s_coh_held_on = !(e && *e == '0'); }
++    if (s_coh_ppu_break < 0) s_coh_ppu_break = getenv("SPU_COH_PPU_BREAK") ? 1 : 0;
++}
++
++/* Could any listed context hold `line`? Called after the writer's fence. */
++static int spu_coh_line_maybe_held(uint32_t line)
++{
++    spu_coh_cfg();
++    if (!s_coh_held_on || __atomic_load_n(&s_coh_unslotted, __ATOMIC_RELAXED)) return 1;
++    const uint32_t want = line | 1u;
++    const int n = __atomic_load_n(&s_coh_nslot, __ATOMIC_RELAXED);
++    for (int i = 0; i < n; i++)
++        if (__atomic_load_n(&s_coh_held[i], __ATOMIC_RELAXED) == want) return 1;
++    return 0;
++}
++
++/* The contexts to visit for a write to `line` (lock held, after the writer's fence): with every
++ * listed context slotted, only those whose slot shows the line -- a context holding the line has
++ * published it (see above) -- instead of the whole list. Returns -1 when the whole list must be
++ * walked (table off, or unslotted contexts), else the count written to out[]. */
++static int spu_coh_holders(uint32_t line, spu_context** out)
++{
++    spu_coh_cfg();
++    if (!s_coh_held_on || __atomic_load_n(&s_coh_unslotted, __ATOMIC_RELAXED)) return -1;
++    const uint32_t want = line | 1u;
++    const int n = __atomic_load_n(&s_coh_nslot, __ATOMIC_RELAXED);
++    int k = 0;
++    for (int i = 0; i < n; i++)
++        if (__atomic_load_n(&s_coh_held[i], __ATOMIC_RELAXED) == want && s_coh_slot_ctx[i])
++            out[k++] = s_coh_slot_ctx[i];
++    return k;
++}
++
++static void spu_coh_publish(spu_context* ctx, uint32_t ea)
++{
++    const int s = ctx->coh_slot;
++    if (!s) return;
++    const uint32_t v = (ea & ~127u) | 1u;
++    if (__atomic_load_n(&s_coh_held[s - 1], __ATOMIC_RELAXED) != v)   /* keep the line shared when unchanged */
++        __atomic_store_n(&s_coh_held[s - 1], v, __ATOMIC_RELAXED);
++}
++
++void spu_coh_release(spu_context* ctx)
++{
++    if (!ctx) return;
++    const int s = ctx->coh_slot;
++    if (s && __atomic_load_n(&s_coh_held[s - 1], __ATOMIC_RELAXED))
++        __atomic_store_n(&s_coh_held[s - 1], 0, __ATOMIC_RELAXED);
++}
++
++/* Under the lock: give a newly listed context a slot (or count it as unslotted). */
++static void spu_coh_slot_take(spu_coh_entry* entry, spu_context* ctx)
++{
++    entry->slot = 0;
++    for (int i = 0; i < SPU_COH_SLOTS; i++) {
++        if (s_coh_slot_used[i]) continue;
++        s_coh_slot_used[i] = 1;
++        s_coh_slot_ctx[i] = ctx;
++        __atomic_store_n(&s_coh_held[i], 0, __ATOMIC_RELAXED);
++        entry->slot = i + 1;
++        if (i + 1 > s_coh_nslot) __atomic_store_n(&s_coh_nslot, i + 1, __ATOMIC_RELAXED);
++        break;
++    }
++    if (!entry->slot) __atomic_add_fetch(&s_coh_unslotted, 1, __ATOMIC_RELAXED);
++    ctx->coh_slot = entry->slot;
++}
++
++/* Under the lock: the entry leaves the list (its context may already be gone -- no ctx access). */
++static void spu_coh_slot_drop(spu_coh_entry* entry)
++{
++    if (entry->slot) {
++        __atomic_store_n(&s_coh_held[entry->slot - 1], 0, __ATOMIC_RELAXED);
++        s_coh_slot_used[entry->slot - 1] = 0;
++        s_coh_slot_ctx[entry->slot - 1] = NULL;
++    } else {
++        __atomic_sub_fetch(&s_coh_unslotted, 1, __ATOMIC_RELAXED);
++    }
++}
++static spu_coh_watch* s_coh_watches;
++/* fix 90: one bit per watched line hash, on a cache line of its own. Every
++ * coherent store calls spu_coh_wake_watches, and walking the list there meant
++ * a dependent load into each waiting task's stack (6 nodes at Latria 4-2, 1.7M
++ * stores/s from HighGraphics alone), and the list head shares a cache line
++ * with the lock-contention counters. A clear bit means no watch has the line.
++ * Written by add/remove, read by the notifiers: all under the lock-line lock. */
++static struct { uint64_t bits; char pad[56]; } __attribute__((aligned(64))) s_coh_watch_mask;
++static inline uint64_t spu_coh_watch_bit(uint32_t line) { return 1ull << ((line >> 7) & 63); }
++
++
++unsigned long g_spu_lr_raise = 0;
++
++void spu_coh_reserve(spu_context* ctx, uint32_t ea)
++{
++    /* Read before writing. The kernel reserves the same few lines over and
++     * over, and a store of the same value still takes the cache line away
++     * from every other core: each PPU store then missed on the pointer and on
++     * the bitmap byte. */
++    uint32_t line = ea >> SPU_COH_LINE_SHIFT;
++    const unsigned char bit = (unsigned char)(1u << (line & 7));
++    if (!(s_coh_bitmap[line >> 3] & bit))
++        s_coh_bitmap[line >> 3] |= bit;
++    if (!g_spu_coh_bits)
++        g_spu_coh_bits = s_coh_bitmap;
++
++    if (!ctx) return;
++    for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next)
++        if (entry->ctx == ctx) {
++            /* The node is the slot's owner of record: a context re-initialised while listed
++             * (spu_context_init memsets it -- a raw SPU's stop/restart) lost its copy of it. */
++            ctx->coh_slot = entry->slot;
++            if (entry->slot) s_coh_slot_ctx[entry->slot - 1] = ctx;
++            __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
++            spu_coh_publish(ctx, ea);
++            return;
++        }
++    spu_coh_entry* entry = (spu_coh_entry*)malloc(sizeof(*entry));
++    if (!entry) {
++        fprintf(stderr, "[spu-coh] cannot register reservation holder %p\n", (void*)ctx);
++        fflush(stderr);
++        abort(); /* A missed holder loses invalidation events, including ABA. */
++    }
++    entry->ctx = ctx;
++    entry->next = s_coh_ctxs;
++    spu_coh_slot_take(entry, ctx);
++    s_coh_ctxs = entry;
++    __atomic_store_n(&ctx->coh_listed, 1, __ATOMIC_RELAXED);
++    spu_coh_publish(ctx, ea);
++}
++
++void spu_coh_watch_add(spu_coh_watch* watch, uint32_t ea,
++                       void (*wake)(void*), void* opaque)
++{
++    /* Arming the existing bitmap makes PPU stores/CAS and MFC writes use
++     * the same serialized commit/notify path as SPU reservations. */
++    spu_coh_reserve(NULL, ea);
++    watch->line = ea & ~127u;
++    watch->wake = wake;
++    watch->opaque = opaque;
++    watch->next = s_coh_watches;
++    s_coh_watches = watch;
++    s_coh_watch_mask.bits |= spu_coh_watch_bit(watch->line);   /* fix 90 */
++}
++
++void spu_coh_watch_remove(spu_coh_watch* watch)
++{
++    for (spu_coh_watch** link = &s_coh_watches; *link; link = &(*link)->next) {
++        if (*link != watch) continue;
++        *link = watch->next;
++        watch->next = NULL;
++        { uint64_t m = 0;   /* fix 90: rebuild from the watches left */
++          for (spu_coh_watch* w = s_coh_watches; w; w = w->next) m |= spu_coh_watch_bit(w->line);
++          s_coh_watch_mask.bits = m; }
++        return;
++    }
++}
++
++static void spu_coh_wake_watches(uint32_t line)
++{
++    if (!(s_coh_watch_mask.bits & spu_coh_watch_bit(line))) return;   /* fix 90 */
++    for (spu_coh_watch* w = s_coh_watches; w; w = w->next)
++        if (w->line == line) w->wake(w->opaque);
++}
++
++/* Drop a context from the reserving set.
++ *
++ * There was no way to do this, and the contexts that most need it are
++ * TRANSIENT: spu_run_lifted_job_abi runs each job on a STACK-LOCAL
++ * spu_context, which registered itself here on its first reservation and then
++ * returned. The entry outlived the object, so spu_coh_notify_write walked a
++ * dangling pointer -- reading resv_valid, writing event_status and calling
++ * spu_ch_wake on reclaimed stack. Undefined behaviour, and observable: Guitar
++ * Hero III showed THREE live-looking contexts for one dispatch, stealing each
++ * other`s reservations, with every PUTLLC failing "no reservation". */
++void spu_coh_unregister(spu_context* ctx)
++{
++    if (!ctx) return;
++    /* Under the lock-line lock, which every walker of s_coh_ctxs holds: a
++     * notifier that loaded this pointer just before removal would
++     * otherwise go on dereferencing it after the job returned and its stack
++     * (or its whole async thread) was gone. GH3 at -O2 crashed that way in
++     * spu_coh_notify_write, reading a freed thread stack. */
++    spu_lockline_lock();
++    for (spu_coh_entry** link = &s_coh_ctxs; *link; link = &(*link)->next) {
++        if ((*link)->ctx != ctx) continue;
++        spu_coh_entry* entry = *link;
++        *link = entry->next;
++        spu_coh_slot_drop(entry);
++        free(entry);
++        break;
++    }
++    ctx->coh_slot = 0;
++    __atomic_store_n(&ctx->coh_listed, 0, __ATOMIC_RELAXED);
++    spu_lockline_unlock();
++}
++
++/* Drop every registered context that lies in [lo, hi) -- a host thread's
++ * stack, called as that thread exits. A stack-local context still registered
++ * then has leaked past its unregister; the next walker would read an unmapped
++ * stack (GH3 at the end of a Havok task: spu_coh_notify_write faulting).
++ * ponytail: safety net that also names the leak; find the path that skips
++ * spu_coh_unregister if it keeps firing. */
++void spu_coh_forget_range(uintptr_t lo, uintptr_t hi)
++{
++    spu_lockline_lock();
++    for (spu_coh_entry** link = &s_coh_ctxs; *link;) {
++        spu_coh_entry* entry = *link;
++        uintptr_t c = (uintptr_t)entry->ctx;
++        if (c >= lo && c < hi) {
++            static int _n = 0;
++            if (PS3_LOG_FIRST(_n, 16))
++                fprintf(stderr, "[spu-coh] leaked ctx %p (img=%d) dropped at thread exit\n",
++                        (void*)c, entry->ctx->image_id);
++            *link = entry->next;
++            spu_coh_slot_drop(entry);
++            free(entry);
++        } else {
++            link = &entry->next;
++        }
++    }
++    spu_lockline_unlock();
++}
++
++int spu_coh_is_reserved(uint32_t addr)
++{
++    return spu_coh_line_reserved(addr);
++}
++
++/* A DMA PUT is issued BY an SPU, and hardware does not take that SPU's own
++ * reservation away for its own MFC write -- the MFC is part of the same SPE.
++ * Our notify had no way to say "everyone but me", so an SPU that reserved a
++ * line and then DMA'd a buffer overlapping it killed its own reservation and
++ * its next PUTLLC could never succeed. Guitar Hero III's job policy module
++ * livelocks exactly there: 16 million atomic ops on one line, every PUTLLC
++ * failing for "no reservation", 600k of them self-inflicted.
++ *
++ * The PUTLLC path already guards this case by dropping its own reservation
++ * before notifying; this gives the DMA path the same ability. */
++/* ppu_loader.cpp, when linked. The loader is compiled per game, so the host,
++ * the fixtures and any build without it have no PPU reservations to break.
++ * POSIX: a weak no-op definition the loader's overrides (a weak undefined
++ * reference is not enough: ld64 only lets those stay unresolved for dylib
++ * symbols). link.exe/lld-link: the linker's own default (see ppu_gcm_pump in
++ * ppu_loader.cpp). */
++/* fix 88: lines a PPU thread has reserved (ppu_context.h, PPU_RESV_FILTER_WORDS). */
++uint64_t g_ppu_resv_filter[1024];
++
++#if defined(_MSC_VER)
++void ppu_resv_break_line(uint32_t ea);
++void ppu_resv_break_line_absent(uint32_t ea) { (void)ea; }
++#pragma comment(linker, "/alternatename:ppu_resv_break_line=ppu_resv_break_line_absent")
++#else
++__attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++#endif
++
++/* ===========================================================================
++ * GETLLAR without the lock-line lock
++ *
++ * Every SPURS policy module polls its workload lines with GETLLAR, so taking
++ * the one global lock for each poll serialized every SPU on a 128-byte copy.
++ * A poll is almost always a context that already holds a node in s_coh_ctxs
++ * re-reading a line that is already marked, and for that case the lock buys
++ * nothing the reservation itself does not:
++ *
++ *   reader (spu_coh_reserve_fast + caller)    writer (any notifier caller)
++ *     resv_valid = 0, resv_ea = ea,             store the new line data
++ *     resv_valid = 1                            spu_coh_writer_fence()
++ *     seq_cst fence                             load resv_valid / resv_ea
++ *     copy the line                             if they cover the line:
++ *                                                 LR, resv_valid = 0
++ *
++ * This is the store-buffering (Dekker) shape: with a seq_cst fence between the
++ * store and the load on both sides, the two fences are ordered, so at least
++ * one side sees the other. Either the reader's copy already holds the write
++ * (an ordinary GETLLAR after the store), or the writer sees the reservation
++ * and ends it -- the reader may then hold a stale or torn copy, but its
++ * PUTLLC fails and it has SPU_EVENT_LR, exactly as for a write landing just
++ * after a locked GETLLAR. A writer that loads stale resv_valid/resv_ea is one
++ * whose fence came first, so the copy already holds its data; at worst it
++ * ends the new reservation spuriously. What the reader gives up is a copy
++ * atomic against a writer's multi-store critical section, but such a copy is
++ * always followed by that writer's notify, so the reservation is ended.
++ *
++ * Two preconditions keep every writer of the line on that right-hand side:
++ *  - the line is already marked. Marks are never cleared, so every store path
++ *    that checks spu_coh_is_reserved takes the notifier for this line.
++ *  - ctx is already in s_coh_ctxs (coh_listed). The node was linked under the
++ *    lock by an earlier GETLLAR of this same thread, so any writer whose
++ *    critical section could overlap this read walks past it.
++ * Anything else takes the lock and spu_coh_reserve as before.
++ *
++ * Writers still hold the lock-line lock, so they stay serialized with each
++ * other and with PUTLLC's compare-and-commit; only the reader stopped
++ * waiting. resv_valid and resv_ea are accessed atomically on both sides of
++ * the race; everything else about a reservation is still only touched by the
++ * owning thread or under the lock.
++ * ===========================================================================*/
++static inline void spu_coh_writer_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
++
++static inline int spu_coh_holds(const spu_context* c, uint32_t line)
++{
++    return __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED) &&
++           (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
++}
++
++int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
++{
++    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
++        !spu_coh_is_reserved(ea))
++        return 0;
++    /* Retire any older reservation before retargeting it. The fence is what
++     * the argument above rests on. */
++    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
++    __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
++    spu_coh_publish(ctx, ea);   /* fix 67: before the fence, like resv_valid */
++    __atomic_thread_fence(__ATOMIC_SEQ_CST);
++    return 1;
++}
++
++void spu_coh_notify_write_except(uint32_t ea, const void* self)
++{
++    uint32_t line = ea & ~127u;
++    ppu_resv_break_line(ea);
++    spu_coh_writer_fence();
++    spu_coh_wake_watches(line);
++    spu_context* hs[SPU_COH_SLOTS];
++    const int nh = spu_coh_holders(line, hs);   /* fix 67 */
++    if (nh == 0) return;
++    spu_coh_entry* entry = s_coh_ctxs; int hi = 0;
++    for (;;) {
++        spu_context* c;
++        if (nh > 0) { if (hi >= nh) break; c = hs[hi++]; }
++        else { if (!entry) break; c = entry->ctx; entry = entry->next; }
++        if (!c || (const void*)c == self) continue;
++        if (spu_coh_holds(c, line)) {
++            /* fix 145: resv_valid = 0 before the locked OR, so it is visible before spu_ch_wake reads lr_waiting */
++            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
++            SPU_EVENT_SET(c, SPU_EVENT_LR);
++            g_spu_lr_raise++;
++            spu_ch_wake(c);
++        }
++    }
++}
++
++/* SPU_COH_STATS=1: every 5 s, the lines written under the lock-line lock
++ * most often (every store to an SPU-reserved line comes through here),
++ * how many contexts the walk below visits, and how many held the line.
++ * Out of line so the notifier keeps a small frame (fix 77); the caller
++ * holds the lock-line lock, so plain counters are safe. */
++static int s_coh_stats = -1;
++/* fix 111: would a commit to `line` have anyone to tell? A listed context whose slot shows the line
++ * (or any context, while some are unslotted or SPU_COH_HELD=0), or a WAIT_SIGNAL watch on it. Read
++ * without the lock: the light PUTLLC in spu_channels.c asks after its compare, and a holder that
++ * publishes later took its copy later, so it is ordered after that commit anyway. */
++int spu_coh_line_needs_notify(uint32_t line)
++{
++    line &= ~127u;
++    if (s_coh_stats < 0) s_coh_stats = getenv("SPU_COH_STATS") ? 1 : 0;
++    return s_coh_stats || spu_coh_line_maybe_held(line) ||   /* SPU_COH_STATS counts every commit */
++           (__atomic_load_n(&s_coh_watch_mask.bits, __ATOMIC_RELAXED) & spu_coh_watch_bit(line)) != 0;
++}
++
++/* fix 111: end the PPU reservations on `ea`'s line, as a commit's notify does (for spu_channels.c,
++ * which then needs no declaration of the weak ppu_resv_break_line of its own). */
++void spu_coh_break_ppu_line(uint32_t ea) { ppu_resv_break_line(ea); }
++static SPU_NOINLINE_COLD void spu_coh_stats_note(uint32_t line)
++{
++    static uint32_t key[1024]; static uint64_t cnt[1024], calls, walked, held, t0;
++    uint32_t h = (line >> 7) * 2654435761u >> 22;
++    for (int p = 0; p < 1024; p++, h = (h + 1) & 1023)
++        if (key[h] == line || !cnt[h]) { key[h] = line; cnt[h]++; break; }
++    calls++;
++    for (spu_coh_entry* e = s_coh_ctxs; e; e = e->next) {
++        walked++; if (e->ctx && spu_coh_holds(e->ctx, line)) held++; }
++    const uint64_t now = GetTickCount64();
++    if (!t0) t0 = now;
++    if (now - t0 >= 5000) {
++        const double s = (now - t0) / 1000.0;
++        fprintf(stderr, "[coh] %.0f notified stores/s, %.1f contexts walked each, %.2f held; "
++                "held-table: %llu walks, %llu skipped (fix 67)\n",
++                calls / s, calls ? (double)walked / calls : 0.0, calls ? (double)held / calls : 0.0,
++                s_coh_walks, s_coh_skips);
++        s_coh_walks = s_coh_skips = 0;
++        for (int t = 0; t < 8; t++) {
++            int b = -1;
++            for (int i = 0; i < 1024; i++) if (cnt[i] && (b < 0 || cnt[i] > cnt[b])) b = i;
++            if (b < 0) break;
++            fprintf(stderr, "[coh]   line 0x%08X %.0f/s\n", key[b], cnt[b] / s);
++            cnt[b] = 0;
++        }
++        memset(cnt, 0, sizeof cnt); memset(key, 0, sizeof key);
++        calls = walked = held = 0; t0 = now;
++    }
++}
++
++/* from_ppu: a plain PPU store (spu_coh_notify_write_ppu). A parameter rather than a global set
++ * around the call, so the notifier touches no shared flag (fix 77). */
++static inline __attribute__((always_inline)) void spu_coh_notify_write_impl(uint32_t ea, int from_ppu)
++{
++    uint32_t line = ea & ~127u;
++    if (s_coh_stats < 0) s_coh_stats = getenv("SPU_COH_STATS") ? 1 : 0;
++    if (s_coh_stats) spu_coh_stats_note(line);
++    if (!from_ppu || s_coh_ppu_break) ppu_resv_break_line(ea);   /* fix 67: not for PPU plain stores */
++    spu_coh_writer_fence();
++    spu_coh_wake_watches(line);
++    spu_context* hs[SPU_COH_SLOTS];
++    const int nh = spu_coh_holders(line, hs);   /* fix 67 */
++    if (nh == 0) { if (s_coh_stats) s_coh_skips++; return; }   /* fix 77: read only by the stats line */
++    if (s_coh_stats) s_coh_walks++;
++    spu_coh_entry* entry = s_coh_ctxs; int hi = 0;
++    for (;;) {
++        spu_context* c;
++        if (nh > 0) { if (hi >= nh) break; c = hs[hi++]; }
++        else { if (!entry) break; c = entry->ctx; entry = entry->next; }
++        if (!c) continue;
++        if (spu_coh_holds(c, line)) {
++            /* fix 145: resv_valid = 0 before the locked OR, so it is visible before spu_ch_wake reads lr_waiting */
++            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
++            SPU_EVENT_SET(c, SPU_EVENT_LR);
++            /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
++             * always fails for "no reservation" is useless without knowing who
++             * took it away -- a peer SPU, or the PPU committing to the line. */
++            { static int s_w = -1;
++              if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
++              if (s_w) { static unsigned long long n;
++                  if ((++n % 200000) == 1)
++                      fprintf(stderr, "[resv-lost] %llu: line 0x%08X taken from img=%d ctx=%p\n",
++                              n, line, c->image_id, (void*)c); } }
++            g_spu_lr_raise++;
++            /* The event_status store has to be visible before the wake. The
++             * waiter re-polls its predicate on a timeout as well, so a
++             * straggling store costs latency and not the wakeup itself. */
++            spu_ch_wake(c);
++        }
++    }
++}
++
++void spu_coh_notify_write(uint32_t ea)
++{
++    spu_coh_notify_write_impl(ea, 0);
++}
++
++void spu_coh_notify_write_ppu(uint32_t ea)
++{
++    spu_coh_cfg();
++    spu_coh_notify_write_impl(ea, 1);
++}
++
++#ifdef __cplusplus
++}
++#endif
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
 index d2bc7bbf..d42821ec 100644
 --- a/runtime/spu/spu_context.h
