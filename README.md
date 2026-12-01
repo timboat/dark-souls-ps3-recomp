@@ -10,7 +10,8 @@
 to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). Windows and Linux builds
 are planned for later releases (the tree already builds for Windows), and an Android build after that.
 
-**Game version:** the disc release, v1.00, only. Support for the game's updates is planned. No DLC (Artorias of
+**Game version:** the US disc release (BLUS-30782), v1.00, only. Support for the game's updates, and for the
+other regions' disc releases, is planned. No DLC (Artorias of
 the Abyss) works yet.
 
 Status: pre-release. Every area tested runs, from the Undead Asylum to the Kiln of the First Flame, at 60 fps on an
