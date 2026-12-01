@@ -613,5 +613,8 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
 - Not the console's behaviour, so it is opt-in and off by default. ds_frame_dt feeds the main per-frame updates, but
   other code still loads fixed 1/30 or 1/60 steps (see "100 fps deep dive"). Physics, animation, input windows and
   menus above 60 are unchecked: nobody has played it yet.
-- First runs (40 s, game frames, 1x): Burg 67.1 / 66.1 uncapped vs 58.0 / 58.8 capped; Izalith 64.2 / 63.3 vs 60.0.
-  The Mac's battery ran low during this batch, so these are provisional; the Kiln run (8.7) was throttled outright.
+- Measured (2026-12-01, on AC power, 40 s, game frames, 1x, alternated, 2 rounds), uncapped vs capped:
+  Burg 63.2 / 69.0 vs 60.0 / 58.8; Izalith 64.4 / 65.3 vs 60.0 / 60.0; Kiln 57.6 / 59.0 vs 59.8 / 59.7. So +5-6 fps
+  where the serial HighGraphics-walker chain has slack (Burg, Izalith) and about -1 in Kiln, which is bound by walker
+  and Edge throughput: without the vsync wait more threads compete for the cores. As the deep dive's model said.
+  (An earlier batch on 2026-11-29 ran on a low battery and is not used.)
