@@ -7,8 +7,8 @@
 
 **macOS only, for now.** This release is a native build for Apple silicon Macs (Metal). On Windows and Linux,
 [RPCS3](https://rpcs3.net) already runs Dark Souls well, so this port is for the Mac, where it does not: RPCS3 has
-to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). The tree also builds for
-Windows, but that build is not part of this release.
+to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). Windows and Linux builds
+are planned for later releases (the tree already builds for Windows), and an Android build after that.
 
 **Game version:** the disc release, v1.00, only. Support for the game's updates is planned. No DLC (Artorias of
 the Abyss) works yet.
