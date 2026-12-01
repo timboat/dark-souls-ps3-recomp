@@ -11,11 +11,11 @@ BEGIN
   BEGIN
     BLOCK "040904B0"
     BEGIN
-      VALUE "FileDescription", "Unhollowed launcher (Dark Souls native port)"
+      VALUE "FileDescription", "Unhollowed launcher (Dark Souls PS3 Recomp)"
       VALUE "FileVersion", "1.0"
       VALUE "InternalName", "UnhollowedLauncher"
       VALUE "OriginalFilename", "UnhollowedLauncher.exe"
-      VALUE "ProductName", "Unhollowed - Dark Souls native port"
+      VALUE "ProductName", "Unhollowed - Dark Souls PS3 Recomp"
       VALUE "ProductVersion", "1.0"
     END
   END

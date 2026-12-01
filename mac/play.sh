@@ -47,7 +47,7 @@ case "$RES_SCALE" in 1|1.0|1.25|1.5|2|2.0|3|3.0|4|4.0) ;; *) die "DSR_RES_SCALE=
 export LD_RES_SCALE="$RES_SCALE"
 
 LOGS=${DSR_LOG_DIR:-$D/logs}
-export PS3_TITLE="Unhollowed - Dark Souls native port"
+export PS3_TITLE="Unhollowed - Dark Souls PS3 Recomp"
 export PS3_HDD0_ROOT="${PS3_HDD0_ROOT:-$D/hdd0}" PS3_HDD1_ROOT="${PS3_HDD1_ROOT:-$D/hdd1}"
 # The game copies disc files into its HDD1 cache and trusts them next time: a killed run can leave them
 # truncated. Start each run without it (Demon's Souls does the same).

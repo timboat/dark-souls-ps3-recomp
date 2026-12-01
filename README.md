@@ -1,14 +1,17 @@
-# Unhollowed
-### Dark Souls native port
+# Unhollowed: Dark Souls PS3 Recomp
+### Dark Souls for macOS, natively, by static recompilation
 
-**Unhollowed** is a static recompilation of the PS3 disc release of **Dark Souls** (BLUS-30782, v1.00) to native code with
-[ps3recomp](https://github.com/sp00nznet/ps3recomp), sharing the runtime work done for
-[demons-souls-recomp](https://github.com/timboat/demons-souls-recomp). Targets: **macOS (Apple Silicon, Metal)**,
-Windows and Linux / Steam Deck from one tree.
+**Unhollowed** (Dark Souls PS3 Recomp) is a static recompilation of the PS3 disc release of **Dark Souls**
+(BLUS-30782, v1.00) to native arm64 code with [ps3recomp](https://github.com/sp00nznet/ps3recomp), sharing the runtime
+work done for [demons-souls-recomp](https://github.com/timboat/demons-souls-recomp).
 
-Status: pre-release. macOS (Apple silicon) runs every area tested, from the Undead Asylum to the Kiln of the First
-Flame, at 60 fps on an M2 Pro (docs/MACOS.md). Windows plays too (docs/WINDOWS.md): new game with a name box,
-character creation, the opening movie, the Undead Asylum at 60 fps with clean audio, saves and CONTINUE.
+**macOS only, for now.** This release is a native build for Apple silicon Macs (Metal). On Windows and Linux,
+[RPCS3](https://rpcs3.net) already runs Dark Souls well, so this port is for the Mac, where it does not: RPCS3 has
+to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). The tree also builds for
+Windows, but that build is not part of this release.
+
+Status: pre-release. Every area tested runs, from the Undead Asylum to the Kiln of the First Flame, at 60 fps on an
+M2 Pro (docs/MACOS.md).
 
 ## Why a native port? Frame rates against RPCS3
 
@@ -34,28 +37,6 @@ runs; here they were turned into native arm64 code ahead of time (the SPU geomet
 the work run as NEON code), and the GPU commands go straight to Metal. How it got there: docs/NOTES.md
 ("Blighttown to 60", "Against RPCS3").
 
-## Playing on Windows
-
-Build with `build.bat` (docs/WINDOWS.md), then run **`UnhollowedLauncher.exe`** (resolution 1x-4x, 60 or 30 fps,
-fullscreen; it remembers them in `launcher.ini`) or `PLAY.bat` directly. Saves go to `saves\` in this folder; a
-crash leaves `logs\last_run_err.txt` and `logs\crash_<pid>.dmp`.
-
-Controls: an XInput controller, or keyboard + mouse:
-
-| Action | Key | Action | Key |
-|---|---|---|---|
-| Move | W A S D | Camera | mouse (click the window to capture, F1 releases) or I J K L |
-| Attack (R1) | left click | Block (L1) | right click |
-| Strong attack (R2) | Shift | Parry (L2) | Ctrl |
-| Roll / dash / back | Space | Interact / confirm | E |
-| Two-hand | F | Use item | R |
-| Lock on (R3) | Tab or middle click | L3 | C |
-| Switch items / spells | arrow keys | START / SELECT | Enter / Backspace |
-| Fullscreen | Alt+Enter or F11 | | |
-
-Settings go in the environment before `PLAY.bat` (`DSR_60FPS=0` for the original 30 fps, `DSR_NAME`,
-`DSR_GPU_WARM=0`, `DSR_MOVIES=0`); the top of `PLAY.bat` lists them.
-
 ## Install on a Mac (Apple silicon): one click
 
 1. Download this repository (Code > Download ZIP) and unzip it where you want the game to live (not in
@@ -71,6 +52,21 @@ Settings go in the environment before `PLAY.bat` (`DSR_60FPS=0` for the original
 Everything else (the PS3 firmware's audio codecs, the decryption keys, the toolkit) comes from your disc or is
 downloaded during the install. The terminal way is the same thing: `DSR_ISO=<your .iso> mac/install.sh`, then
 `mac/play.sh`. Details: [mac/installer/README.md](mac/installer/README.md) and [docs/MACOS.md](docs/MACOS.md).
+
+## Controls
+
+Any controller macOS sees (Xbox, DualShock 4, DualSense, wired or Bluetooth) works; the buttons map to their PS3
+namesakes. Keyboard and mouse work alongside it, and the launcher's **Controls...** window rebinds every key:
+
+| Action | Key | Action | Key |
+|---|---|---|---|
+| Move | W A S D | Camera | mouse (click the window to capture it, Cmd or Esc releases it) or I J K L |
+| Attack (R1) | left click | Block (L1) | right click |
+| Strong attack (R2) | Shift | Parry (L2) | Control |
+| Roll / dash / back | Space | Interact / confirm | E |
+| Two-hand | F | Use item | R |
+| Lock on (R3) | Tab or middle click | Switch items / spells | arrow keys or the wheel |
+| START / SELECT | Return / Backspace | Fullscreen | Cmd+F |
 
 ## Bring your own disc
 

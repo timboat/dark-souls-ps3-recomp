@@ -32,7 +32,7 @@ You only do this once.
 - The script's output is shown as a progress bar from its `==> <step>` lines (and ninja's `[n/m]` lines while it compiles), with the full log under "Show details". The log is also saved to `~/Library/Logs/Unhollowed/install.log`, with the previous run's log kept beside it as `install_prev.log`. If the install fails, the window shows the error in plain words with Copy log, Show log and Try again. Stopping the install, or quitting the app while it runs, loses nothing: the next run continues where this one stopped.
 - **Where it installs:**
   - the checkout the app sits in, or the one next to it. A checkout is a folder with all of `mac/setup.sh`, `mac/play.sh`, `mac/install.sh`, `tools/iso_extract.py` and `tools/install_firmware.py`. Other ports with only `mac/setup.sh` and `mac/play.sh` are not taken for it.
-  - otherwise, a clone of `https://github.com/timboat/unhollowed` (branch `main`) in `~/Library/Application Support/Unhollowed/src`.
+  - otherwise, a clone of `https://github.com/timboat/dark-souls-ps3-recomp` (branch `main`) in `~/Library/Application Support/Unhollowed/src`.
 
   On that clone, Reinstall / Update runs `git pull --ff-only` first.
 - **Your files are never deleted.** The app replaces its own clone folder only when an earlier clone did not finish, meaning the folder holds none of `game/`, `hdd0/`, `port/` or `gamedata/`. That replacement is a rename followed by a delete in the background. If that folder is missing some of its files but holds your game files or saves, the install stops and says what to do. A folder named with `UNHOLLOWED_ROOT` is never cloned into or deleted.

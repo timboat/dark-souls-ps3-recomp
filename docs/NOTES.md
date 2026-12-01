@@ -1,4 +1,4 @@
-# Unhollowed (Dark Souls native port) — notes
+# Unhollowed (Dark Souls PS3 Recomp) — notes
 
 ## Build recipe (Windows dev box; git-bash)
 

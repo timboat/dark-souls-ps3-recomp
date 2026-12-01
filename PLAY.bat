@@ -1,5 +1,5 @@
 @echo off
-rem Unhollowed - Dark Souls native port (BLUS-30782 via ps3recomp): play on Windows.
+rem Unhollowed - Dark Souls PS3 Recomp (BLUS-30782 via ps3recomp): play on Windows.
 rem Build it first with build.bat (see docs/WINDOWS.md).
 rem
 rem Controls: a controller (XInput: Xbox pads, or a PlayStation pad through Steam / DS4Windows), or
@@ -53,7 +53,7 @@ for /l %%i in (1,1,10) do (
 )
 :not_running
 
-set "PS3_TITLE=Unhollowed - Dark Souls native port"
+set "PS3_TITLE=Unhollowed - Dark Souls PS3 Recomp"
 set "PS3_HDD0_ROOT=%D%\hdd0"
 set "PS3_HDD1_ROOT=%D%\hdd1"
 set "PS3_GAMEDATA_ROOT=%D%\saves"

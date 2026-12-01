@@ -45,7 +45,7 @@ prerequisites (asking first), runs the steps below and then offers PLAY. See mac
 ## Build
 
 ```sh
-git clone https://github.com/timboat/unhollowed.git && cd unhollowed
+git clone https://github.com/timboat/dark-souls-ps3-recomp.git && cd dark-souls-ps3-recomp
 chmod +x mac/*.sh
 DSR_ISO="/path/to/Dark Souls (USA) (En,Fr,Es).iso" mac/install.sh   # = mac/setup.sh with a disk check, .zip support, a lock
 ```

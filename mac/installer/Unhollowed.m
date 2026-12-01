@@ -47,7 +47,7 @@
 #include <sys/sysctl.h>
 #include <unistd.h>
 
-static NSString* const kDefaultRepo = @"https://github.com/timboat/unhollowed.git";
+static NSString* const kDefaultRepo = @"https://github.com/timboat/dark-souls-ps3-recomp.git";
 static NSString* const kHomebrewInstall =
     @"/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\"";
 static const double kGB = 1024.0 * 1024.0 * 1024.0;
@@ -1064,7 +1064,7 @@ static const CGFloat W = 600, M = 20;
         iv.frame = NSMakeRect(M - 6, y - 6, 64, 64);
         [v addSubview:iv];
         [self label:@"Unhollowed" at:NSMakeRect(M + 66, y, 400, 30) size:24 weight:NSFontWeightBold color:nil in:v];
-        [self label:@"Dark Souls (PS3, BLUS-30782), running natively on your Mac" at:NSMakeRect(M + 67, y + 31, 460, 18) size:12
+        [self label:@"Dark Souls PS3 Recomp (BLUS-30782), running natively on your Mac" at:NSMakeRect(M + 67, y + 31, 460, 18) size:12
              weight:NSFontWeightRegular color:NSColor.secondaryLabelColor in:v];
         y += 70;
     }
