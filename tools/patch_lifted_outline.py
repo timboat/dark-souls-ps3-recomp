@@ -35,6 +35,18 @@ LOOPS = [
 ]
 
 REG = re.compile(r"\br(\d+)\b")
+# Hand-written kernels (tools/native/*.inc) for outlined loops: (function, head) -> (file, kernel, register layout).
+# The layout must be the outlined loop's own register list, in order (the kernel indexes its t[] array by it).
+HAND = {
+    ("000084B8", "00008520"): ("edge_hand_8520.inc", "edge_hand_8520",
+                               [2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+                                29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 53, 66, 67, 80, 81, 82,
+                                83, 84, 85, 87, 97, 98]),
+}
+HAND_PRE = ("#include <stdlib.h>\n"
+            "static int g_edge_hand = 1;   /* DSR_EDGE_HAND=0: the outlined lifted loops instead (A/B) */\n"
+            "__attribute__((constructor)) static void edge_hand_init(void) {\n"
+            "    const char* e = getenv(\"DSR_EDGE_HAND\"); if (e && e[0] == '0') g_edge_hand = 0; }\n")
 
 
 def func_span(text, fn):
@@ -83,8 +95,12 @@ def outline(text, fn, pre, head):
     regs = sorted({int(x) for s in stmts + pre_stmts + [cond] for x in REG.findall(s)})
     written = sorted({int(x) for s in stmts + pre_stmts for x in re.findall(r"^r(\d+) = ", s)})
     idx = {r: i for i, r in enumerate(regs)}
+    hand = HAND.get((fn, head))
+    if hand and regs != hand[2]:
+        raise SystemExit(f"outline: {name}'s registers {regs} are not {hand[0]}'s layout -- different lift?")
     # registers in and out by value through a temporary array: the lifted function's locals stay promotable
     fn_text = (f"static void __attribute__((noinline)) {name}(spu_context* ctx, uint8_t* const rg_ls, u128* t) {{ {MARK}\n"
+               + (f"        if (g_edge_hand) {{ {hand[1]}(ctx, rg_ls, t); return; }}   /* tools/native/{hand[0]} */\n" if hand else "") +
                f"        u128 {', '.join(f'r{r} = t[{idx[r]}]' for r in regs)};\n"
                f"        int looped = 0;\n"
                f"        for (;;) {{\n"
@@ -110,6 +126,11 @@ def main() -> int:
     for fn, pre, head in LOOPS:
         text, did = outline(text, fn, pre, head)
         n += did
+    if n and HAND and "static int g_edge_hand" not in text:
+        here = Path(__file__).resolve().parent / "native"
+        incs = "".join(f"/* tools/native/{f} */\n" + (here / f).read_text() for f, _, _ in HAND.values())
+        first = text.find("static void __attribute__((noinline")
+        text = text[:first] + HAND_PRE + incs + text[first:]
     if n:
         p.write_text(text)
     print(f"patch_lifted_outline: {n} loop(s) outlined ({len(LOOPS)} listed)")

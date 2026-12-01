@@ -675,3 +675,12 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   alive for the roll-back cost more than the per-op checks (the loop grew from 209 to 266 instructions, 45 of them
   stack accesses). Only 0x8520 and 0x8760 (in 86A8) of the six outlined loops run on this data; 0x8520 averages
   ~170 iterations a call.
+- Landed: the first hand-written Edge kernel, tools/native/edge_hand_8520.inc (skinning loop 0x851C / 0x8520 in
+  0x84B8), called from its outlined loop by tools/patch_lifted_outline.py (which checks the loop's register layout
+  against the kernel's and refuses a different lift); DSR_EDGE_HAND=0 runs the outlined lifted loop instead.
+  Exact by construction (every value is the same spu_* helper on the same inputs, checked float forms included);
+  what changes is how the loop is held: address registers as plain integers beside their vectors (spu_ai moves
+  every lane alike), lean iterations carrying only what the next one and the stores need, and the last iteration
+  (known up front from the counter) run whole so every register leaves as the lifted loop leaves it. Replay
+  400 / 400 exact; ABBA on the same binary, 6 pairs: 17.25 -> 17.01 ms for all 400 jobs (-1.4% of Edge, every pair
+  agreeing). The loop iteration went from 209 instructions (21 stack accesses) to 184 (12).
