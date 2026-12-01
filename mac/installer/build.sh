@@ -38,7 +38,7 @@ cat > "$c/Info.plist" <<EOF
     <key>LSArchitecturePriority</key><array><string>arm64</string></array>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSPrincipalClass</key><string>NSApplication</string>
-    <key>NSHumanReadableCopyright</key><string>Unhollowed: Dark Souls PS3 Recomp, a native port of Dark Souls by static recompilation. Bring your own disc.</string>
+    <key>NSHumanReadableCopyright</key><string>Unhollowed: a native port of Dark Souls by static recompilation. Bring your own disc.</string>
 </dict>
 </plist>
 EOF

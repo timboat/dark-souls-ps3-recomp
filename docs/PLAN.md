@@ -1,4 +1,4 @@
-# Unhollowed (Dark Souls PS3 Recomp) — scoping (2026-11-22)
+# Unhollowed (Dark Souls native port) — scoping (2026-11-22)
 
 | | |
 |---|---|

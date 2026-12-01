@@ -1,4 +1,4 @@
-// UnhollowedLauncher.exe -- the settings window for Unhollowed (Dark Souls PS3 Recomp) on Windows.
+// UnhollowedLauncher.exe -- the settings window for Unhollowed (Dark Souls native port) on Windows.
 //
 // The same look as the Demon's Souls port's launcher (dark, parchment text, gold rules, its own title bar),
 // with what this port has today: the internal resolution (LD_RES_SCALE), the frame rate (DSR_60FPS: 60 or the
@@ -362,7 +362,7 @@ static void paint_window(HDC dc, const RECT& rc) {
     SelectObject(dc, g_font_serif);
     SetTextColor(dc, GOLD);
     RECT st{S(28), S(50), rc.right - S(20), S(72)};
-    DrawTextW(dc, L"Dark Souls PS3 Recomp", -1, &st, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, L"Dark Souls native port", -1, &st, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_NOPREFIX);
     fill(dc, RECT{0, S(HEADER_H), rc.right, S(HEADER_H) + 1}, RULE);
     for (const Section& sec : g_sections) {
         SelectObject(dc, g_font_serif);

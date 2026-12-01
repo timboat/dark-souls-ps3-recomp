@@ -9,7 +9,7 @@ EXE="$ROOT/port/build/DarkSoulsRecomp.exe"
 [ -f "$EXE" ] || { echo "not built: $EXE"; exit 2; }
 mkdir -p "$ROOT/logs" "$ROOT/hdd0" "$ROOT/hdd1" "$ROOT/port/spu_miss"
 W() { cygpath -w "$1"; }
-export PS3_TITLE="Unhollowed - Dark Souls PS3 Recomp (dev)"
+export PS3_TITLE="Unhollowed - Dark Souls native port (dev)"
 export PS3_HDD0_ROOT="$(W "$ROOT/hdd0")"
 export PS3_HDD1_ROOT="$(W "$ROOT/hdd1")"
 export RSX_LIVE_DRAW=1
