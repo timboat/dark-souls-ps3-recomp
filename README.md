@@ -74,3 +74,8 @@ namesakes. Keyboard and mouse work alongside it, and the launcher's **Controls..
 This repository contains **no game data, keys, EBOOT, lifted code or assets**, and never will. Everything is
 produced locally from your own dump of the disc (Redump ISO, track CRC32 `928348b2`) and its disc key.
 See [docs/NOTES.md](docs/NOTES.md) for the build recipe and [docs/PLAN.md](docs/PLAN.md) for the scoping.
+
+## License
+
+MIT ([LICENSE](LICENSE)) for this repository's own files. ps3recomp is MIT-licensed by its authors. Dark Souls
+belongs to FromSoftware and Bandai Namco; none of its files are here, and you need your own copy of the game.
