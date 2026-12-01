@@ -6,6 +6,12 @@ Whatcookie's RPCS3 "Unlock FPS" patch for BLUS30782 v1.00, done in the lifted C 
               -> with DSR_60FPS: li r4,2; stb r4,0x70C(r31); stb r4,0x70D(r31)
   0x001423E8  lfs f31,-0x7F54(r30)  (the fixed 1/30 s step)
               -> with DSR_60FPS: f31 = the measured frame time, capped at 0.05 s
+  0x00C35EC8  the display object's vsync interval setter (r4 = mode; mode 5 = the engine's own no-vsync mode:
+              interval 0 at +0x14, so the present at func_00C35E88 never waits for the vblank semaphore, and
+              cellGcmSetFlipMode(3))
+              -> with DSR_UNCAPPED=1 (and DSR_60FPS): r4 = 5 whatever the game asks for. NOT the console's
+              behaviour: the frame rate is no longer capped at 60, and game code with fixed 1/30 or 1/60
+              steps (outside the patched one) runs faster above 60. A test mode (docs/NOTES.md).
 Without DSR_60FPS the original instructions run. Idempotent.
 
     python tools/patch_lifted_fps.py port/recompiled
@@ -25,6 +31,25 @@ DT = ("        { uint32_t tmp = vm_read32(ctx->gpr[30] + -0x7F54); float ftmp; m
       "ctx->fpr[31] = ftmp; }\n        ctx->fpr[1] = ctx->fpr[31];\n")
 DT_NEW = ("        if (ds_fps_unlock()) ctx->fpr[31] = ds_frame_dt(); else " + MARK + "\n" + DT)
 DECL = 'extern "C" int ds_fps_unlock(void);\nextern "C" double ds_frame_dt(void);\n'
+VSYNC_HEAD = "void func_00C35EC8(ppu_context* ctx) {\n    PPU_MM_SNAP\n"
+VSYNC_NEW = (VSYNC_HEAD + "        if (ds_uncapped()) ctx->gpr[4] = 5; " + MARK + "\n")
+VSYNC_DECL = 'extern "C" int ds_uncapped(void);\n'
+
+
+def patch_vsync(files) -> int:
+    for f in files:
+        text = f.read_text()
+        if VSYNC_NEW in text:
+            return 1
+        i = text.find(VSYNC_HEAD)
+        if i < 0:
+            continue
+        text = text[:i] + VSYNC_NEW + text[i + len(VSYNC_HEAD):]
+        first = re.search(r"^void ", text, re.M)
+        text = text[:first.start()] + VSYNC_DECL + text[first.start():]
+        f.write_text(text)
+        return 1
+    return 0
 
 
 def patch(path: Path, old: str, new: str, lr_hint: str) -> int:
@@ -60,6 +85,10 @@ def main() -> int:
     alltext = "".join(f.read_text() for f in files)
     have_st = "ds_fps_unlock()) { " + MARK in alltext
     have_dt = "ds_frame_dt(); else " + MARK in alltext
+    n_vs = patch_vsync(files)
+    if not n_vs:
+        print("patch_lifted_fps: vsync interval setter func_00C35EC8 not found -- different lift?", file=sys.stderr)
+        return 1
     if have_st and have_dt:
         print("patch_lifted_fps: already applied")
         return 0
@@ -68,7 +97,7 @@ def main() -> int:
     if not n_st or not n_dt:
         print(f"patch_lifted_fps: sites not found (stores {n_st}, step {n_dt}) -- different lift?", file=sys.stderr)
         return 1
-    print(f"patch_lifted_fps: {n_st} pacing store site(s), {n_dt} step site(s) -> DSR_60FPS")
+    print(f"patch_lifted_fps: {n_st} pacing store site(s), {n_dt} step site(s) -> DSR_60FPS, vsync setter -> DSR_UNCAPPED")
     return 0
 
 

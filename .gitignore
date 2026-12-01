@@ -59,3 +59,4 @@ __pycache__/
 /scratch/
 /UnhollowedLauncher.exe
 /launcher.ini
+.DS_Store

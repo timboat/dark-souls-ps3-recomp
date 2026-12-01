@@ -431,10 +431,10 @@ index 7cce2682..9d371813 100644
  }
  #endif
 diff --git a/libs/spurs/cellSpursJq.c b/libs/spurs/cellSpursJq.c
-index ffb6e54e..b9c21516 100644
+index ffb6e54e..cf836ed4 100644
 --- a/libs/spurs/cellSpursJq.c
 +++ b/libs/spurs/cellSpursJq.c
-@@ -271,3 +271,676 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
+@@ -271,3 +271,687 @@ s32 cellSpursJobQueueSemaphoreTryAcquire(CellSpursJobQueue* jq)
      (void)jq;
      return CELL_OK;
  }
@@ -1032,6 +1032,17 @@ index ffb6e54e..b9c21516 100644
 +    static int on = -1;
 +    if (on < 0) { const char* e = getenv("DSR_60FPS"); on = (e && *e && *e != '0') ? 1 : 0;
 +                  if (on) fprintf(stderr, "[dsr] frame rate unlocked (DSR_60FPS): measured frame step\n"); }
++    return on;
++}
++/* DSR_UNCAPPED=1 (with DSR_60FPS): tools/patch_lifted_fps.py makes the display object's vsync interval setter
++ * (func_00C35EC8) take the engine's own no-vsync mode 5, so HighGraphics no longer waits for a vblank per frame
++ * and the frame rate is bound only by the work. A behaviour change, not the console's: see docs/NOTES.md. */
++int ds_uncapped(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("DSR_UNCAPPED"); on = (ds_fps_unlock() && e && *e && *e != '0') ? 1 : 0;
++                  if (on) fprintf(stderr, "[dsr] frame rate uncapped (DSR_UNCAPPED): vsync interval 0\n"); }
++    if (on) { static int told; if (!told) { told = 1; fprintf(stderr, "[dsr] vsync interval setter: forced to mode 5\n"); } }
 +    return on;
 +}
 +double ds_frame_dt(void)

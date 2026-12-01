@@ -6,9 +6,9 @@
 [demons-souls-recomp](https://github.com/timboat/demons-souls-recomp). Targets: **macOS (Apple Silicon, Metal)**,
 Windows and Linux / Steam Deck from one tree.
 
-Status: private while the macOS, Linux and Windows versions are finished. macOS plays into the Undead Asylum
-(docs/MACOS.md). Windows plays too (docs/WINDOWS.md): new game with a name box, character creation, the
-opening movie, the Undead Asylum at 60 fps with clean audio, saves and CONTINUE.
+Status: pre-release. macOS (Apple silicon) runs every area tested, from the Undead Asylum to the Kiln of the First
+Flame, at 60 fps on an M2 Pro (docs/MACOS.md). Windows plays too (docs/WINDOWS.md): new game with a name box,
+character creation, the opening movie, the Undead Asylum at 60 fps with clean audio, saves and CONTINUE.
 
 ## Why a native port? Frame rates against RPCS3
 
@@ -27,7 +27,8 @@ wiki's "Relaxed" hangs RPCS3 on a Mac). Both run at the game's 1280x720 with a 6
 | Firelink Shrine | **60.0** | 50.5 | 34.8 |
 | Kiln of the First Flame | **57.5** | 36.8 | 28.1 |
 
-Up to 1.6x RPCS3's best on the heaviest views, and it can render above the console's resolution (1.5x to 3x)
+The table is from 2026-11-24; later rounds hold the Burg, Izalith and Kiln views at the 60 fps cap (40 s
+averages 59.9 / 60.0 / 60.0, docs/NOTES.md "Fifth round" onward). Up to 1.6x RPCS3's best on the heaviest views, and it can render above the console's resolution (1.5x to 3x)
 with the game's own post-processing intact. An emulator translates the PS3's PPU and six SPUs while the game
 runs; here they were turned into native arm64 code ahead of time (the SPU geometry jobs that are the bulk of
 the work run as NEON code), and the GPU commands go straight to Metal. How it got there: docs/NOTES.md

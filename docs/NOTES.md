@@ -601,3 +601,17 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   bctrl; a lock-free no-op PUTLLC with exchange-claiming notifiers; dispatcher dispq-wait (HighGraphics stores 2-3x
   dearer); parallel walker decode (the machine is throughput-bound); native 0xB60 normalise with only the exact
   float helpers (10-18% slower); PS3_VBLANK_HZ=120 again (tick quantisation, no gain).
+
+## Uncapped test mode (2026-11-29): DSR_UNCAPPED=1
+
+- tools/patch_lifted_fps.py adds a third site: the entry of func_00C35EC8, the C35 display object's vsync interval
+  setter (r4 = mode), gets `if (ds_uncapped()) r4 = 5`. Mode 5 is the engine's own no-vsync mode: interval 0 at +0x14,
+  so the present (func_00C35E88) never waits on the vblank semaphore, plus cellGcmSetFlipMode(3), which the runtime
+  completes at once as it does mode 2. ds_uncapped() (cellSpursJq.c) is on with DSR_UNCAPPED=1 and DSR_60FPS. The log
+  shows "[dsr] vsync interval setter: forced to mode 5" and SetFlipMode(mode=3). mac/play.sh then sets
+  HOST_WINDOW_PACE_KS empty, so the window shows frames as they come instead of holding 55-65 fps ones to 2 refreshes.
+- Not the console's behaviour, so it is opt-in and off by default. ds_frame_dt feeds the main per-frame updates, but
+  other code still loads fixed 1/30 or 1/60 steps (see "100 fps deep dive"). Physics, animation, input windows and
+  menus above 60 are unchecked: nobody has played it yet.
+- First runs (40 s, game frames, 1x): Burg 67.1 / 66.1 uncapped vs 58.0 / 58.8 capped; Izalith 64.2 / 63.3 vs 60.0.
+  The Mac's battery ran low during this batch, so these are provisional; the Kiln run (8.7) was throttled outright.

@@ -24,6 +24,8 @@
 #                       SPU_INTERP_COUNT=1, AUDIO_RATE=1 (silent-block %, underruns, every 5 s)
 #   DSR_60FPS=0|1       frame rate: 1 (default) = 60 fps (the frame-rate unlock, 6 Edge workers; holds 60 through
 #                       the Undead Asylum on an M2 Pro), 0 = the game's own 30 fps cap (2 workers, lighter on the CPU)
+#   DSR_UNCAPPED=1      test mode: no 60 fps cap (the engine's own no-vsync mode). Not the console's behaviour:
+#                       game code with fixed 1/30 or 1/60 steps may run fast above 60 (docs/NOTES.md)
 #   DSR_SECONDS=<n>     stop the game after n seconds (test runs)
 #   DSR_LOG_DIR=<dir>   where last_run_out.txt / last_run_err.txt go (default logs/)
 #   anything else the runtime reads (PAD_SCRIPT, PS3_AUDIO_STEREO, SPU_LSOVL, ...) passes straight through
@@ -61,6 +63,9 @@ export GCM_NO_TITLE_RECYCLE=1 PS3_NP_STRICT_OFFLINE=1 SPU_INTERP_UNLIFTED=1 SPUR
 # command-buffer hole the GPU reaches before its job is done is waited for instead of skipped. 60 fps needs more of them.
 export DSR_60FPS="${DSR_60FPS:-1}"   # 60 fps by default; DSR_60FPS=0 = the game's own 30 fps cap
 if [ "$DSR_60FPS" != 0 ]; then EDGE_DEFAULT=6; else EDGE_DEFAULT=2; fi
+# DSR_UNCAPPED=1 (test mode, needs DSR_60FPS): no vsync cap -- the game's own no-vsync display mode -- and the
+# window shows frames as they come (no hold to 2 refreshes)
+if [ "${DSR_UNCAPPED:-0}" != 0 ] && [ "$DSR_60FPS" != 0 ]; then export HOST_WINDOW_PACE_KS="${HOST_WINDOW_PACE_KS-}"; fi
 export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-$EDGE_DEFAULT}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP_JOIN_WAIT_MS:-0}"
 # SPU single-precision math with the host FPU in the SPU's own mode (round toward zero, flush to zero): one native

@@ -1,16 +1,16 @@
 # Unhollowed on macOS (Apple silicon)
 
-Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status:
-**playable into the Undead Asylum** on an M2 Pro (character creation, opening movie, first area, HUD,
-movement and menus). 30 fps (the game's cap) in the Asylum; audio is continuous once the FMOD plugins are lifted
-and dev_flash is in place (below); the first boot to the title takes
-~40 s and the first area load a few minutes. Character name: `DSR_NAME=<name>` (default "Chosen"; the
+Native arm64 build drawn by ps3recomp's Metal backend, built on the Mac from your own disc. Status: every area
+tested runs, from the Undead Asylum to the Kiln of the First Flame, on an M2 Pro (character creation, movies, HUD,
+menus, saves). The first boot to the title takes ~40 s. Character name: `DSR_NAME=<name>` (default "Chosen"; the
 on-screen keyboard is answered automatically).
 
-60 fps by default (the RPCS3 unlock patch, in the lifted code, with 6 Edge geometry threads): 60 in most areas on an M2 Pro (Asylum,
-Depths, Darkroot, Sen's, Anor Londo standing, the Catacombs, Archives...), 50-55 in the heaviest views (Blighttown, the
-Burg, Izalith, the Asylum courtyard); it keeps about 8 cores busy. `DSR_60FPS=0 mac/play.sh` runs the game's own 30 fps
-cap, lighter on the CPU. docs/NOTES.md has the details.
+60 fps by default (the RPCS3 unlock patch, in the lifted code, with 6 Edge geometry threads): it holds 60 on an M2 Pro
+in the areas measured, the heaviest views included (Blighttown, the Burg, Izalith, the Kiln); it keeps about 8 cores
+busy. `DSR_60FPS=0 mac/play.sh` runs the game's own 30 fps cap, lighter on the CPU. Above the console's resolution
+(`DSR_RES_SCALE=2`, 2560x1440) the heaviest views run 55-60. `DSR_UNCAPPED=1` is an experimental test mode without
+the 60 fps cap (the engine's own no-vsync mode): about 63-67 fps in the Burg and Izalith in first runs (to be re-measured), but game code with fixed
+30 / 60 fps steps may run fast above 60, and it has not been played yet. docs/NOTES.md has the details.
 
 Controllers: any pad SDL knows, wired or Bluetooth (pair it in System Settings first) -- Xbox, DualShock 4 and
 DualSense included, checked with an Xbox Series X pad. It works while the game window is in the background, can be
