@@ -4769,7 +4769,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..1969bda2 100644
+index b2cb61eb..cf7b8c42 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -4970,7 +4970,24 @@ index b2cb61eb..1969bda2 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -1139,6 +1248,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -987,6 +1096,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+     uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
+     uint8_t* ls  = &ctx->ls[lsa];
+     uint8_t* mem = vm_base + ea;
++    /* DSR_EDGE_CAP / DSR_EDGE_REPLAY (spu_edgecap.c) */
++    if (__builtin_expect(t_edgecap_mode != 0, 0) && spu_edgecap_atomic(ctx, cmd, ea, ls)) return 1;
+ 
+     if (spu_wrch_diag_on()) spu_atomic_diag_pre(ctx, cmd, ea);   /* fix 77 */
+ 
+@@ -1086,6 +1197,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+         if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
+         ctx->atomic_stat = 4;
+         spu_atom_trace(ctx, "GETLLAR", ea, (const uint8_t*)ls);
++        if (__builtin_expect(t_edgecap_mode == 1, 0)) spu_edgecap_llar(ctx, ea, ls);   /* the line as read */
+         ctx->dbg_getllar++;
+         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
+          * that nobody is releasing (a ticket lock, a counter barrier). Say so
+@@ -1139,6 +1251,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -4979,7 +4996,7 @@ index b2cb61eb..1969bda2 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1302,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1305,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -4988,7 +5005,7 @@ index b2cb61eb..1969bda2 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1600,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1603,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -5056,7 +5073,7 @@ index b2cb61eb..1969bda2 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1669,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1672,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -5105,7 +5122,50 @@ index b2cb61eb..1969bda2 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -2642,6 +2858,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -1978,7 +2197,21 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
+ /* ===========================================================================
+  * Channel read (returns value in the preferred word slot)
+  * ===========================================================================*/
++static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel);
++/* DSR_EDGE_CAP / DSR_EDGE_REPLAY (spu_edgecap.c): every channel read of a recorded job is recorded with its
++ * value, and a replayed job reads the recorded value. */
+ u128 spu_rdch(spu_context* ctx, uint32_t channel)
++{
++    if (__builtin_expect(t_edgecap_mode != 0, 0)) {
++        u128 v;
++        if (spu_edgecap_rdch(channel, &v, 0)) return v;
++        v = spu_rdch_impl(ctx, channel);
++        spu_edgecap_rdch_rec(channel, &v, 0);
++        return v;
++    }
++    return spu_rdch_impl(ctx, channel);
++}
++static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
+ {
+     spu_honour_stop_request(ctx);
+     { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
+@@ -2119,7 +2352,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+ /* ===========================================================================
+  * Channel count (rchcnt) -- how many entries can be read/written right now
+  * ===========================================================================*/
++static uint32_t spu_rchcnt_impl(spu_context* ctx, uint32_t channel);
+ uint32_t spu_rchcnt(spu_context* ctx, uint32_t channel)
++{
++    if (__builtin_expect(t_edgecap_mode != 0, 0)) {   /* DSR_EDGE_CAP / DSR_EDGE_REPLAY, as spu_rdch */
++        u128 v;
++        if (spu_edgecap_rdch(channel, &v, 1)) return v._u32[0];
++        memset(&v, 0, sizeof v);
++        v._u32[0] = spu_rchcnt_impl(ctx, channel);
++        spu_edgecap_rdch_rec(channel, &v, 1);
++        return v._u32[0];
++    }
++    return spu_rchcnt_impl(ctx, channel);
++}
++static uint32_t spu_rchcnt_impl(spu_context* ctx, uint32_t channel)
+ {
+     spu_honour_stop_request(ctx);
+     /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
+@@ -2642,6 +2888,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -5195,7 +5255,7 @@ index b2cb61eb..1969bda2 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3921,14 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3951,14 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -5210,7 +5270,7 @@ index b2cb61eb..1969bda2 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4032,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4062,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -5357,10 +5417,18 @@ index d2bc7bbf..d42821ec 100644
  /* ---------------------------------------------------------------------------
   * Preferred slot extraction
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 3b291330..28056059 100644
+index 3b291330..54a55307 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
-@@ -721,14 +721,33 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -19,6 +19,7 @@
+ #include "../../include/ps3emu/log_first.h"
+ #include "spu_coherency.h"
+ #include "spu_coh_bitmap.h"   /* g_spu_coh_bits, SPU_COH_SHARED */
++#include "spu_edgecap.h"      /* whole-job record / replay (DSR_EDGE_CAP, DSR_EDGE_REPLAY) */
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -721,16 +722,37 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                         || (((lsa ^ (uint32_t)ea) & 15) != 0)
                         || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
            if (malformed) {
@@ -5395,8 +5463,12 @@ index 3b291330..28056059 100644
 +      } }
      /* fix 77: SPU_DMACHK / SPU_GETHIST / SPU_PUTHIST / SPU_MFC_TRACE (mfc_xfer_diag_hist). */
      if (mfc_diag_on()) mfc_xfer_diag_hist(spu, lsa, ea, size, cmd);
++    /* DSR_EDGE_CAP / DSR_EDGE_REPLAY (spu_edgecap.c): record this transfer, or replay it from a recording */
++    if (__builtin_expect(t_edgecap_mode != 0, 0) && spu_edgecap_xfer(spu, lsa, ea, size, cmd)) return 0;
      /* Validate size */
-@@ -1706,6 +1725,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
+     if (size == 0 || size > MFC_MAX_DMA_SIZE)
+         return -1;
+@@ -1706,6 +1728,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
                    s_since = now;
                    if (s_log) spu_dma_repeat_log_start(spu);
                }
@@ -5407,6 +5479,14 @@ index 3b291330..28056059 100644
                if (now - s_since >= s_secs * 1000u) {
                    s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
                    extern void spu_halt(spu_context*);
+@@ -1913,6 +1939,7 @@ static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cm
+ {
+     if (cmd != MFC_GET_CMD && cmd != MFC_PUT_CMD) return 0;
+     if (mfc_diag_on() || spu->policy_mode) return 0;
++    if (__builtin_expect(t_edgecap_mode != 0, 0)) return 0;   /* recorded / replayed in mfc_do_transfer */
+     uint32_t lsa  = spu->mfc_lsa;
+     uint64_t ea   = ((uint64_t)spu->mfc_eah << 32) | spu->mfc_eal;
+     uint32_t size = spu->mfc_size;
 diff --git a/runtime/spu/spu_drain.c b/runtime/spu/spu_drain.c
 index 49bc2b94..e3823826 100644
 --- a/runtime/spu/spu_drain.c
@@ -5428,6 +5508,366 @@ index 49bc2b94..e3823826 100644
  }
  
  void spu_task_launch_check(spu_context* ctx, void* fn)
+diff --git a/runtime/spu/spu_edgecap.c b/runtime/spu/spu_edgecap.c
+new file mode 100644
+index 00000000..30df5ba1
+--- /dev/null
++++ b/runtime/spu/spu_edgecap.c
+@@ -0,0 +1,327 @@
++/* spu_edgecap.c -- record and replay whole SPURS jobs, for proving native rewrites of a job exact.
++ *
++ * DSR_EDGE_CAP=<dir>[:<every>[:<max>]]   record: every Nth job of image DSR_EDGE_CAP_IMAGE (default 100, Dark Souls'
++ *                                        Edge geometry job; every = 50, max = 300) to <dir>/job_<n>.ecap
++ * DSR_EDGE_CAP_AFTER=<s>                 record only from <s> seconds after the process started
++ * DSR_EDGE_REPLAY=<dir>                  replay: as soon as the image is registered at boot, run every <dir>/*.ecap
++ *                                        through its lifted entry and the real runtime on a thread of its own, then
++ *                                        exit (no game needed past boot). DSR_EDGE_REPLAY_REPS=<n> repeats each
++ *                                        job n times for timing (default 1).
++ *
++ * A capture holds the job's whole entry state (the 128 registers and the 256 KB local store, after staging) and,
++ * in program order, everything the job exchanged with the outside while it ran:
++ *   X  each DMA element (GET, PUT and every list element), with the bytes moved: for a GET the bytes main memory
++ *      held, for a PUT the bytes the job sent;
++ *   A  each atomic (GETLLAR with the line it read, PUTLLC / PUTLLUC with the line it sent);
++ *   R  each channel read (spu_rdch) with its value -- the decrementer, tag and atomic status, events;
++ *   C  each channel count (spu_rchcnt).
++ * Replay runs the job from the entry state with the runtime's own code, except that a GET or GETLLAR gets the
++ * recorded bytes, a PUT / PUTLLC / PUTLLUC is compared with the recorded bytes instead of touching memory, and a
++ * channel read returns the recorded value. A job is exact when its sequence of exchanges, and every byte it sent,
++ * matches the recording: that is everything about a job that the rest of the machine can see. Its local store
++ * at exit is not compared (the next job starts from a fresh one); a job that ends differently does show up, as a
++ * missing, extra or different exchange.
++ *
++ * The hooks are one thread-local test each (spu_dma.h mfc_do_transfer, spu_channels.c spu_mfc_atomic_line,
++ * spu_rdch, spu_rchcnt), taken only on the thread running a captured or replayed job. */
++#include "spu_context.h"
++#include "spu_edgecap.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdint.h>
++#include <time.h>
++#include <dirent.h>
++
++extern uint8_t* vm_base;
++
++SPU_THREAD_LOCAL int t_edgecap_mode;
++
++typedef struct { uint8_t kind; uint32_t a, lsa, ea, size; uint32_t off; } ec_rec;   /* off: into the data pool */
++
++static SPU_THREAD_LOCAL struct {
++    ec_rec* rec; uint32_t n, cap, pos;
++    uint8_t* data; size_t dlen, dcap;
++    uint32_t bad, first_bad;     /* replay: mismatches, the first one's record index */
++    char why[160];
++} t_ec;
++
++static void ec_push(uint8_t kind, uint32_t a, uint32_t lsa, uint32_t ea, const void* p, uint32_t size)
++{
++    if (t_ec.n == t_ec.cap) {
++        t_ec.cap = t_ec.cap ? t_ec.cap * 2 : 256;
++        t_ec.rec = (ec_rec*)realloc(t_ec.rec, t_ec.cap * sizeof(ec_rec));
++    }
++    if (t_ec.dlen + size > t_ec.dcap) {
++        while (t_ec.dlen + size > t_ec.dcap) t_ec.dcap = t_ec.dcap ? t_ec.dcap * 2 : 65536;
++        t_ec.data = (uint8_t*)realloc(t_ec.data, t_ec.dcap);
++    }
++    ec_rec* r = &t_ec.rec[t_ec.n++];
++    r->kind = kind; r->a = a; r->lsa = lsa; r->ea = ea; r->size = size; r->off = (uint32_t)t_ec.dlen;
++    if (size) memcpy(t_ec.data + t_ec.dlen, p, size);
++    t_ec.dlen += size;
++}
++
++static void ec_mismatch(const char* fmt, uint32_t a, uint32_t b)
++{
++    if (!t_ec.bad) { t_ec.first_bad = t_ec.pos; snprintf(t_ec.why, sizeof t_ec.why, fmt, a, b); }
++    t_ec.bad++;
++}
++
++/* The next recorded exchange, which must be of this kind and shape. NULL (and a mismatch) when it is not. */
++static const ec_rec* ec_take(uint8_t kind, uint32_t a, uint32_t lsa, uint32_t ea, uint32_t size)
++{
++    if (t_ec.pos >= t_ec.n) { ec_mismatch("an extra exchange (kind %c, %08X) past the recording", kind, a); return NULL; }
++    const ec_rec* r = &t_ec.rec[t_ec.pos];
++    if (r->kind != kind || r->a != a || r->lsa != lsa || r->ea != ea || r->size != size) {
++        ec_mismatch("exchange differs: recorded kind/cmd %08X, replayed %08X", ((uint32_t)r->kind << 24) | (r->a & 0xFFFFFF),
++                    ((uint32_t)kind << 24) | (a & 0xFFFFFF));
++        t_ec.pos++;
++        return NULL;
++    }
++    t_ec.pos++;
++    return r;
++}
++
++/* ---- hooks ---------------------------------------------------------------------------------------------- */
++
++static int is_put(uint32_t cmd) { return (cmd & 0x20) && !(cmd & 0x40); }
++
++int spu_edgecap_xfer(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd)
++{
++    lsa &= SPU_LS_MASK;
++    const uint32_t c = cmd & 0xFF;
++    if (lsa + size > SPU_LS_SIZE) return 0;          /* the runtime's own checks reject it, in both modes */
++    if (t_edgecap_mode == 1) {
++        ec_push('X', c, lsa, (uint32_t)ea, is_put(c) ? spu->ls + lsa : vm_base + (uint32_t)ea, size);
++        return 0;                                    /* and the real transfer runs */
++    }
++    const ec_rec* r = ec_take('X', c, lsa, (uint32_t)ea, size);
++    if (r) {
++        if (is_put(c)) {
++            if (memcmp(spu->ls + lsa, t_ec.data + r->off, size)) {
++                uint32_t i = 0; while (spu->ls[lsa + i] == t_ec.data[r->off + i]) i++;
++                ec_mismatch("PUT to %08X differs at byte %u", (uint32_t)ea, i);
++            }
++        } else {
++            memcpy(spu->ls + lsa, t_ec.data + r->off, size);
++        }
++    }
++    return 1;                                        /* replayed: no transfer */
++}
++
++int spu_edgecap_atomic(spu_context* ctx, uint32_t cmd, uint32_t ea, uint8_t* ls)
++{
++    if (t_edgecap_mode == 1) {
++        if (cmd != MFC_GETLLAR_CMD) ec_push('A', cmd, 0, ea, ls, 128);   /* GETLLAR: after the read (spu_edgecap_llar) */
++        return 0;
++    }
++    const ec_rec* r = ec_take('A', cmd, 0, ea, 128);
++    if (r) {
++        if (cmd == MFC_GETLLAR_CMD) { memcpy(ls, t_ec.data + r->off, 128); ctx->atomic_stat = 4; }
++        else {
++            if (memcmp(ls, t_ec.data + r->off, 128)) ec_mismatch("atomic store %08X to %08X differs", cmd, ea);
++            ctx->atomic_stat = cmd == MFC_PUTLLC_CMD ? 0 : 2;   /* the status the job reads back is the recorded one */
++        }
++    }
++    return 1;
++}
++
++void spu_edgecap_llar(spu_context* ctx, uint32_t ea, const uint8_t* ls)
++{
++    (void)ctx;
++    ec_push('A', MFC_GETLLAR_CMD, 0, ea, ls, 128);
++}
++
++int spu_edgecap_rdch(uint32_t ch, u128* v, int count)
++{
++    if (t_edgecap_mode == 1) return 0;
++    const ec_rec* r = ec_take(count ? 'C' : 'R', ch, 0, 0, 16);
++    if (r) memcpy(v, t_ec.data + r->off, 16); else memset(v, 0, 16);
++    return 1;
++}
++
++void spu_edgecap_rdch_rec(uint32_t ch, const u128* v, int count)
++{
++    ec_push(count ? 'C' : 'R', ch, 0, 0, v, 16);
++}
++
++/* ---- record ---------------------------------------------------------------------------------------------- */
++
++static struct { int on, image; unsigned every, max; double after_s, t0; char dir[512]; } s_cfg = { -1 };
++static volatile unsigned s_seen, s_written;
++static SPU_THREAD_LOCAL struct { u128 gpr[128]; uint32_t pc, job_ea; uint8_t* ls; } t_entry;
++
++static void cfg(void)
++{
++    if (s_cfg.on >= 0) return;
++    const char* e = getenv("DSR_EDGE_CAP");
++    const char* im = getenv("DSR_EDGE_CAP_IMAGE");
++    s_cfg.image = im ? atoi(im) : 100;
++    s_cfg.every = 50; s_cfg.max = 300;
++    if (e && *e) {
++        snprintf(s_cfg.dir, sizeof s_cfg.dir, "%s", e);
++        char* c = strchr(s_cfg.dir, ':');
++        if (c) { *c++ = 0; s_cfg.every = (unsigned)atoi(c); c = strchr(c, ':'); if (c) s_cfg.max = (unsigned)atoi(c + 1); }
++        if (!s_cfg.every) s_cfg.every = 1;
++    }
++    s_cfg.after_s = getenv("DSR_EDGE_CAP_AFTER") ? atof(getenv("DSR_EDGE_CAP_AFTER")) : 0;
++    s_cfg.on = e && *e;
++}
++static double now_ns(void);
++__attribute__((constructor)) static void edgecap_t0(void) { s_cfg.t0 = now_ns() / 1e9; }
++
++int spu_edgecap_begin(spu_context* c, int image_id, uint32_t job_ea)
++{
++    cfg();
++    if (!s_cfg.on || image_id != s_cfg.image) return 0;
++    if (s_cfg.after_s > 0) {
++        if (now_ns() / 1e9 - s_cfg.t0 < s_cfg.after_s) return 0;
++    }
++    const unsigned n = __atomic_fetch_add(&s_seen, 1, __ATOMIC_RELAXED);
++    if (n % s_cfg.every || __atomic_load_n(&s_written, __ATOMIC_RELAXED) >= s_cfg.max) return 0;
++    if (!t_entry.ls) t_entry.ls = (uint8_t*)malloc(SPU_LS_SIZE);
++    memcpy(t_entry.gpr, c->gpr, sizeof t_entry.gpr);
++    memcpy(t_entry.ls, c->ls, SPU_LS_SIZE);
++    t_entry.pc = (uint32_t)c->pc; t_entry.job_ea = job_ea;
++    t_ec.n = 0; t_ec.dlen = 0; t_ec.pos = 0; t_ec.bad = 0;
++    t_edgecap_mode = 1;
++    return 1;
++}
++
++static void put32(FILE* f, uint32_t v) { fwrite(&v, 4, 1, f); }
++
++void spu_edgecap_end(spu_context* c, int image_id)
++{
++    t_edgecap_mode = 0;
++    const unsigned k = __atomic_fetch_add(&s_written, 1, __ATOMIC_RELAXED);
++    if (k >= s_cfg.max) return;
++    char path[640];
++    snprintf(path, sizeof path, "%s/job_%05u.ecap", s_cfg.dir, k);
++    FILE* f = fopen(path, "wb");
++    if (!f) { fprintf(stderr, "[edgecap] cannot write %s\n", path); return; }
++    fwrite("EDGECAP2", 8, 1, f);
++    put32(f, (uint32_t)image_id); put32(f, t_entry.job_ea); put32(f, t_entry.pc);
++    put32(f, (uint32_t)c->pc); put32(f, (uint32_t)c->status); put32(f, (uint32_t)c->stop_code);
++    fwrite(t_entry.gpr, sizeof t_entry.gpr, 1, f);
++    fwrite(t_entry.ls, SPU_LS_SIZE, 1, f);
++    put32(f, t_ec.n); put32(f, (uint32_t)t_ec.dlen);
++    for (uint32_t i = 0; i < t_ec.n; i++) {
++        const ec_rec* r = &t_ec.rec[i];
++        put32(f, r->kind); put32(f, r->a); put32(f, r->lsa); put32(f, r->ea); put32(f, r->size); put32(f, r->off);
++    }
++    fwrite(t_ec.data, 1, t_ec.dlen, f);
++    fclose(f);
++    if (k == 0 || (k + 1) % 50 == 0 || k + 1 == s_cfg.max)
++        fprintf(stderr, "[edgecap] %u job(s) recorded to %s\n", k + 1, s_cfg.dir);
++}
++
++/* ---- replay ---------------------------------------------------------------------------------------------- */
++
++static uint32_t get32(FILE* f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) v = 0; return v; }
++static int cmp_name(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
++static double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
++
++void spu_edgecap_replay_maybe(int image_id, void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*))
++{
++    (void)image_id; (void)entry; (void)run;   /* the replay starts at boot (edgecap_replay_thread) */
++}
++
++static void replay_run(void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*), const char* dir);
++extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
++extern void (*spu_workload_entry_for_image(int image_id))(spu_context*);
++#include <pthread.h>
++#include <unistd.h>
++static void* edgecap_replay_thread(void* arg)
++{
++    const char* dir = (const char*)arg;
++    cfg();
++    void (*entry)(spu_context*) = NULL;
++    for (int i = 0; i < 1200 && !(entry = spu_workload_entry_for_image(s_cfg.image)); i++) usleep(50000);
++    if (!entry) { fprintf(stderr, "[edgecap] replay: image %d never registered\n", s_cfg.image); _Exit(2); }
++    replay_run(entry, spu_run_with_halt, dir);
++    return NULL;
++}
++__attribute__((constructor)) static void edgecap_replay_start(void)
++{
++    const char* dir = getenv("DSR_EDGE_REPLAY");
++    if (!dir || !*dir) return;
++    pthread_t t;
++    pthread_create(&t, NULL, edgecap_replay_thread, (void*)dir);
++    pthread_detach(t);
++}
++
++static void replay_run(void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*), const char* dir)
++{
++    const int reps = getenv("DSR_EDGE_REPLAY_REPS") ? atoi(getenv("DSR_EDGE_REPLAY_REPS")) : 1;
++    DIR* d = opendir(dir);
++    if (!d) { fprintf(stderr, "[edgecap] replay: cannot open %s\n", dir); exit(2); }
++    char** names = NULL; size_t nn = 0, cn = 0; struct dirent* de;
++    while ((de = readdir(d))) {
++        const size_t l = strlen(de->d_name);
++        if (l < 6 || strcmp(de->d_name + l - 5, ".ecap")) continue;
++        if (nn == cn) { cn = cn ? cn * 2 : 64; names = (char**)realloc(names, cn * sizeof *names); }
++        names[nn++] = strdup(de->d_name);
++    }
++    closedir(d);
++    qsort(names, nn, sizeof *names, cmp_name);
++    spu_context* c = (spu_context*)calloc(1, sizeof(spu_context));
++    unsigned ok = 0, bad = 0, skipped = 0;
++    double total_ns = 0, best_sum = 0;
++    for (size_t i = 0; i < nn; i++) {
++        char path[1024]; snprintf(path, sizeof path, "%s/%s", dir, names[i]);
++        FILE* f = fopen(path, "rb");
++        char magic[8] = {0};
++        if (!f || fread(magic, 8, 1, f) != 1 || memcmp(magic, "EDGECAP2", 8)) { if (f) fclose(f); skipped++; continue; }
++        const int img = (int)get32(f); (void)get32(f); const uint32_t pc0 = get32(f);
++        const uint32_t exit_pc = get32(f), exit_status = get32(f), exit_stop = get32(f);
++        u128* gpr = (u128*)malloc(sizeof(u128) * 128); uint8_t* ls = (uint8_t*)malloc(SPU_LS_SIZE);
++        fread(gpr, sizeof(u128) * 128, 1, f); fread(ls, SPU_LS_SIZE, 1, f);
++        t_ec.n = get32(f); const uint32_t dlen = get32(f);
++        if (t_ec.cap < t_ec.n) { t_ec.cap = t_ec.n; t_ec.rec = (ec_rec*)realloc(t_ec.rec, t_ec.cap * sizeof(ec_rec)); }
++        for (uint32_t r = 0; r < t_ec.n; r++) {
++            ec_rec* q = &t_ec.rec[r];
++            q->kind = (uint8_t)get32(f); q->a = get32(f); q->lsa = get32(f); q->ea = get32(f); q->size = get32(f); q->off = get32(f);
++        }
++        if (t_ec.dcap < dlen) { t_ec.dcap = dlen; t_ec.data = (uint8_t*)realloc(t_ec.data, dlen); }
++        t_ec.dlen = dlen;
++        fread(t_ec.data, 1, dlen, f);
++        fclose(f);
++        /* DSR_EDGE_REPLAY_POISON=1: flip one bit of the job's first recorded PUT -- every job must then mismatch,
++         * which shows the compare is live */
++        if (getenv("DSR_EDGE_REPLAY_POISON"))
++            for (uint32_t r = 0; r < t_ec.n; r++)
++                if (t_ec.rec[r].kind == 'X' && is_put(t_ec.rec[r].a) && t_ec.rec[r].size) { t_ec.data[t_ec.rec[r].off] ^= 1; break; }
++        double best = 1e30;
++        unsigned job_bad = 0; uint32_t out_pc = 0, out_status = 0, out_stop = 0;
++        for (int rep = 0; rep < (reps > 0 ? reps : 1); rep++) {
++            spu_context_init(c, 0);
++            memcpy(c->ls, ls, SPU_LS_SIZE);
++            memcpy(c->gpr, gpr, sizeof(u128) * 128);
++            c->pc = pc0; c->image_id = img;
++            t_ec.pos = 0; t_ec.bad = 0;
++            t_edgecap_mode = 2;
++            const double a = now_ns();
++            run(entry, c);
++            const double b = now_ns() - a;
++            t_edgecap_mode = 0;
++            if (b < best) best = b;
++            total_ns += b;
++            if (t_ec.pos != t_ec.n) ec_mismatch("job ended with %u of %u exchanges replayed", t_ec.pos, t_ec.n);
++            out_pc = (uint32_t)c->pc; out_status = (uint32_t)c->status; out_stop = (uint32_t)c->stop_code;
++            if (out_pc != exit_pc || out_status != exit_status || out_stop != exit_stop)
++                ec_mismatch("job exit differs: pc %05X, recorded %05X", out_pc, exit_pc);
++            if (t_ec.bad) job_bad = 1;
++            if (t_ec.bad && rep == 0)
++                fprintf(stderr, "[edgecap] %s: MISMATCH (%u), first at exchange %u: %s\n", names[i], t_ec.bad, t_ec.first_bad, t_ec.why);
++        }
++        best_sum += best;
++        if (job_bad) bad++; else ok++;
++        free(gpr); free(ls);
++    }
++    fprintf(stderr, "[edgecap] replay %s: %u job(s) exact, %u mismatched, %u skipped; best-of-%d sum %.3f ms "
++                    "(%.2f us/job), all reps %.3f ms\n",
++            dir, ok, bad, skipped, reps, best_sum / 1e6, ok + bad ? best_sum / 1e3 / (ok + bad) : 0.0, total_ns / 1e6);
++    fflush(stderr);
++    _Exit(bad ? 1 : 0);
++}
+diff --git a/runtime/spu/spu_edgecap.h b/runtime/spu/spu_edgecap.h
+new file mode 100644
+index 00000000..866f53a5
+--- /dev/null
++++ b/runtime/spu/spu_edgecap.h
+@@ -0,0 +1,21 @@
++/* spu_edgecap.h -- whole-job record / replay (spu_edgecap.c). t_edgecap_mode: 0 off, 1 recording, 2 replaying. */
++#ifndef SPU_EDGECAP_H
++#define SPU_EDGECAP_H
++#include "spu_context.h"
++#ifdef __cplusplus
++extern "C" {
++#endif
++extern SPU_THREAD_LOCAL int t_edgecap_mode;
++int  spu_edgecap_xfer(spu_context* spu, uint32_t lsa, uint64_t ea, uint32_t size, uint32_t cmd);  /* 1: replayed */
++int  spu_edgecap_atomic(spu_context* ctx, uint32_t cmd, uint32_t ea, uint8_t* ls);                 /* 1: replayed */
++void spu_edgecap_llar(spu_context* ctx, uint32_t ea, const uint8_t* ls);                           /* record a GETLLAR */
++int  spu_edgecap_rdch(uint32_t ch, u128* v, int count);                                            /* 1: replayed */
++void spu_edgecap_rdch_rec(uint32_t ch, const u128* v, int count);
++int  spu_edgecap_begin(spu_context* c, int image_id, uint32_t job_ea);                            /* 1: recording */
++void spu_edgecap_end(spu_context* c, int image_id);
++void spu_edgecap_replay_maybe(int image_id, void (*entry)(spu_context*),
++                              int (*run)(void (*)(spu_context*), spu_context*));
++#ifdef __cplusplus
++}
++#endif
++#endif
 diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
 index 5a808252..d913f94d 100644
 --- a/runtime/spu/spu_helpers.h
@@ -6010,7 +6450,7 @@ index 5a808252..d913f94d 100644
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index 38f2b29f..43ccd27c 100644
+index 38f2b29f..7e98ce85 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -283,16 +283,30 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
@@ -6353,7 +6793,22 @@ index 38f2b29f..43ccd27c 100644
          spu_async_task_tls_reset();
          j = spu_pool_park(&w);
      }
-@@ -2285,3 +2468,21 @@ static void spu_async_task_tls_reset(void)
+@@ -1528,6 +1711,14 @@ static void* spu_async_thread(void* p)
+ }
+ #endif
+ 
++/* The lifted entry registered for an image id, or NULL (spu_edgecap.c's replay starts from it at boot). */
++spu_lifted_entry_fn spu_workload_entry_for_image(int image_id)
++{
++    for (unsigned i = 0; i < s_registry_count; i++)
++        if (s_registry[i].image_id == image_id) return s_registry[i].fn;
++    return NULL;
++}
++
+ int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
+                               uint32_t job_ea, uint32_t job_desc_size)
+ {
+@@ -2285,3 +2476,21 @@ static void spu_async_task_tls_reset(void)
      s_ts_held = 0;
      spu_channels_task_tls_reset();
  }
@@ -6537,10 +6992,15 @@ index 00000000..f079711f
 +#endif
 +#endif /* SPU_X86_RZ_H */
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 60a452cf..3fde6299 100644
+index 60a452cf..63519e9d 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
-@@ -42,7 +42,40 @@
+@@ -38,11 +38,45 @@
+ #include "spu_coherency.h"
+ #include "spu_workload.h"
+ #include "spu_context.h"
++#include "spu_edgecap.h"
+ 
  #include <stdio.h>
  #include <stdlib.h>
  #include <string.h>
@@ -6581,7 +7041,7 @@ index 60a452cf..3fde6299 100644
  
  extern uint8_t* vm_base;
  extern uint32_t ppu_vm_size;
-@@ -161,6 +194,43 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -161,6 +195,43 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
@@ -6625,7 +7085,7 @@ index 60a452cf..3fde6299 100644
  
  int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                        uint32_t job_ea, uint32_t job_desc_size)
-@@ -223,8 +293,26 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -223,8 +294,26 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          input_used += (size + 15u) & ~15u;
      }
  
@@ -6654,7 +7114,7 @@ index 60a452cf..3fde6299 100644
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
      memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -321,6 +409,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -321,6 +410,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR,     0);
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR + 4, job_ea);
  
@@ -6663,7 +7123,7 @@ index 60a452cf..3fde6299 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 4))
            fprintf(stderr,
-@@ -335,7 +425,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -335,7 +426,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * its DMA and atomic EAs from these words, so when a job spins on a
       * lock-line address that is not backed, this is what to read first. */
      { static int _d = 0;
@@ -6674,7 +7134,7 @@ index 60a452cf..3fde6299 100644
            fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
            for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
                if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
-@@ -346,7 +438,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -346,7 +439,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
             * data (past JH_SIZE) and dump what they point at. The job reads its
             * parameters from there, so a wild DMA/atomic address usually
             * originates in one of these blocks. */
@@ -6683,7 +7143,7 @@ index 60a452cf..3fde6299 100644
                for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
                    uint32_t v = g32(job_ea + o);
                    if (v < 0x10000u || v >= 0xD0000000u) continue;
-@@ -365,7 +457,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -365,7 +458,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * The header's input-DMA-list/io fields are legitimately zero for it. Dump
       * the user data + that command block so the bail path is attributable. */
      uint32_t dump_cmd = 0;
@@ -6694,7 +7154,7 @@ index 60a452cf..3fde6299 100644
          uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
          uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
          fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
-@@ -400,10 +494,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -400,10 +495,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -6707,7 +7167,7 @@ index 60a452cf..3fde6299 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -411,18 +503,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -411,18 +504,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -6731,11 +7191,14 @@ index 60a452cf..3fde6299 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -430,7 +522,23 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -430,7 +523,27 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
 -    spu_run_with_halt(entry, &ctx);
++    /* DSR_EDGE_REPLAY / DSR_EDGE_CAP (spu_edgecap.c): replay recorded jobs and exit, or record this one */
++    if (t_job_depth == 0) spu_edgecap_replay_maybe(image_id, entry, spu_run_with_halt);
++    const int ecap = t_job_depth == 0 && spu_edgecap_begin(c, image_id, job_ea);
 +    t_job_depth++;
 +    if (t_job_depth == 1) g_spurs_job_cut = 0;
 +    /* DSR_JOBTIME=1: average wall time per job, by image, every 2 s (codegen A/B in a fixed scene). */
@@ -6744,6 +7207,7 @@ index 60a452cf..3fde6299 100644
 +    const uint64_t jt0 = jobtime && t_job_depth == 1 ? spurs_job_now_ns() : 0;
 +    const uint64_t ft0 = (PS3_FT_ON() && t_job_depth == 1) ? ps3_ft_now() : 0;
 +    spu_run_with_halt(entry, c);
++    if (ecap) spu_edgecap_end(c, image_id);
 +    if (jt0) spurs_job_time_add(image_id, spurs_job_now_ns() - jt0);
 +    if (ft0) {
 +        /* who = 200 + a per-thread worker number, a = job image, b = job descriptor */
@@ -6756,7 +7220,7 @@ index 60a452cf..3fde6299 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -438,29 +546,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -438,29 +551,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -6796,7 +7260,7 @@ index 60a452cf..3fde6299 100644
      g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
      if (dsz >= 0x50) {
          const uint32_t cb = g32(job_ea + 0x4C);
-@@ -472,9 +582,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -472,9 +587,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
            fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                    job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
  
@@ -6808,7 +7272,7 @@ index 60a452cf..3fde6299 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -489,9 +599,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -489,9 +604,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  

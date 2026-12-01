@@ -626,3 +626,19 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   game, firmware, decrypt, toolkit, lift, build) passed in 9 min 21 s on an M2 Pro that already had the command-line
   tools and the Homebrew packages. The installed copy boots and renders at a steady 60 fps for 90 s. Not covered:
   a Mac without the command-line tools or Homebrew (the app's prerequisite flow).
+
+## Edge rewrite, step 1 (2026-12-01): whole-job record / replay
+
+- runtime/spu/spu_edgecap.c (+ hooks in spu_dma.h mfc_do_transfer, spu_channels.c spu_mfc_atomic_line, spu_rdch,
+  spu_rchcnt, spurs_job.c): `DSR_EDGE_CAP=<dir>[:<every>[:<max>]]` (with `DSR_EDGE_CAP_AFTER=<s>` to skip boot)
+  records whole Edge jobs from real play -- the entry registers and local store, then every exchange in program
+  order: each DMA element with its bytes, each atomic with its line, each channel read with its value.
+  `DSR_EDGE_REPLAY=<dir>` (optionally `DSR_EDGE_REPLAY_REPS=<n>`) replays them at boot through the real runtime and
+  the lifted entry, serving GETs / GETLLARs / channel reads from the recording and comparing every PUT / atomic
+  store byte for byte, then exits: about 3 s for 400 jobs. This is the exactness check for a rewritten Edge job:
+  everything the rest of the machine sees of a job matches, or it does not.
+- 400 Kiln jobs (one every 1000, 102 MB, kept outside the repo): replay on the same binary 400 / 400 exact,
+  44.2 us per job best of 5 on one thread (in game: 66 us mean, with 6 workers sharing the cores). With
+  `DSR_EDGE_REPLAY_POISON=1` (one bit of each job's first recorded PUT flipped) 400 / 400 mismatch: the compare is
+  live. The mfc_submit_lean fast path stands aside while a job is recorded or replayed, so every transfer passes
+  the hook.
