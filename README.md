@@ -1,7 +1,7 @@
-# Dark Souls PS3 Recomp
-### Unhollowed: a native Dark Souls (PS3) port for macOS
+# Unhollowed
+### Dark Souls (PS3) native port for macOS
 
-A static recompilation of the PS3 disc release of **Dark Souls** (BLUS-30782, v1.00) to native arm64 code with
+**Unhollowed** (Dark Souls PS3 Recomp) is a static recompilation of the PS3 disc release of **Dark Souls** (BLUS-30782, v1.00) to native arm64 code with
 [ps3recomp](https://github.com/sp00nznet/ps3recomp), sharing the runtime work done for
 [demons-souls-recomp](https://github.com/timboat/demons-souls-recomp).
 
