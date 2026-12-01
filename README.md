@@ -15,7 +15,8 @@ other regions' disc releases, is planned. The Artorias of the Abyss DLC
 doesn't work yet, but is planned to be added.
 
 Status: pre-release. Every area tested runs, from the Undead Asylum to the Kiln of the First Flame, at 60 fps on an
-M2 Pro (docs/MACOS.md).
+M2 Pro (docs/MACOS.md). Nobody has beaten the game on it yet; this will be updated once a full playthrough
+confirms it can be completed.
 
 ## Why a native port? Frame rates against RPCS3
 
