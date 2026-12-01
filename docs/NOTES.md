@@ -618,3 +618,11 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   where the serial HighGraphics-walker chain has slack (Burg, Izalith) and about -1 in Kiln, which is bound by walker
   and Edge throughput: without the vsync wait more threads compete for the cores. As the deep dive's model said.
   (An earlier batch on 2026-11-29 ran on a low battery and is not used.)
+
+## v0.1.0 release check (2026-12-01)
+
+- The release asset Unhollowed-v0.1.0-macOS.zip (downloaded from GitHub) unpacked into a fresh folder and installed
+  with `DSR_ISO=<Redump .iso> mac/install.sh` (the .dkey beside the image found by itself): every step (deps, venv,
+  game, firmware, decrypt, toolkit, lift, build) passed in 9 min 21 s on an M2 Pro that already had the command-line
+  tools and the Homebrew packages. The installed copy boots and renders at a steady 60 fps for 90 s. Not covered:
+  a Mac without the command-line tools or Homebrew (the app's prerequisite flow).
