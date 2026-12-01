@@ -60,3 +60,12 @@ __pycache__/
 /UnhollowedLauncher.exe
 /launcher.ini
 .DS_Store
+# PSN content (DLC, game updates) and its licenses -- yours, never committed
+*.pkg
+*.PKG
+*.rap
+*.RAP
+*.rif
+*.RIF
+*.edat
+*.EDAT
