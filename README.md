@@ -44,7 +44,7 @@ the work run as NEON code), and the GPU commands go straight to Metal. How it go
 
 ## Install on a Mac (Apple silicon): one click
 
-1. Go to the [Releases page](https://github.com/timboat/dark-souls-ps3-recomp/releases/latest) and download the
+1. Go to the [Releases page](https://github.com/timboat/dark-souls-ps3-recomp/releases) and download the
    latest release's **Source code (zip)**. Unzip it where you want the game to live (not in Downloads; it needs
    about 15 GB).
 2. Double-click **Unhollowed.app** in that folder. The first time, macOS blocks it because it is not notarized:
