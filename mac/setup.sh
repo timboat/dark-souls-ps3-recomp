@@ -235,6 +235,8 @@ for s in $steps; do
         # zero-product float forms at Edge's hot fix-up sites (tools/patch_lifted_zp.py)
         for job in port/spu/job_F78892CDA94E44F0/spu_recomp.c(N); do
             "$VPY" tools/patch_lifted_zp.py "$job" || fail "patch_lifted_zp.py failed ($job)"
+            # Edge skinning's hot loops in small functions of their own (exact: the statements move verbatim)
+            "$VPY" tools/patch_lifted_outline.py "$job" || fail "patch_lifted_outline.py failed ($job)"
         done
         # frame pacing hooks for DSR_60FPS (the original 30 fps code runs without it)
         "$VPY" tools/patch_lifted_fps.py port/recompiled || fail "patch_lifted_fps.py failed"

@@ -642,3 +642,25 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   `DSR_EDGE_REPLAY_POISON=1` (one bit of each job's first recorded PUT flipped) 400 / 400 mismatch: the compare is
   live. The mfc_submit_lean fast path stands aside while a job is recorded or replayed, so every transfer passes
   the hook.
+- Replay profile (400 Kiln jobs, DSR_PCPROF): skinning (84B8 / 86A8) 37% of the job's own time, normalise (CF8)
+  18%, triangle cull (4D68) 15%, clip transform (4870) 15%, decompression (75C0, 6D98, 6BE0, ...) 16% -- as in game.
+
+## Edge rewrite, phase 1 (2026-12-01): what the hot loops cost
+
+- One iteration of skinning's tightest loop (SPU 0x8520, inside the 700-line region function 84B8) is 261 arm64
+  instructions for 6 fma: ~30 are the lean float helpers' range checks (facgt / fadd / uminv / cmn / b.ne per op),
+  ~40 stack spills and reloads (the function keeps ~90 u128 registers live, and shuffle controls are reloaded from
+  the stack), ~36 LS address computations (add + and 0x3FFF0 per access), 18 rev32 (LS byte order), 9 tbl (shufb).
+- tools/patch_lifted_outline.py (landed; mac/setup.sh and tools/lift_all.py run it after patch_lifted_zp.py): the
+  three self-loops of 84B8 and 86A8 (0x851C/0x8520, 0x8758/0x8760, 0x8E84/0x8E88) moved verbatim into small functions
+  of their own, registers in and out through a temporary array (passing pointers to the locals would make them
+  address-taken in the big function). Exact by construction; replay 400 / 400. Replay A/B (best of 20, 4 rounds
+  alternated): 17.29 -> 17.11 ms for the 400 jobs, about 1%. The outlined loop still spills ~20 times an
+  iteration: the inlined exact fix-up (spu__rzl_fix) carries the pressure.
+- Measured, worse (dropped): spu__rzl_fix's double-precision tier (spu__nv_fma_exact) out of line, noinline cold --
+  17.1 -> 17.8 ms (+4.5%), although with SPU_RZL_TALLY that tier runs under 100 times a job on this data. The
+  call's caller-saved registers cost more than the inlined block.
+- So the per-op checks bound what "lean" changes can give: the deep dive's no-check ceiling was 11-21% per kernel,
+  ~11% of Edge. Larger cuts need native kernels that drop the per-access masking, the per-op checks (one range
+  check per iteration with a fall-back to the lifted iteration) and the spills together, or phase 2's fused
+  pipeline.

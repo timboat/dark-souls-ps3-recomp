@@ -79,6 +79,7 @@ def main():
         run([py, 'tools/patch_lifted_regions.py', job], os.devnull)
     if os.path.isfile(EDGE_JOB):
         run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
+        run([py, 'tools/patch_lifted_outline.py', EDGE_JOB])
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_sjlj.py', 'port/recompiled'])
 
