@@ -7696,7 +7696,7 @@ index 8aac96e8..9d89c5f1 100644
  #ifdef _WIN32
      AcquireSRWLockExclusive(&s_hot_lock);
 diff --git a/tools/host_window/host_window.m b/tools/host_window/host_window.m
-index 0ff11625..a0e36907 100644
+index 0ff11625..657f98f2 100644
 --- a/tools/host_window/host_window.m
 +++ b/tools/host_window/host_window.m
 @@ -504,7 +504,18 @@ static void try_present(void)
@@ -7719,6 +7719,60 @@ index 0ff11625..a0e36907 100644
              atomic_store(&g.ctl->pace_refreshes, (uint32_t)g.pace_k);
              const double now = CACurrentMediaTime();
              if (g.pace_k >= 2 && g.last_shown > 0) {
+@@ -571,6 +582,30 @@ static void present_black(void)
+ 
+ /* ---- diagnostics --------------------------------------------------------- */
+ 
++/* HOST_WINDOW_FPS_OVERLAY=1: the game's frame rate (frames it completed in the last second, as RPCS3's
++ * performance overlay counts them) in the window's top-left corner, for recordings. Updated by stats_tick. */
++static CATextLayer* s_fps_overlay;
++static void fps_overlay_setup(void)
++{
++    const char* e = getenv("HOST_WINDOW_FPS_OVERLAY");
++    if (!(e && *e && *e != '0')) return;
++    const CGFloat scale = g.window.backingScaleFactor > 0 ? g.window.backingScaleFactor : 2.0;
++    s_fps_overlay = [CATextLayer layer];
++    s_fps_overlay.font = (__bridge CFTypeRef)@"Menlo-Bold";
++    s_fps_overlay.fontSize = 22;
++    s_fps_overlay.foregroundColor = CGColorCreateGenericRGB(1.0, 1.0, 0.2, 1.0);
++    s_fps_overlay.backgroundColor = CGColorCreateGenericRGB(0, 0, 0, 0.55);
++    s_fps_overlay.contentsScale = scale;
++    s_fps_overlay.alignmentMode = kCAAlignmentCenter;
++    s_fps_overlay.cornerRadius = 4;
++    const CGRect b = g.layer.bounds;
++    s_fps_overlay.frame = CGRectMake(10, b.size.height - 10 - 30, 120, 30);
++    s_fps_overlay.autoresizingMask = kCALayerMaxXMargin | kCALayerMinYMargin;   /* stays top-left */
++    s_fps_overlay.string = @"FPS: --";
++    s_fps_overlay.zPosition = 10;
++    [g.layer addSublayer:s_fps_overlay];
++}
++
+ static void stats_tick(void)
+ {
+     const uint64_t guest = atomic_load(&g.ctl->guest_frames);
+@@ -582,6 +617,12 @@ static void stats_tick(void)
+     const unsigned lat_n = g.lat_n;
+     g.lat_sum = g.lat_max = 0; g.lat_n = 0;
+     pthread_mutex_unlock(&g.fps_lock);
++    if (s_fps_overlay) {
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
++        s_fps_overlay.string = [NSString stringWithFormat:@"FPS: %.0f", r.guest_fps];
++        [CATransaction commit];
++    }
+     if (g.fps_on) {
+         g.window.title = [NSString stringWithFormat:
+             @"%@ | display %.1f FPS | guest %.1f FPS | %.1f ms avg / %.1f p95 / %.1f max | age %.1f s",
+@@ -1043,7 +1084,8 @@ int main(int argc, char** argv)
+ 
+         metal_frame_rate_reset(&g.fps, CACurrentMediaTime());
+         dispatch_source_t timer = nil;
+-        if (g.fps_on || g.stats_on) {
++        fps_overlay_setup();
++        if (g.fps_on || g.stats_on || s_fps_overlay) {
+             timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mq);
+             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                                       NSEC_PER_SEC, 50 * NSEC_PER_MSEC);
 diff --git a/tools/ppu_lifter.py b/tools/ppu_lifter.py
 index 8a31a8ee..565648a2 100644
 --- a/tools/ppu_lifter.py
