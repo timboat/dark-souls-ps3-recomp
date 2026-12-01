@@ -664,3 +664,14 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   ~11% of Edge. Larger cuts need native kernels that drop the per-access masking, the per-op checks (one range
   check per iteration with a fall-back to the lifted iteration) and the spills together, or phase 2's fused
   pipeline.
+- Replay A/B order bias: the second of two back-to-back replay runs is ~1% faster whatever the binary (the same
+  binary run twice: 17.35 then 17.16 ms). Replay A/Bs now run ABBA. Re-measured that way, the outlining is still a
+  gain: 17.43 -> 17.23 ms (about 1%).
+- Measured, slower (dropped): a native fast path generated into each outlined loop -- the iteration run on shadow
+  registers with unchecked float ops (each ANDing its range mask into one accumulator), LS stores deferred to the
+  end of the iteration, and committed only when every lane of every op was in range, otherwise the verbatim lifted
+  iteration run from a cold function. Exact (replay 400 / 400) and it never fell back on real data (0 fallbacks in
+  6.1M iterations of 0x8520), but 5% slower (17.32 -> 18.20 ms ABBA): keeping each iteration's starting registers
+  alive for the roll-back cost more than the per-op checks (the loop grew from 209 to 266 instructions, 45 of them
+  stack accesses). Only 0x8520 and 0x8760 (in 86A8) of the six outlined loops run on this data; 0x8520 averages
+  ~170 iterations a call.
