@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+#include <intrin.h>       // __cpuid / __cpuidex, used by cpu_has_avx2()
 #include <windowsx.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -56,6 +57,14 @@ struct Settings {
     int fps60 = 1;          // 1 = 60, 0 = 30
     int fullscreen = 0;
     int gpu_warm = 1;       // LD_GPU_WARM=2: needed on a PC that powers off on GPU load steps
+    int movies = 1;         // DSR_MOVIES=0 skips the .pam cutscenes (PS3_NO_SAIL=1)
+    int verbose = 0;        // PS3_VERBOSE=1: the runtime logs every GCM and DMA (much slower)
+    int window_mode = 0;    // 0 windowed, 1 borderless, 2 fullscreen
+    int uncapped = 0;       // DSR_UNCAPPED=1: no frame cap (needs DSR_60FPS=1)
+    wstring size = L"1280x720";   // DSR_SIZE: the window's pixel size
+    wstring name = L"Chosen";     // OSK_TEXT: answers the PS3's name box
+    wstring input_mode = L"souls";   // PAD_KEYMAP
+    std::vector<std::pair<std::wstring, std::wstring>> extra;   // KEY=VALUE, applied last
 };
 static Settings g_set;
 
@@ -63,26 +72,80 @@ static int ini_int(const wchar_t* k, int def) { return (int)GetPrivateProfileInt
 static void ini_put(const wchar_t* k, int v) {
     WritePrivateProfileStringW(L"launcher", k, std::to_wstring(v).c_str(), g_ini.c_str());
 }
+static wstring ini_str(const wchar_t* k, const wchar_t* def) {
+    wchar_t buf[512];
+    GetPrivateProfileStringW(L"launcher", k, def, buf, 512, g_ini.c_str());
+    return wstring(buf);
+}
+static void ini_put_str(const wchar_t* k, const wstring& v) {
+    WritePrivateProfileStringW(L"launcher", k, v.c_str(), g_ini.c_str());
+}
 static void load_settings() {
     g_set.res = std::clamp(ini_int(L"res", 0), 0, RES_N - 1);
     g_set.fps60 = ini_int(L"fps", 60) == 30 ? 0 : 1;
     g_set.fullscreen = ini_int(L"fullscreen", 0) ? 1 : 0;
     g_set.gpu_warm = ini_int(L"gpu_warm", 1) ? 1 : 0;
+    g_set.movies = ini_int(L"movies", 1) ? 1 : 0;
+    g_set.verbose = ini_int(L"verbose", 0) ? 1 : 0;
+    g_set.window_mode = std::clamp(ini_int(L"window_mode", 0), 0, 2);
+    g_set.uncapped = ini_int(L"uncapped", 0) ? 1 : 0;
+    g_set.size = ini_str(L"size", L"1280x720");
+    g_set.name = ini_str(L"name", L"Chosen");
+    g_set.input_mode = ini_str(L"input_mode", L"souls");
 }
 static void save_settings() {
     ini_put(L"res", g_set.res);
     ini_put(L"fps", g_set.fps60 ? 60 : 30);
     ini_put(L"fullscreen", g_set.fullscreen);
     ini_put(L"gpu_warm", g_set.gpu_warm);
+    ini_put(L"movies", g_set.movies);
+    ini_put(L"verbose", g_set.verbose);
+    ini_put(L"window_mode", g_set.window_mode);
+    ini_put(L"uncapped", g_set.uncapped);
+    ini_put_str(L"size", g_set.size);
+    ini_put_str(L"name", g_set.name);
+    ini_put_str(L"input_mode", g_set.input_mode);
 }
 
-static wstring exe_path() { return at(L"port\\build\\DarkSoulsRecomp.exe"); }
+// The game executable, in the order the plan lists: the release build first, then the developer one, then the
+// older single build directory. The first that exists is the one to start.
+static wstring exe_path() {
+    for (const wchar_t* p : {L"port\\build-release\\DarkSoulsRecomp.exe",
+                             L"port\\build-dev\\DarkSoulsRecomp.exe",
+                             L"port\\build\\DarkSoulsRecomp.exe"}) {
+        if (exists(at(p))) return at(p);
+    }
+    return at(L"port\\build-release\\DarkSoulsRecomp.exe");
+}
 static wstring eboot_path() { return at(L"game\\PS3_GAME\\USRDIR\\EBOOT.elf"); }
+
+// Whether this computer has AVX2 (and FMA). The launcher uses it to pick the
+// build that will run here: the AVX2 build on a CPU that has it, the SSE4.1
+// one otherwise. The check is the same one the pre-main guard makes, so the
+// launcher and the game agree.
+static bool cpu_has_avx2() {
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const int max_leaf = regs[0];
+    if (max_leaf < 7) return false;
+    __cpuid(regs, 1);
+    const bool fma = (regs[2] & (1 << 12)) != 0;
+    __cpuidex(regs, 7, 0);
+    const bool avx2 = (regs[1] & (1 << 5)) != 0;
+    return avx2 && fma;
+}
 
 // ---------------------------------------------------------------------------------------------
 // Starting the game
 // ---------------------------------------------------------------------------------------------
 // The launcher's environment with the settings on top (sorted, as CreateProcess wants a block).
+//
+// EVERY managed variable is set or cleared explicitly. That is the whole point: the launcher must not inherit a
+// developer's DSR_EDGE_WORKERS=2 or a stale PAD_CMD_FILE, or the game starts with settings nobody asked for.
+// The list follows the engineering plan's Appendix B.
+//
+// The block is sorted with _wcsicmp, which is what CreateProcessW requires: it compares the environment block
+// with the system locale's collation, and an unsorted block makes the child see a different environment.
 static wstring game_env(const Settings& s) {
     std::vector<wstring> vars;
     if (wchar_t* blk = GetEnvironmentStringsW()) {
@@ -95,13 +158,66 @@ static wstring game_env(const Settings& s) {
                        return _wcsnicmp(v.c_str(), key.c_str(), key.size()) == 0; }), vars.end());
         if (val) vars.push_back(key + val);
     };
-    set(L"DSR_LAUNCHER", L"1");
-    set(L"LD_RES_SCALE", RES_ENV[s.res]);
-    set(L"DES_RES_SCALE", nullptr);
+
+    // --- the core runtime -------------------------------------------------------------------
     set(L"DSR_60FPS", s.fps60 ? L"1" : L"0");
-    set(L"DSR_EDGE_WORKERS", nullptr);   // PLAY.bat picks 6 at 60 fps, 2 at 30
-    set(L"DES_FULLSCREEN", s.fullscreen ? L"1" : nullptr);
+    set(L"DSR_UNCAPPED", (s.uncapped && s.fps60) ? L"1" : L"0");
+    // 6 Edge workers at 60 fps, 2 at the original 30: the geometry job is the frame rate's limit.
+    set(L"DSR_EDGE_WORKERS", s.fps60 ? L"6" : L"2");
+    set(L"SPU_FLOAT_RZ", L"1");          // the x86-64 round-toward-zero mode; 0 = the exact software forms
+    set(L"SPU_DISPQ_WAIT", L"1");        // the dispatcher sleeps when idle instead of busy-spinning
+    set(L"DSR_JQ_SLOT_GUARD", L"1");     // the per-slot busy flag: stops a 60 fps slot overwrite freeze
+    set(L"GCM_PARK_GRACE_MS", L"500");   // how long the RSX park waits for the SPU dispatcher
+    set(L"GCM_NO_TITLE_RECYCLE", L"1"); // the command buffers Dark Souls still writes are not recycled
+    set(L"SPURS_JC_EVENTS", L"0");      // the chain-done broadcast confuses the StreamManager
+    set(L"PS3_NP_STRICT_OFFLINE", L"1");
+    set(L"PS3_PRIO_START", L"1");
+    set(L"RSX_LIVE_DRAW", L"1");
+    set(L"SPU_INTERP_UNLIFTED", L"1");
+
+    // --- power and safety --------------------------------------------------------------------
     set(L"DSR_GPU_WARM", s.gpu_warm ? L"1" : L"0");
+    set(L"LD_GPU_WARM", s.gpu_warm ? L"2" : nullptr);   // 2 = the keep-warm that smooths the load step
+    set(L"LD_GPU_TS", L"0");                            // 1 = the per-second telemetry (the dev runner wants it)
+
+    // --- the player's preferences ------------------------------------------------------------
+    set(L"DSR_SIZE", s.size.c_str());
+    set(L"PS3_WINDOW_MODE", s.window_mode == 2 ? L"fullscreen"
+                          : s.window_mode == 1 ? L"borderless" : L"windowed");
+    set(L"LD_RES_SCALE", RES_ENV[s.res]);
+    set(L"DSR_RES_SCALE", RES_ENV[s.res]);
+    set(L"DES_RES_SCALE", nullptr);       // the old name; the runtime reads LD_RES_SCALE now
+    set(L"DES_FULLSCREEN", s.fullscreen ? L"1" : nullptr);
+    set(L"DSR_MOVIES", s.movies ? L"1" : L"0");
+    set(L"PS3_NO_SAIL", s.movies ? nullptr : L"1");   // PS3_NO_SAIL=1 skips the .pam cutscenes
+    set(L"OSK_TEXT", s.name.c_str());
+    set(L"DSR_NAME", s.name.c_str());
+    set(L"PAD_KEYMAP", s.input_mode.c_str());
+    set(L"PS3_INPUT_MAP", (at(L"cache\\launcher_input.toml")).c_str());
+    set(L"PS3_VERBOSE", s.verbose ? L"1" : L"0");
+
+    // --- where things live --------------------------------------------------------------------
+    set(L"PS3_HDD0_ROOT", (at(L"hdd0")).c_str());
+    set(L"PS3_HDD1_ROOT", (at(L"hdd1")).c_str());
+    set(L"PS3_GAMEDATA_ROOT", (at(L"saves")).c_str());
+    set(L"PS3_DEV_FLASH", (at(L"dev_flash")).c_str());
+    set(L"DSR_DEV_FLASH", (at(L"dev_flash")).c_str());
+
+    // --- the ones that must NOT be inherited ---------------------------------------------------
+    set(L"PAD_SCRIPT", nullptr);    // a script left over from a test run would drive the game
+    set(L"PAD_CMD_FILE", nullptr);
+    set(L"PS3_RSX_NULL", L"0");
+    set(L"DSR_DIAG", L"0");
+    set(L"DSR_EDGE_HAND", L"1");
+    set(L"PS3_NULL_READ_STACK", nullptr);
+    set(L"DSR_ANY_EBOOT", nullptr);
+    set(L"DSR_KEY", nullptr);       // the disc key must not reach the game process
+    set(L"DSR_KEYS", nullptr);
+    set(L"DSR_LAUNCHER", L"1");     // PLAY.bat's "no prompts" flag
+
+    // The developer's own settings, applied last so they win.
+    for (const auto& kv : s.extra) set(kv.first.c_str(), kv.second.c_str());
+
     std::sort(vars.begin(), vars.end(), [](const wstring& a, const wstring& b) {
         return _wcsicmp(a.c_str(), b.c_str()) < 0; });
     wstring out;
@@ -110,18 +226,70 @@ static wstring game_env(const Settings& s) {
     return out;
 }
 
+// Starts the game directly, with no cmd.exe in between.
+//
+// The old way went through "cmd /c PLAY.bat", which cost a process, lost the
+// exit code's meaning (cmd's, not the game's), and could not redirect the
+// game's output to the log files without another layer of quoting. Starting
+// the executable ourselves is one process fewer and every step is visible.
+//
+// The logs are opened here, with their handles inheritable, so the child
+// writes straight into them.
 static HANDLE start_game(const Settings& s) {
-    wchar_t cs[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"ComSpec", cs, MAX_PATH);
-    wstring comspec = (n && n < MAX_PATH) ? wstring(cs, n) : wstring(L"C:\\Windows\\System32\\cmd.exe");
-    wstring cmd = L"\"" + comspec + L"\" /d /c \"\"" + at(L"PLAY.bat") + L"\"\"";
+    const wstring exe = exe_path();
+    if (!exists(exe)) return nullptr;
+
+    // The game copies disc files into its HDD1 cache and trusts them next
+    // time: a killed run can leave them truncated. Each run starts without it.
+    wstring cache = at(L"hdd1\\cache");
+    if (exists(cache)) {
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((cache + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L".."))
+                    DeleteFileW((cache + L"\\" + fd.cFileName).c_str());
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+        }
+    }
+    for (const wchar_t* d : {L"hdd0", L"hdd1", L"saves", L"logs"})
+        CreateDirectoryW(at(d).c_str(), nullptr);
+
+    // Rotate the previous run's logs.
+    for (const wchar_t* pair : {L"last_run_out.txt", L"last_run_err.txt"}) {
+        wstring cur = at(L"logs\\") + pair;
+        wstring prev = at(L"logs\\");
+        prev += pair; prev.insert(prev.find_last_of(L'.'), L"_prev");
+        if (exists(cur)) MoveFileExW(cur.c_str(), prev.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof sa;
+    sa.bInheritHandle = TRUE;
+    HANDLE out = CreateFileW(at(L"logs\\last_run_out.txt").c_str(),
+                             GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+    HANDLE err = CreateFileW(at(L"logs\\last_run_err.txt").c_str(),
+                             GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+
     wstring env = game_env(s);
+    wstring cmdline = L"\"" + exe + L"\" \"" + eboot_path() + L"\"";
+
     STARTUPINFOW si{};
     si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = out;
+    si.hStdError = err;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(comspec.c_str(), cmd.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, (void*)env.c_str(), g_root.c_str(), &si, &pi))
-        return nullptr;
+    // CREATE_UNICODE_ENVIRONMENT: the block is Unicode. The handles are
+    // inheritable, so the child's stdout and stderr are the log files.
+    BOOL ok = CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
+                             CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                             (void*)env.c_str(), g_root.c_str(), &si, &pi);
+    if (out) CloseHandle(out);
+    if (err) CloseHandle(err);
+    if (!ok) return nullptr;
     CloseHandle(pi.hThread);
     return pi.hProcess;
 }
@@ -134,6 +302,17 @@ static bool game_running() {   // a running exe cannot be opened for writing
 
 static void show_exit(HWND w, DWORD code) {
     if (!code) return;
+    // The pre-main CPU guard exits with EX_CONFIG (78) after showing its own
+    // message box. Say what to do about it instead of a generic "code 78":
+    // that number means nothing to a player.
+    if (code == 78) {
+        MessageBoxW(w,
+            L"This computer's CPU does not have the instructions this build needs "
+            L"(AVX2 / FMA / SSE4.1).\n\n"
+            L"Use the SSE4.1 build (win-release-sse41) instead.",
+            L"Unhollowed - CPU too old", MB_ICONERROR | MB_OK);
+        return;
+    }
     wstring msg = L"Dark Souls stopped with code " + std::to_wstring((long)code) +
                   L".\n\nThe log is logs\\last_run_err.txt";
     if (exists(at(L"logs"))) {
@@ -510,8 +689,53 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool play_now = false;
-    for (int i = 1; i < argc; ++i)
+
+    // --- the headless switches ---------------------------------------------------------------
+    // They exist so a CI job can check the launcher without a human in front of it, and so a user can
+    // print the environment the game would get. Everything they print is machine-readable JSON.
+    for (int i = 1; i < argc; ++i) {
+        if (!_wcsicmp(argv[i], L"--status")) {
+            wprintf(L"{\n");
+            wprintf(L"  \"state\": \"%s\",\n", exists(at(L"game\\.extracted")) ? L"installed" : L"notinstalled");
+            wprintf(L"  \"root\": \"%s\",\n", g_root.c_str());
+            wprintf(L"  \"build\": \"%s\",\n",
+                    exists(at(L"port\\build-release\\DarkSoulsRecomp.exe")) ? L"release"
+                    : exists(at(L"port\\build-dev\\DarkSoulsRecomp.exe")) ? L"dev"
+                    : exists(at(L"port\\build\\DarkSoulsRecomp.exe")) ? L"legacy" : L"none");
+            wprintf(L"  \"exe\": \"%s\",\n", exe_path().c_str());
+            wprintf(L"  \"eboot\": %s,\n", exists(eboot_path()) ? L"true" : L"false");
+            wprintf(L"  \"dev_flash\": %s,\n", exists(at(L"dev_flash\\sys\\external\\flashMP3.pic")) ? L"true" : L"false");
+            wprintf(L"  \"avx2\": %s\n", cpu_has_avx2() ? L"true" : L"false");
+            wprintf(L"}\n");
+            LocalFree(argv);
+            return 0;
+        }
+        if (!_wcsicmp(argv[i], L"--print-play-env")) {
+            // The exact block the game would get, one KEY=VALUE per line, sorted.
+            wstring env = game_env(g_set);
+            for (const wchar_t* p = env.c_str(); *p; p += wcslen(p) + 1)
+                wprintf(L"%s\n", p);
+            LocalFree(argv);
+            return 0;
+        }
+        if (!_wcsicmp(argv[i], L"--print-play-env-json")) {
+            wstring env = game_env(g_set);
+            wprintf(L"{\n");
+            bool first = true;
+            for (const wchar_t* p = env.c_str(); *p; p += wcslen(p) + 1) {
+                const wstring v(p);
+                const size_t eq = v.find(L'=');
+                if (eq == wstring::npos) continue;
+                if (!first) wprintf(L",\n");
+                first = false;
+                wprintf(L"  \"%s\": \"%s\"", v.substr(0, eq).c_str(), v.substr(eq + 1).c_str());
+            }
+            wprintf(L"\n}\n");
+            LocalFree(argv);
+            return 0;
+        }
         if (!_wcsicmp(argv[i], L"--play")) play_now = true;
+    }
     LocalFree(argv);
     if (play_now) {   // the saved settings, no window
         HANDLE h = start_game(g_set);

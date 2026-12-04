@@ -1,0 +1,90 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 21,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "win-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../port/build-dev",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Fast",
+        "PS3RECOMP_DIR": "${sourceDir}/../deps/ps3recomp",
+        "RECOMP_DIR": "${sourceDir}/../port/recompiled",
+        "SPU_DIR": "${sourceDir}/../port/spu",
+        "DS_BOOT_HARNESS": "ON",
+        "DS_AVX2": "ON"
+      },
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "win-release-avx2",
+      "displayName": "Windows release (AVX2)",
+      "description": "Player build for Haswell (2013) and Zen 1 (2017) and newer. Harness off, all PPU units at -O2.",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/../port/build-release",
+      "cacheVariables": {
+        "DS_BOOT_HARNESS": "OFF",
+        "DS_AVX2": "ON",
+        "DS_PPU_O2_UNITS": "all",
+        "DS_LINK_MAP": "ON"
+      }
+    },
+    {
+      "name": "win-release-sse41",
+      "displayName": "Windows release (SSE4.1)",
+      "description": "Player build for pre-Haswell x86-64 CPUs. Harness off, no AVX2, ~2 fps slower in the heaviest scenes.",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/../port/build-release-sse41",
+      "cacheVariables": {
+        "DS_BOOT_HARNESS": "OFF",
+        "DS_AVX2": "OFF",
+        "DS_PPU_O2_UNITS": "all",
+        "DS_LINK_MAP": "ON"
+      }
+    },
+    {
+      "name": "win-dev-avx2",
+      "displayName": "Windows developer (AVX2)",
+      "description": "Developer build: boot harness on (8s/15s hang watchdog, PC sampler), AVX2, hot PPU units at -O2.",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/../port/build-dev",
+      "cacheVariables": {
+        "DS_BOOT_HARNESS": "ON",
+        "DS_AVX2": "ON",
+        "DS_PPU_O2_UNITS": "",
+        "DS_LINK_MAP": "ON"
+      }
+    },
+    {
+      "name": "win-dev-null",
+      "displayName": "Windows developer (null renderer)",
+      "description": "Headless CI build: boot harness on, null RSX backend, no PPU optimisation.",
+      "inherits": "win-base",
+      "binaryDir": "${sourceDir}/../port/build-dev",
+      "cacheVariables": {
+        "DS_BOOT_HARNESS": "ON",
+        "DS_AVX2": "ON",
+        "DS_PPU_O2_UNITS": "",
+        "DS_LINK_MAP": "ON"
+      },
+      "environment": {
+        "PS3_RSX_NULL": "1"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "win-release-avx2", "configurePreset": "win-release-avx2" },
+    { "name": "win-release-sse41", "configurePreset": "win-release-sse41" },
+    { "name": "win-dev-avx2", "configurePreset": "win-dev-avx2" },
+    { "name": "win-dev-null", "configurePreset": "win-dev-null" }
+  ]
+}
