@@ -6,6 +6,13 @@ macOS, Linux and Windows versions are all ready.
 
 ## Where Windows stands
 
+- **2026-12-04: the post-Mac runtime builds again on Windows.** The clang-cl build
+  (`project/CMakePresets.json`, or `win/setup.ps1 build`) links
+  `DarkSoulsRecomp.exe`; the installed copy sits in `port/build` and `PLAY.bat`
+  / `UnhollowedLauncher.exe` both find it. `patches/darksouls-runtime.patch` is
+  regenerated from the Windows-fixed toolkit and `--check` passes. See
+  `docs/WINDOWS_PORTABILITY_AUDIT.md` for the portability fixes and the
+  frame-clock/CPU-guard verification.
 - Last Windows build: 2026-11-22, before the Mac work. It booted to the title screen, the offline-mode box and
   Brightness with the D3D12 live-draw renderer (frame dumps in NOTES), audio choppy.
 - Since then (all on the Mac, 2026-11-23..25): the Edge Geometry job queue (character creation, the Asylum),

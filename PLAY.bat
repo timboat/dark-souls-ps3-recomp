@@ -27,10 +27,15 @@ rem Logs of the last run: logs\last_run_err.txt (and _prev for the run before).
 setlocal
 set "D=%~dp0"
 if "%D:~-1%"=="\" set "D=%D:~0,-1%"
-set "EXE=%D%\port\build\DarkSoulsRecomp.exe"
+rem setup.ps1 builds the player into port\build-release, build.bat into port\build,
+rem and the developer presets into port\build-dev. Accept any of them.
+set "EXE="
+if exist "%D%\port\build-release\DarkSoulsRecomp.exe" set "EXE=%D%\port\build-release\DarkSoulsRecomp.exe"
+if not defined EXE if exist "%D%\port\build-dev\DarkSoulsRecomp.exe" set "EXE=%D%\port\build-dev\DarkSoulsRecomp.exe"
+if not defined EXE if exist "%D%\port\build\DarkSoulsRecomp.exe" set "EXE=%D%\port\build\DarkSoulsRecomp.exe"
 set "EBOOT=%D%\game\PS3_GAME\USRDIR\EBOOT.elf"
-if not exist "%EXE%" (
-  echo DarkSoulsRecomp.exe is not built yet: run build.bat first.
+if not defined EXE (
+  echo DarkSoulsRecomp.exe is not built yet: run win\setup.ps1 build or build.bat first.
   if not defined DSR_LAUNCHER pause
   exit /b 1
 )
@@ -105,7 +110,12 @@ echo Starting Dark Souls (the logos and first load take about a minute)...
 cd /d "%D%"
 "%EXE%" "%EBOOT%" > "%D%\logs\last_run_out.txt" 2> "%D%\logs\last_run_err.txt"
 set "CODE=%errorlevel%"
-if not "%CODE%"=="0" (
+if "%CODE%"=="78" (
+  echo.
+  echo This build needs AVX2 / FMA / SSE4.1 that this CPU does not have.
+  echo Use the win-release-sse41 build instead.
+  if not defined DSR_LAUNCHER pause
+) else if not "%CODE%"=="0" (
   echo.
   echo Dark Souls stopped with code %CODE%. The log is logs\last_run_err.txt.
   if not defined DSR_LAUNCHER pause

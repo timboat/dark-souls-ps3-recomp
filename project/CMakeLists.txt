@@ -205,11 +205,34 @@ endif()
 add_executable(${PROJECT_NAME}
     ${DS_RUNNER}
     stubs.cpp
+    win_cpu_guard.c
+    win_frame_clock.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+
+# The CPU guard has to be compiled WITHOUT -mavx2, or the guard itself would
+# fault with STATUS_ILLEGAL_INSTRUCTION on the very machine it exists to
+# protect. x86-64 has SSE2 in its baseline (there is no /arch:SSE2 there, and
+# clang rejects the flag as invalid for 64-bit), so the only thing that has
+# to be guaranteed is that the -mavx2 of the lifted code does not reach this
+# translation unit: the target-wide flags carry no -mavx2, and the -mavx2 of
+# the lifted PPU/SPU units is set on those files alone (see DS_PPU_SIMD).
+# Spelling it out anyway, so a later change to the target-wide flags cannot
+# quietly give the guard AVX2.
+if(MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(win_cpu_guard.c PROPERTIES COMPILE_OPTIONS "-mno-avx;-mno-avx2;-mno-fma")
+endif()
+
+# The guard only checks anything in an AVX2 build: the SSE4.1 build
+# (win-release-sse41) runs on pre-Haswell CPUs and has nothing to check.
+if(MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    if(DS_AVX2)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE DS_REQUIRE_AVX2)
+    endif()
+endif()
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
