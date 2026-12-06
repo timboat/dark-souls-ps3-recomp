@@ -161,7 +161,7 @@ def cmd_sample(want, n, interval_ms):
     print('threads:', ', '.join('%s (%d)' % (nm, t) for _, nm, t in hs))
     buf = ctypes.create_string_buffer(1232 + 16)
     ctx = ctypes.addressof(buf) + (-ctypes.addressof(buf)) % 16
-    hits, callers, total = collections.Counter(), collections.Counter(), 0
+    hits, callers, rips, total = collections.Counter(), collections.Counter(), collections.Counter(), 0
     lo, hi = addrs[0], addrs[-1] + 0x200000
     for _ in range(n):
         for h, _, _ in hs:
@@ -173,6 +173,7 @@ def cmd_sample(want, n, interval_ms):
                 rsp = ctypes.c_uint64.from_address(ctx + 0x98).value
                 if lo <= rip - delta < hi:
                     hits[exe_name(rip - delta)] += 1
+                    rips[rip - delta] += 1
                 else:
                     nm = dll_name(rip)
                     hits[nm] += 1
@@ -190,6 +191,13 @@ def cmd_sample(want, n, interval_ms):
         print('--- samples outside the exe, with exe functions found on the stack')
         for nm, c in callers.most_common(15):
             print('%5.1f%% %s' % (100.0 * c / total, nm))
+    # WTS_RIPS=<file>: every exe sample's address (preferred base 0x140000000) with its count and function, for
+    # an instruction-level look with llvm-objdump --start-address/--stop-address.
+    out = os.environ.get('WTS_RIPS')
+    if out:
+        with open(out, 'w') as f:
+            for r, c in sorted(rips.items()):
+                f.write('%x %d %s\n' % (r, c, exe_name(r)))
 
 
 if __name__ == '__main__':

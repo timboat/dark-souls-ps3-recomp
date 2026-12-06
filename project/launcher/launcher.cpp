@@ -147,9 +147,10 @@ static bool game_running() {   // a running exe cannot be opened for writing
 
 static void show_exit(HWND w, DWORD code) {
     if (!code) return;
-    if (code == 78) {   // project/win_cpu_guard.c: the build needs AVX2 / FMA / SSE4.1 (it showed its own box already)
-        MessageBoxW(w, L"This build of Dark Souls needs a CPU with AVX2, FMA and SSE4.1, and this one does not have "
-                       L"them all.\n\nRun SETUP.bat build again: on a CPU without AVX2 it builds the SSE4.1 version.",
+    if (code == 78) {   // project/win_cpu_guard.c: the build needs AVX2 / FMA / SSE4.1 / AVX-512 (it showed its own box already)
+        MessageBoxW(w, L"This build of Dark Souls needs CPU features this computer does not have (AVX2, FMA and "
+                       L"SSE4.1, or AVX-512 for a build made on a newer PC).\n\nRun SETUP.bat build again on this "
+                       L"computer: it builds for the CPU it runs on.",
                     L"Unhollowed", MB_ICONWARNING);
         return;
     }

@@ -107,8 +107,8 @@ cd /d "%D%"
 set "CODE=%errorlevel%"
 if "%CODE%"=="78" (
   echo.
-  echo This build needs a CPU with AVX2, FMA and SSE4.1. Run SETUP.bat build again: on a CPU without AVX2 it
-  echo builds the SSE4.1 version.
+  echo This build needs CPU features this computer does not have ^(AVX2, FMA and SSE4.1, or AVX-512 for a build
+  echo made on a newer PC^). Run SETUP.bat build again on this computer: it builds for the CPU it runs on.
   if not defined DSR_LAUNCHER pause
 ) else if not "%CODE%"=="0" (
   echo.

@@ -5443,7 +5443,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..c8063419 100644
+index b2cb61eb..20799e0e 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -5513,7 +5513,7 @@ index b2cb61eb..c8063419 100644
          __atomic_store_n(&s_on, on, __ATOMIC_RELAXED);
      }
      if (!on) return ~0ull;
-@@ -262,6 +299,34 @@ static uint64_t spu_float_mode_enter(void)
+@@ -262,6 +299,36 @@ static uint64_t spu_float_mode_enter(void)
      if (v == SPU_FPCR_RZFZ) return ~0ull;   /* nested run: the outer one restores */
      __asm__ volatile("msr fpcr, %0" :: "r"((uint64_t)SPU_FPCR_RZFZ));
      return v;
@@ -5529,7 +5529,9 @@ index b2cb61eb..c8063419 100644
 +        on = s_on;
 +        if (on < 0) {
 +            const char* e = getenv("SPU_FLOAT_RZ");
-+            on = (e && e[0] == '1' && !e[1]) ? 1 : 0;
++            on = (e && e[0] == '1' && !e[1]) || g_spu_float_rz_force;
++            if (g_spu_float_rz_force && e && e[0] == '0')
++                fprintf(stderr, "[spu] SPU_FLOAT_RZ=0 ignored: the lifted SPU code was built for the RZ mode only\n");
 +            if (on && !g_spu_float_rz_avail) {
 +                fprintf(stderr, "[spu] SPU_FLOAT_RZ=1 ignored: the SPU code was built without the x86 lean forms (AVX2 + FMA)\n");
 +                on = 0;
@@ -5548,7 +5550,7 @@ index b2cb61eb..c8063419 100644
  #else
      return ~0ull;
  #endif
-@@ -270,6 +335,8 @@ static void spu_float_mode_leave(uint64_t outer)
+@@ -270,6 +337,8 @@ static void spu_float_mode_leave(uint64_t outer)
  {
  #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(SPU_SCALAR_HELPERS)
      if (outer != ~0ull) __asm__ volatile("msr fpcr, %0" :: "r"(outer));
@@ -5557,7 +5559,7 @@ index b2cb61eb..c8063419 100644
  #else
      (void)outer;
  #endif
-@@ -288,8 +355,30 @@ static void spu_honour_stop_request(spu_context* ctx)
+@@ -288,8 +357,30 @@ static void spu_honour_stop_request(spu_context* ctx)
  
  /* Run a lifted SPU entry with a halt landing pad. Returns 1 if the job halted
   * (via spu_halt), 0 if it returned normally. */
@@ -5588,7 +5590,7 @@ index b2cb61eb..c8063419 100644
      const uint64_t fpcr_outer = spu_float_mode_enter();   /* not modified after setjmp */
      int halted = 0;
      /* Job-args probe: image-1 (the WWS job binary) entries arrive at the crt
-@@ -469,7 +558,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
+@@ -469,7 +560,15 @@ static __declspec(noinline) mfc_engine* mfc_for_slow(spu_context* ctx);
  #else
  static __attribute__((noinline)) mfc_engine* mfc_for_slow(spu_context* ctx);
  #endif
@@ -5604,7 +5606,7 @@ index b2cb61eb..c8063419 100644
  {
      uint64_t generation = atomic_load_explicit(&s_mfc_cache_generation, memory_order_acquire);
      if (generation != UINT64_MAX && generation == s_mfc_recent.generation &&
-@@ -530,9 +627,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
+@@ -530,9 +629,20 @@ static mfc_engine* mfc_for_slow(spu_context* ctx)
      return &slot->mfc;
  }
  
@@ -5625,7 +5627,7 @@ index b2cb61eb..c8063419 100644
      AcquireSRWLockExclusive(&s_mfc_claim_lock);
      for (spu_mfc_slot** link = &s_mfc_slots; *link; link = &(*link)->next) {
          if ((*link)->ctx != ctx) continue;
-@@ -734,8 +842,8 @@ static SPU_NOINLINE_COLD void spu_atomic_diag_atom_ea(spu_context* ctx, uint32_t
+@@ -734,8 +844,8 @@ static SPU_NOINLINE_COLD void spu_atomic_diag_atom_ea(spu_context* ctx, uint32_t
      { static int s_ae = -1; static uint32_t s_aea;
        if (s_ae < 0) { const char* e = getenv("SPU_ATOM_EA");
          s_aea = e ? (uint32_t)strtoul(e, 0, 16) & ~127u : 0; s_ae = s_aea ? 1 : 0;
@@ -5636,7 +5638,7 @@ index b2cb61eb..c8063419 100644
        if (s_ae == 1 && ((uint32_t)ea & ~127u) == s_aea) {
            static int _n = 0, s_cap = -1;
            /* SPU_ATOM_EA_MAX=<n>: lines to print (default 48, 0 = unlimited). */
-@@ -933,6 +1041,7 @@ static int spu_mfc_light_on(void)
+@@ -933,6 +1043,7 @@ static int spu_mfc_light_on(void)
  static inline void spu_line_commit_consumers(uint32_t line)
  {
      if (__builtin_expect(!spu_commit_interest_test(line), 1)) return;
@@ -5644,7 +5646,7 @@ index b2cb61eb..c8063419 100644
      if (__atomic_load_n(&g_spu_parked_count, __ATOMIC_RELAXED))
          spu_taskset_line_committed(line);
      if (g_spu_line_commit_hook) g_spu_line_commit_hook(line);
-@@ -987,6 +1096,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -987,6 +1098,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
      uint32_t lsa = ctx->mfc_lsa & SPU_LS_MASK;
      uint8_t* ls  = &ctx->ls[lsa];
      uint8_t* mem = vm_base + ea;
@@ -5653,7 +5655,7 @@ index b2cb61eb..c8063419 100644
  
      if (spu_wrch_diag_on()) spu_atomic_diag_pre(ctx, cmd, ea);   /* fix 77 */
  
-@@ -1086,6 +1197,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1086,6 +1199,7 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
          if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
          ctx->atomic_stat = 4;
          spu_atom_trace(ctx, "GETLLAR", ea, (const uint8_t*)ls);
@@ -5661,7 +5663,7 @@ index b2cb61eb..c8063419 100644
          ctx->dbg_getllar++;
          /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
           * that nobody is releasing (a ticket lock, a counter barrier). Say so
-@@ -1139,6 +1251,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1139,6 +1253,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
                if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                    spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
              memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -5670,7 +5672,7 @@ index b2cb61eb..c8063419 100644
              /* A committing PUTLLC is a line write like any other, so every
               * PEER reservation on it is lost and its SPU takes SPU_EVENT_LR.
               * Silent, this is the same lost update the PPU half was added to
-@@ -1191,6 +1305,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
+@@ -1191,6 +1307,8 @@ static inline __attribute__((always_inline)) int spu_mfc_atomic_line(spu_context
            if (g_spu_lockguard_gate)   /* fix 77: 0 = SPU_LOCKGUARD unset */
                spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLUC"); }
          memcpy(mem, ls, MFC_ATOMIC_LINE);              /* unconditional store */
@@ -5679,7 +5681,7 @@ index b2cb61eb..c8063419 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1603,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1605,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -5747,7 +5749,7 @@ index b2cb61eb..c8063419 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1672,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1674,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -5796,7 +5798,7 @@ index b2cb61eb..c8063419 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -1978,7 +2197,50 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
+@@ -1978,7 +2199,50 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
  /* ===========================================================================
   * Channel read (returns value in the preferred word slot)
   * ===========================================================================*/
@@ -5847,7 +5849,7 @@ index b2cb61eb..c8063419 100644
  {
      spu_honour_stop_request(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-@@ -2119,7 +2381,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -2119,7 +2383,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  /* ===========================================================================
   * Channel count (rchcnt) -- how many entries can be read/written right now
   * ===========================================================================*/
@@ -5868,7 +5870,7 @@ index b2cb61eb..c8063419 100644
  {
      spu_honour_stop_request(ctx);
      /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
-@@ -2642,6 +2917,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2919,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -5958,7 +5960,7 @@ index b2cb61eb..c8063419 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3980,14 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3982,14 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -5973,7 +5975,7 @@ index b2cb61eb..c8063419 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4091,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4093,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);
@@ -6039,7 +6041,7 @@ index ae9ce6ac..0ceb010a 100644
  /* g_spu_coh_bits (spu_coh_bitmap.h) stays NULL until the first GETLLAR
   * anywhere. That keeps the PPU fast path off the bitmap entirely for a title
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index d2bc7bbf..d42821ec 100644
+index d2bc7bbf..426e61e9 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
 @@ -442,6 +442,15 @@ typedef struct spu_context {
@@ -6058,7 +6060,24 @@ index d2bc7bbf..d42821ec 100644
  } spu_context;
  
  /* event_status is written from more than one host thread: the SPU's own
-@@ -563,7 +572,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -549,6 +558,16 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+ #endif
+ #if defined(__ARM_NEON)
+ #include <arm_neon.h>     /* the quadword swap is one rev32 */
++#elif defined(__SSSE3__) && !defined(SPU_LS_X86_OFF)
++/* x86 with SSSE3 (the runtime and the lifted SPU code are built with -msse4.1): the quadword swap is one pshufb,
++ * and the _b accessors below use the LS base the caller loaded once, as on arm64 (2026-12-05: before, they were
++ * macros onto spu_ls_read128 / write128, so every access in a register region reloaded ctx->ls after any store). */
++#include <tmmintrin.h>
++#define SPU_LS_X86 1
++static inline __m128i spu__ls_swap(__m128i v)
++{
++    return _mm_shuffle_epi8(v, _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12));
++}
+ #endif
+ 
+ /* Debug probes of spu_ls_read128/write128, out of line: inlined they kept
+@@ -563,7 +582,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * words and ctx->image_id/policy_mode/ls cannot be kept in registers across
   * them. Three gates (probe word, image_id==2 && policy_mode, watch count) were
   * 4 loads and 3 branches per lqd in a retail title's hottest job; one is a
@@ -6072,7 +6091,7 @@ index d2bc7bbf..d42821ec 100644
  
  /* The diagnostic gates the inline helpers below read. Defined here rather than
   * in spu_channels.c, as one merged definition per program (selectany / weak),
-@@ -639,8 +653,10 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
+@@ -639,12 +663,16 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
  static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
  {
      u128 v;
@@ -6083,7 +6102,22 @@ index d2bc7bbf..d42821ec 100644
      lsa &= SPU_LS_MASK & ~0xFu;
      const uint8_t* p = &ctx->ls[lsa];
  #if defined(__ARM_NEON)
-@@ -756,9 +772,35 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+     vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(p)));     /* ldr q; rev32 */
++#elif defined(SPU_LS_X86)
++    _mm_storeu_si128((__m128i*)v._u8, spu__ls_swap(_mm_loadu_si128((const __m128i*)p)));
+ #elif SPU_LS_FAST
+     uint32_t w0, w1, w2, w3;
+     memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
+@@ -742,6 +770,8 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+     uint8_t* p = &ctx->ls[lsa];
+ #if defined(__ARM_NEON)
+     vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));   /* rev32; str q */
++#elif defined(SPU_LS_X86)
++    _mm_storeu_si128((__m128i*)p, spu__ls_swap(_mm_loadu_si128((const __m128i*)val._u8)));
+ #elif SPU_LS_FAST
+     uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
+     uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
+@@ -756,9 +786,55 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
          p[i*4 + 3] = (uint8_t)w;
      }
  #endif
@@ -6112,6 +6146,26 @@ index d2bc7bbf..d42821ec 100644
          spu_ls_write_diag(ctx, lsa, val);
 +#endif
  }
++#elif defined(SPU_LS_X86)
++static inline u128 spu_ls_read128_b(const spu_context* ctx, const uint8_t* lsb, uint32_t lsa)
++{
++#ifndef SPU_LS_NODIAG
++    if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
++        spu_ls_read_diag(ctx, lsa);
++#endif
++    u128 v;
++    _mm_storeu_si128((__m128i*)v._u8, spu__ls_swap(_mm_loadu_si128((const __m128i*)(lsb + (lsa & SPU_LS_MASK & ~0xFu)))));
++    return v;
++}
++static inline void spu_ls_write128_b(spu_context* ctx, uint8_t* lsb, uint32_t lsa, u128 val)
++{
++    lsa &= SPU_LS_MASK & ~0xFu;
++    _mm_storeu_si128((__m128i*)(lsb + lsa), spu__ls_swap(_mm_loadu_si128((const __m128i*)val._u8)));
++#ifndef SPU_LS_NODIAG
++    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
++        spu_ls_write_diag(ctx, lsa, val);
++#endif
++}
 +#else
 +#define spu_ls_read128_b(ctx, lsb, lsa)       spu_ls_read128((ctx), (lsa))
 +#define spu_ls_write128_b(ctx, lsb, lsa, val) spu_ls_write128((ctx), (lsa), (val))
@@ -7585,10 +7639,10 @@ index 09c982f9..f15e3edf 100644
  
 diff --git a/runtime/spu/spu_x86_rz.h b/runtime/spu/spu_x86_rz.h
 new file mode 100644
-index 00000000..f079711f
+index 00000000..6a96572c
 --- /dev/null
 +++ b/runtime/spu/spu_x86_rz.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,151 @@
 +/* spu_x86_rz.h -- SPU single precision on x86 with MXCSR at round toward zero + flush to zero + denormals are
 + * zero (SPU_FLOAT_RZ=1): the x86 counterpart of the NEON lean RZ forms above (the Mac's Edge Geometry speed-up).
 + *
@@ -7704,7 +7758,17 @@ index 00000000..f079711f
 +    if (__builtin_expect(!spu__x8_all4(ok), 0)) r = spu__x8rz_fix(r, ok, xa, y, zc, negp, negc, 2, a, b, c);
 +    return spu__x8_st(r);
 +}
++#ifdef SPU_FLOAT_RZ_ONLY
++/* Built for the RZ mode only (-DSPU_FLOAT_RZ_ONLY, as the arm64 build): the exact forms are not inlined at the
++ * op sites at all (only the fix-up still calls them out of line), which shrinks float-heavy lifted functions and
++ * drops a global load + branch per op. A constructor in every such unit forces the runtime into the mode for
++ * every run (spu_float_mode_enter), whatever SPU_FLOAT_RZ says. */
++extern int g_spu_float_rz_force;
++__attribute__((constructor, unused)) static void spu__x86rz_force(void) { g_spu_float_rz_force = 1; }
++#define SPU__RZ 1
++#else
 +#define SPU__RZ (g_spu_float_rz_on)
++#endif
 +SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fa(a, b, 0) : spu__x8_fa(a, b, 0); }
 +SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fa(a, b, 0x80000000u) : spu__x8_fa(a, b, 0x80000000u); }
 +SPU__X8_INLINE u128 spu_fm(u128 a, u128 b) { return SPU__RZ ? spu__x8rz_fm(a, b) : spu__x8_fm(a, b); }
@@ -7718,6 +7782,9 @@ index 00000000..f079711f
 +#undef SPU__RZ
 +#define SPU__ZP_DEFINED 1
 +#else
++#ifdef SPU_FLOAT_RZ_ONLY
++#error "SPU_FLOAT_RZ_ONLY on x86 needs the lean forms: build with -mfma (and AVX2)"
++#endif
 +/* no FMA3: the exact forms only (SPU_FLOAT_RZ=1 is ignored) */
 +SPU__X8_INLINE u128 spu_fa(u128 a, u128 b) { return spu__x8_fa(a, b, 0); }
 +SPU__X8_INLINE u128 spu_fs(u128 a, u128 b) { return spu__x8_fa(a, b, 0x80000000u); }
@@ -8211,10 +8278,10 @@ index 00000000..586673e4
 +#endif
 diff --git a/runtime/spu/tests/test_spu_float_rz_x86.c b/runtime/spu/tests/test_spu_float_rz_x86.c
 new file mode 100644
-index 00000000..dbee83e8
+index 00000000..1493bf25
 --- /dev/null
 +++ b/runtime/spu/tests/test_spu_float_rz_x86.c
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,118 @@
 +/* SPU_FLOAT_RZ on x86 (spu_x86_rz.h). Two checks, on the same random mix as test_spu_float_rz_exact.c (ordinary
 + * floats, the normal / extended-range boundaries, SPU zeros with fractions, all-ones mask words, anything):
 + *  1. the lean forms (g_spu_float_rz_on = 1, MXCSR round toward zero + FTZ + DAZ) are bit-identical to the
@@ -8223,6 +8290,7 @@ index 00000000..dbee83e8
 + *     else silently depends on the rounding mode): conversions, estimates, interpolate, compares, double precision.
 + * Build as the lifted SPU code is (x86-64, AVX2 + FMA3, no contraction), e.g. with clang-cl:
 + *   clang-cl /O2 -mavx2 -mfma /clang:-ffp-contract=off -I.. -I../.. -I../../.. -I../../../include test_spu_float_rz_x86.c
++ * and again with -DSPU_FLOAT_RZ_ONLY (the default lifted-code build since 2026-12-05).
 + */
 +#include "../spu_helpers.h"
 +#include <stdio.h>
@@ -8305,9 +8373,11 @@ index 00000000..dbee83e8
 +        cmp(8, "fms_zp", spu_fms_zp(a, b, c), wms, a, b, c);
 +        cmp(9, "fnms_zp", spu_fnms_zp(a, b, c), wnms, a, b, c);
 +        rn();
++#ifndef SPU_FLOAT_RZ_ONLY   /* an RZ-only build has no round-to-nearest path at the op sites */
 +        /* the default path is still exact in round to nearest */
 +        cmp(10, "fa (RN)", spu_fa(a, b), wa, a, b, c);
 +        cmp(11, "fma (RN)", spu_fma(a, b, c), wma, a, b, c);
++#endif
 +        /* mode independence of everything else, on float-like and on arbitrary words */
 +        for (int k = 0; k < 2; k++) {
 +            const u128 x = k ? rv_any() : a, y = k ? rv_any() : b, z = k ? rv_any() : c;

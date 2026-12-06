@@ -161,6 +161,19 @@ function Has-Avx2 {
     } catch { return $true }
 }
 
+function Has-Avx512 {
+    # PF_AVX512F_INSTRUCTIONS_AVAILABLE (41; false on Windows builds that do not know it). With AVX-512 the lifted SPU
+    # code gets 32 vector registers instead of 16 (DS_SPU_AVX512): Kiln 51 -> 59 fps on a 7950X3D (2026-12-05).
+    # Every CPU with AVX-512F that can run this has VL/BW/DQ too; the exe's own check tests all four.
+    # DSR_AVX512=0 builds without it.
+    if ($env:DSR_AVX512 -eq '0') { return $false }
+    if (-not (Has-Avx2)) { return $false }
+    try {
+        Add-Type -Namespace DsrSetup -Name Cpu -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool IsProcessorFeaturePresent(uint f);' -ErrorAction SilentlyContinue
+        return [DsrSetup.Cpu]::IsProcessorFeaturePresent(41)
+    } catch { return $false }
+}
+
 function Need-Venv { if (-not (Test-Path $Vpy)) { Fail 'no Python environment yet: run win\setup.ps1 venv first' } }
 
 function Disc-Key {
@@ -379,6 +392,7 @@ foreach ($s in $Steps) {
         $t = Get-Tools
         foreach ($d in @('hdd0', 'hdd1', 'logs', 'saves')) { New-Item -ItemType Directory -Force -Path (Join-Path $Root $d) | Out-Null }
         $avx2 = if (Has-Avx2) { 'ON' } else { 'OFF' }
+        $avx512 = if (Has-Avx512) { 'ON' } else { 'OFF' }
         # every lifted PPU unit at -O2, as mac/setup.sh does (~9% less PPU time, same results)
         $o2 = (Get-ChildItem (Join-Path $Root 'port\recompiled') -Filter 'ppu_recomp_*.cpp' |
                Where-Object { $_.BaseName -match '^ppu_recomp_\d+$' } |
@@ -390,7 +404,7 @@ foreach ($s in $Steps) {
             "-DCMAKE_MAKE_PROGRAM=`"$($t.ninja -replace '\\', '/')`"",
             "-DPS3RECOMP_DIR=`"$R/deps/ps3recomp`" -DRECOMP_DIR=`"$R/port/recompiled`" -DSPU_DIR=`"$R/port/spu`"",
             "-DCMAKE_C_COMPILER=`"$L/clang-cl.exe`" -DCMAKE_CXX_COMPILER=`"$L/clang-cl.exe`" -DCMAKE_LINKER=`"$L/lld-link.exe`"",
-            "-DCMAKE_RC_COMPILER=`"$L/llvm-rc.exe`" -DCMAKE_AR=`"$L/llvm-lib.exe`" -DDS_AVX2=$avx2 -DDS_PPU_O2_UNITS=`"$o2`""
+            "-DCMAKE_RC_COMPILER=`"$L/llvm-rc.exe`" -DCMAKE_AR=`"$L/llvm-lib.exe`" -DDS_AVX2=$avx2 -DDS_SPU_AVX512=$avx512 -DDS_PPU_O2_UNITS=`"$o2`""
         ) -join ' '
         $n = Jobs
         # one .cmd so the Visual Studio environment (Windows SDK headers and libraries) is set for both commands
@@ -399,7 +413,7 @@ foreach ($s in $Steps) {
         # DSR_CONFIGURE_ONLY=1: configure and stop (checks the toolchain and the cmake line without the long compile)
         if (-not $env:DSR_CONFIGURE_ONLY) { $lines += "`"$($t.ninja)`" -C `"$R/port/build`" -j $n || exit /b 6" }
         $lines | Set-Content $cmdFile -Encoding ASCII
-        Info "AVX2 $avx2, $n compile job(s)"
+        Info "AVX2 $avx2, AVX-512 $avx512, $n compile job(s)"
         & cmd.exe /d /c "`"$cmdFile`""
         $code = $LASTEXITCODE
         Remove-Item -Force $cmdFile -ErrorAction SilentlyContinue

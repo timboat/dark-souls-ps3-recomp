@@ -42,7 +42,15 @@ static const char* k_feature_names[] = {
     "SSE4.1",
     "FMA",
     "AVX2",
+    "AVX-512",
 };
+
+#if defined(DS_REQUIRE_AVX512)
+#include <immintrin.h>
+/* XGETBV is only reached after CPUID reported OSXSAVE; the target attribute lets clang emit it in this -mno-avx file */
+__attribute__((target("xsave"))) static unsigned long long xcr0(void) { return _xgetbv(0); }
+#define _xgetbv(n) xcr0()
+#endif
 
 static int missing_feature_mask(void)
 {
@@ -61,8 +69,18 @@ static int missing_feature_mask(void)
     if (max_leaf >= 7) {
         __cpuidex(regs, 7, 0);
         if (!(regs[1] & (1 << 5))) missing |= 1 << 2;   /* AVX2 */
+#if defined(DS_REQUIRE_AVX512)
+        /* DS_SPU_AVX512 build (setup picks it on a CPU that has it): EBX bits 16 F, 17 DQ, 30 BW, 31 VL, and the OS
+         * must save the opmask and ZMM state (XCR0 bits 1-2 and 5-7, with OSXSAVE = leaf 1 ECX bit 27). */
+        const unsigned need = (1u << 16) | (1u << 17) | (1u << 30) | (1u << 31);
+        if (((unsigned)regs[1] & need) != need || !(ecx & (1 << 27)) || (_xgetbv(0) & 0xE6) != 0xE6)
+            missing |= 1 << 3;
+#endif
     } else {
         missing |= 1 << 2;
+#if defined(DS_REQUIRE_AVX512)
+        missing |= 1 << 3;
+#endif
     }
 
     return missing;
@@ -75,7 +93,7 @@ static void report_and_exit(int missing)
     int i;
 
     message[0] = '\0';
-    for (i = 0; i < 3; ++i) {
+    for (i = 0; i < 4; ++i) {
         if (!(missing & (1 << i))) continue;
         const int n = lstrlenA(k_feature_names[i]);
         if ((size_t)n + 2 >= sizeof message - off) break;
@@ -89,12 +107,20 @@ static void report_and_exit(int missing)
     message[off] = '\0';
 
     char text[512];
-    snprintf(text, sizeof text,
-             "This copy of Dark Souls was built for a CPU with %s,\n"
-             "and this computer does not have it.\n\n"
-             "Rebuild without AVX2 (the win-release-sse41 preset,\n"
-             "-DDS_AVX2=OFF) and run that build instead.",
-             message);
+    if (missing == (1 << 3))   /* only AVX-512: a build made on another, newer PC */
+        snprintf(text, sizeof text,
+                 "This copy of Dark Souls was built for a CPU with %s,\n"
+                 "and this computer does not have it.\n\n"
+                 "Run SETUP.bat again on this computer: it builds for the CPU\n"
+                 "it runs on (or rebuild with -DDS_SPU_AVX512=OFF).",
+                 message);
+    else
+        snprintf(text, sizeof text,
+                 "This copy of Dark Souls was built for a CPU with %s,\n"
+                 "and this computer does not have it.\n\n"
+                 "Rebuild without AVX2 (the win-release-sse41 preset,\n"
+                 "-DDS_AVX2=OFF) and run that build instead.",
+                 message);
     MessageBoxA(NULL, text, "Unhollowed - CPU too old", MB_OK | MB_ICONERROR);
 
     /* Tell the launcher which instruction set was missing, so it can offer the

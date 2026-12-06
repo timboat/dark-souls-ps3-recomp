@@ -269,3 +269,39 @@ Same view, no profiler on (the vertex-fetch build: ~49-50 fps there).
   load and a full spin, 17.8 M batches, 0 differ (run 96).
 - Big Lodge's view, defaults: **60.0** (cap; run 97) from 55.0 (run 95). The render thread now has ~10% idle;
   fetch_many 14%, remap_build 11%, the upload memcpy 7.5%, the FIFO walk ~13% are what is left.
+
+### Fourth round (2026-12-05): the heavy areas -- Edge Geometry on x86
+
+Tour (guarded runs; warps from the Big Lodge save: `G 14 0 1400980` Blighttown, `G 10 1 -1` Burg, `G 14 1 -1`
+Demon Ruins / Izalith start, `G 15 1 1510980` Anor Londo, `G 18 0 -1` Kiln entrance). At 0848690 Blighttown, the
+Burg start and Anor Londo held 60; Izalith ~54 and the Kiln ~47. At the Kiln the six Edge workers were each 100%
+busy and the render thread ~76%: the lifted Edge job (image 36) is the limit, as on the Mac.
+
+- x86 RZ-only build (DS_SPU_RZ_ONLY, default ON with FMA; spu_x86_rz.h): the lifted SPU code is compiled with
+  -DSPU_FLOAT_RZ_ONLY, as the arm64 build: each float op is only the lean round-toward-zero form (no global flag
+  load + branch, no inlined exact form; the fix-up still calls the exact forms out of line), and the runtime always
+  runs SPU code with MXCSR at RZ + FTZ + DAZ (SPU_FLOAT_RZ=0 is ignored with a message). Exe -7 MB.
+  tests/test_spu_float_rz_x86.c passes both ways (500k vectors). Kiln 46.8 -> 50.7.
+- spu_context.h: SSSE3 local-store accessors on x86 (one pshufb for the quadword swap) and real `_b` forms that use
+  the region's LS base (`rg_ls`); they were macros onto spu_ls_read128 / write128, so every access in a register
+  region reloaded ctx->ls after any store. Kiln 51.3.
+- Then about half the Edge samples sat on stack loads / stores (tools/win_thread_sample.py `WTS_RIPS=<file>` writes
+  each sampled address; annotated with llvm-objdump): the lifted regions keep more SPU registers live than AVX2's 16
+  vector registers hold (arm64 has 32). DS_SPU_AVX512 builds the lifted SPU code with -mavx512f/vl/bw/dq: the same
+  128-bit operations, EVEX-encoded, with 32 registers. Kiln **59.2** (frames match the AVX2 build's within the
+  scene's own frame-to-frame change). win/setup.ps1 turns it on when the CPU has AVX-512 (Has-Avx512,
+  IsProcessorFeaturePresent 41; DSR_AVX512=0 opts out); win_cpu_guard.c checks F/DQ/BW/VL and the OS's ZMM state
+  (XCR0) for such a build and asks to run SETUP again on a CPU without it (exit 78).
+
+| View (standing) | 0848690 | RZ-only + LS (AVX2) | + AVX-512 |
+|---|---|---|---|
+| Kiln entrance | 46.8 | 51.3 | 59.2 |
+| Demon Ruins / Izalith start | 54.0 | 55.6 | 57.2 |
+
+AVX-512 helps only CPUs that have it (Zen 4 / Zen 5, Intel Ice Lake / Tiger Lake / Rocket Lake and Xeons); the
+other two changes help every x86 CPU. Not measured on the 3070 PC or the 1070 laptop yet.
+
+Found on the way, not from these changes: on the tour route (Blighttown and Burg with camera turns, then the
+Izalith start) the game stops ~35 s after arriving in Izalith -- two PPU threads call through objects whose
+function tables are zero (`bctr to NULL from func_0012C34C`), then the game's own assert path exits. The
+0848690 exe does the same on that route (run 107); warping straight to Izalith does not. Open.

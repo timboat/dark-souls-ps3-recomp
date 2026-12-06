@@ -221,6 +221,9 @@ if(WIN32)
     endif()
     if(DS_AVX2)
         target_compile_definitions(${PROJECT_NAME} PRIVATE DS_REQUIRE_AVX2)
+        if(DS_SPU_AVX512)   # the option is declared with the SPU flags below; -D sets it before this point
+            target_compile_definitions(${PROJECT_NAME} PRIVATE DS_REQUIRE_AVX512)
+        endif()
     endif()
 endif()
 
@@ -288,6 +291,21 @@ if(SPU_SOURCES)
                     set(DS_SPU_FMA_OPTS "-mavx2;-mfma;-ffp-contract=off")
                 endif()
                 list(APPEND DS_SPU_OPTS "-mfma")
+                # DS_SPU_RZ_ONLY (x86, default ON with FMA): as the arm64 build, the lifted SPU code keeps only the
+                # lean round-toward-zero forms at each float op (no global flag test, no inlined exact form; the
+                # fix-up still calls the exact forms out of line), and the runtime always runs SPU code in that mode.
+                # Kiln Edge workers were 6 x 100% busy on the 7950X3D (2026-12-05, docs/WINDOWS.md).
+                option(DS_SPU_RZ_ONLY "x86: lifted SPU code built for SPU_FLOAT_RZ=1 only" ON)
+                if(DS_SPU_RZ_ONLY)
+                    list(APPEND DS_SPU_OPTS "-DSPU_FLOAT_RZ_ONLY")
+                endif()
+                # DS_SPU_AVX512 (experiment, default OFF): the lifted SPU code with AVX-512 (F/VL/BW/DQ) for its 32
+                # vector registers; the 128-bit ops stay as they are, EVEX-encoded. ~half the Edge job's samples
+                # were on stack spills with AVX2's 16.
+                option(DS_SPU_AVX512 "x86: build the lifted SPU code for AVX-512 (32 vector registers)" OFF)
+                if(DS_SPU_AVX512)
+                    list(APPEND DS_SPU_OPTS "-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq")
+                endif()
                 if(MSVC)
                     list(APPEND DS_SPU_OPTS "/clang:-ffp-contract=off")
                 else()
