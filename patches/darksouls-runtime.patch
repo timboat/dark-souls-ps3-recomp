@@ -2680,7 +2680,7 @@ index 3d74415b..58b85938 100644
          snprintf(text, sizeof text,
              "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index 1c096137..42dcaeee 100644
+index 1c096137..4f885ef6 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
 @@ -22,7 +22,7 @@
@@ -2859,7 +2859,22 @@ index 1c096137..42dcaeee 100644
              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
                  const zdepth_t* z = &g.zdepths[zi];
                  if (z->location != ut.location || z->offset != ut.offset)
-@@ -11338,6 +11400,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -10950,8 +11012,12 @@ static int ld_vc_enabled(void)
+     if (on < 0) {
+         const char* e = getenv("LD_VCACHE");
+         /* The draw CSV and its vertex dumps read dc's converted vertices,
+-         * which a hit never fills. */
+-        on = (e && e[0] == '0') || getenv("RSX_DRAW_CSV") ? 0 : 1;
++         * which a hit never fills.
++         * Dark Souls: off unless LD_VCACHE=1. Its geometry is Edge output, rewritten in Edge's ring buffer
++         * every frame: at Firelink 1.7% of draws hit, while keying and validating the misses hashed ~24 MB of
++         * guest data a frame on the render thread (and filled the 256 MB arena). Off: 50.4 -> 54.2 fps at
++         * Big Lodge's view (docs/WINDOWS.md "Speed", 2026-12-05). */
++        on = (e && e[0] == '1') && !getenv("RSX_DRAW_CSV") ? 1 : 0;
+         if (on) g_ld_vc = (ld_vc_entry*)calloc(LD_VC_SLOTS, sizeof(ld_vc_entry));
+         if (!g_ld_vc) on = 0;
+         fprintf(stderr, "[vcache] converted-vertex cache %s\n", on ? "on" : "off");
+@@ -11338,6 +11404,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          indexed = (int)vc_hit->indexed;
      } else if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {
          g_ld_stats.group_drop_primitive++;
@@ -2876,7 +2891,7 @@ index 1c096137..42dcaeee 100644
          return;
      }
      u32 n_tri = vc_hit ? vc_hit->n_tri : indexed
-@@ -11742,7 +11814,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11742,7 +11818,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
           * depth read: try the zeta first. Before, the colour surface at the
           * same address was taken (zeros). */
          int zeta_pref = 0;
@@ -2885,7 +2900,7 @@ index 1c096137..42dcaeee 100644
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
                      g.zdepths[i].offset == t.offset &&
-@@ -11881,7 +11953,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11881,7 +11957,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                    fprintf(stderr, "\n");
                }
            } }
@@ -2894,7 +2909,7 @@ index 1c096137..42dcaeee 100644
              static u32 n_dbg = 0;
              if (PS3_LOG_FIRST(n_dbg, 24)) {
                  fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
-@@ -11934,7 +12006,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11934,7 +12010,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              /* Mirror the replay-proven depth-RT contract: address and format
               * must match, and the pass must have executed a depth-writing draw.
               * Clear-only zetas intentionally fall through to guest VRAM. */
@@ -2903,7 +2918,7 @@ index 1c096137..42dcaeee 100644
                  for (u32 i = 0; i < g.n_zdepths; i++)
                      if (g.zdepths[i].location == t.location &&
                          g.zdepths[i].offset == t.offset &&
-@@ -11971,7 +12043,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11971,7 +12047,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                      if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset &&
                          (current_zslot != 1 + i || self_zeta_read) &&
                          (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
@@ -2912,7 +2927,7 @@ index 1c096137..42dcaeee 100644
                          break;
                      }
              if (argb_slot) {
-@@ -11988,6 +12060,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11988,6 +12064,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              } else {
                  slots[u] = texture_srv_slot(&t);
                  if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
@@ -2931,7 +2946,7 @@ index 1c096137..42dcaeee 100644
                  if (slots[u] >= SRV_TEXTURE_BASE && slots[u] < SRV_TEXTURE_BASE + MAX_TEXTURES) {
                      const texcache_t* te = &g.textures[slots[u] - SRV_TEXTURE_BASE];
                      if (te->tp_state == 2 && te->tp_lod) {
-@@ -13812,6 +13896,72 @@ static void ld_rt_writeback_commit(void)
+@@ -13812,6 +13900,72 @@ static void ld_rt_writeback_commit(void)
      }
  }
  
@@ -3004,7 +3019,7 @@ index 1c096137..42dcaeee 100644
  static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
  {
      ID3D12Resource* rt = surface ? surface->tex : NULL;
-@@ -14374,6 +14524,11 @@ void rsx_live_draw_present(u32 buffer_id)
+@@ -14374,6 +14528,11 @@ void rsx_live_draw_present(u32 buffer_id)
                        g.surfaces[i].last_draw_generation,
                        g.surfaces[i].last_clear_generation);
            }
@@ -5250,7 +5265,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..cf7b8c42 100644
+index b2cb61eb..c8063419 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -5603,7 +5618,7 @@ index b2cb61eb..cf7b8c42 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -1978,7 +2197,21 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
+@@ -1978,7 +2197,50 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
  /* ===========================================================================
   * Channel read (returns value in the preferred word slot)
   * ===========================================================================*/
@@ -5621,11 +5636,40 @@ index b2cb61eb..cf7b8c42 100644
 +    }
 +    return spu_rdch_impl(ctx, channel);
 +}
++/* tools/patch_lifted_decloop.py: an SPU delay loop of k decrementer reads (Edge Geometry's backoff between polls
++ * of a busy resource, FMOD's mixer, four more images) waits here instead, as long as the loop takes on a PS3:
++ * DSR_DECLOOP_NS10 tenths of a ns an iteration (default 25: ai + rdch + ceq + brz, ~8 SPU cycles). Each
++ * emulated read costs ~40 ns on the host (QPC, two divides, the channel dispatch): Edge's 2400-read backoff
++ * took ~100 us instead of ~6 us. Only time differs; the lifted code then does the loop's last read itself.
++ * DSR_DECLOOP=0: do the k reads as before (A/B). */
++void spu_dec_delay(spu_context* ctx, uint32_t k)
++{
++    static int s_off = -1, s_ns10 = -1;
++    if (s_off < 0) { const char* e = getenv("DSR_DECLOOP"); s_off = (e && *e == '0') ? 1 : 0; }
++    if (s_ns10 < 0) { const char* e = getenv("DSR_DECLOOP_NS10"); s_ns10 = e ? atoi(e) : 25; if (s_ns10 < 0) s_ns10 = 0; }
++    if (s_off) {
++        for (uint32_t i = 0; i < k; i++) (void)spu_rdch(ctx, SPU_RdDec);
++        return;
++    }
++    spu_honour_stop_request(ctx);
++    const uint64_t want = (uint64_t)k * (uint64_t)s_ns10 / 10u;
++    if (!want) return;
++    const uint64_t t0 = spu_host_ns();
++    do {
++        for (int i = 0; i < 4; i++) {
++#if defined(__x86_64__) || defined(__i386__)
++            __builtin_ia32_pause();
++#elif defined(__aarch64__)
++            __asm__ __volatile__("yield");
++#endif
++        }
++    } while (spu_host_ns() - t0 < want);
++}
 +static u128 spu_rdch_impl(spu_context* ctx, uint32_t channel)
  {
      spu_honour_stop_request(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-@@ -2119,7 +2352,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -2119,7 +2381,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  /* ===========================================================================
   * Channel count (rchcnt) -- how many entries can be read/written right now
   * ===========================================================================*/
@@ -5646,7 +5690,7 @@ index b2cb61eb..cf7b8c42 100644
  {
      spu_honour_stop_request(ctx);
      /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
-@@ -2642,6 +2888,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2917,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -5736,7 +5780,7 @@ index b2cb61eb..cf7b8c42 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3951,14 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +3980,14 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -5751,7 +5795,7 @@ index b2cb61eb..cf7b8c42 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4062,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4091,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);

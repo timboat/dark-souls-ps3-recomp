@@ -12,6 +12,7 @@ Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is
      Lua's error recovery)
   4. FMOD's DSP plugins + dev_flash codecs, lifted position-independent (lift_ls_overlays.py); extra
      callback entries from port/spu_lsovl_db / logs/lsdump when present
+  5. patch_lifted_decloop.py: SPU decrementer delay loops wait once, as long as on a PS3 (all SPU sources)
 
   python tools/lift_all.py [--jobs N] [--force] [--dev-flash DIR]
 
@@ -89,6 +90,8 @@ def main():
              if os.path.isfile(p)]
     run([py, 'tools/lift_ls_overlays.py', 'deps/ps3recomp', 'logs/lsdump', 'port/spu/images', 'port/spu']
         + (['--extra'] + extra if extra else []))
+    # after the overlays: two of the delay loops are in FMOD plugin code
+    run([py, 'tools/patch_lifted_decloop.py', 'port/spu'])
     print('==> lift done', flush=True)
 
 

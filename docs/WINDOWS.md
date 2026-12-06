@@ -232,3 +232,25 @@ old exe again after the new one); after **46.3** (run 85), +17-20%. Without the 
 ~49 (run 87). After it the six Edge workers are ~100% busy and the render thread ~98% (fetch_many 12%):
 the next limits are Edge's per-job cost on x86 (the Mac's NEON-only SPU helpers: shli/shlhi/rotmi/rotmhi,
 frest/frsqest, constant shifts -- check their x86 forms) and the renderer's remaining per-draw work.
+
+### Second round (2026-12-05): Edge's backoff, and the vertex cache
+
+Same view, no profiler on (the vertex-fetch build: ~49-50 fps there).
+- **Edge's backoff loop** (LS 0x6BC-0x6C0 in the Edge job): between polls of a busy resource it reads the
+  decrementer 2400 times and keeps nothing. ~6 us on a PS3; here every read was a channel dispatch,
+  QueryPerformanceCounter and two 64-bit divides (~40 ns), so ~100 us a backoff and ~14% of the Edge workers'
+  samples in spu_rdch / RtlQueryPerformanceCounter. tools/patch_lifted_decloop.py (run by lift_all.py after the
+  overlays) rewrites every such loop (6: Edge, FMOD's mixer, spu_0011/0012 and their overlays) into one wait of
+  the PS3's length (runtime spu_dec_delay, DSR_DECLOOP_NS10 = 25 tenths of a ns an iteration) plus the loop's
+  final register state: the counter + k in all four words, one real decrementer read, the compare.
+  tools/test_patch_lifted_decloop.py checks it against the loop (4000 cases, planted bugs caught).
+  DSR_DECLOOP=0 = the old reads. A/B: 50.8 vs 50.0 (runs 89 / 90) -- within noise: the workers were waiting on
+  the renderer either way (Edge's resource is ring-buffer space the RSX frees). Kept: exact, and the wait no
+  longer hammers QPC. Audio 0 underruns, 0% silent.
+- **The converted-vertex cache** (Demon's Souls fix 48/49) is now off by default for this port (LD_VCACHE=1 turns
+  it on). LD_VCACHE_STATS / LD_RSTATS at the view: 6.3k hits against 361k misses per 300 frames (1.7%), and
+  ~24 MB of guest data hashed a frame (index keys 1.8 MB, source validation 22.3 MB) with the 256 MB arena full:
+  Dark Souls' geometry is Edge output, rewritten every frame. Off: 50.4 -> 54.2 (run 92); a slow full spin holds
+  60 in the other directions either way. Every draw then takes the fetch path the misses already took.
+- With both (defaults, run 95): **54.2-55.8, median ~55.0** at the view that was ~39 at the start of the day.
+  Still render-thread bound (~97%): vertex fetch + remap + index walk ~40% of it, the FIFO walk ~12%.
