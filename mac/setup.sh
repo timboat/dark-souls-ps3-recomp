@@ -242,6 +242,8 @@ for s in $steps; do
         "$VPY" tools/patch_lifted_fps.py port/recompiled || fail "patch_lifted_fps.py failed"
         # the game's setjmp / longjmp that really jump (Lua errors after the first bonfire rest; docs/NOTES.md)
         "$VPY" tools/patch_lifted_sjlj.py port/recompiled || fail "patch_lifted_sjlj.py failed"
+        # the HighGraphics task queue looks again after a blocking wait (a race that corrupted it; docs/WINDOWS.md)
+        "$VPY" tools/patch_lifted_hgq.py port/recompiled || fail "patch_lifted_hgq.py failed"
         # FMOD's DSP plugins + the dev_flash MP3/ATRAC codecs, lifted position-independent from their ELFs (they run
         # wherever FMOD loads them); LS dumps from DSR_DIAG=1 runs (logs/lsdump) only add callback entries
         mkdir -p logs/lsdump

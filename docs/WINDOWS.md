@@ -304,4 +304,23 @@ other two changes help every x86 CPU. Not measured on the 3070 PC or the 1070 la
 Found on the way, not from these changes: on the tour route (Blighttown and Burg with camera turns, then the
 Izalith start) the game stops ~35 s after arriving in Izalith -- two PPU threads call through objects whose
 function tables are zero (`bctr to NULL from func_0012C34C`), then the game's own assert path exits. The
-0848690 exe does the same on that route (run 107); warping straight to Izalith does not. Open.
+0848690 exe does the same on that route (run 107); warping straight to Izalith does not.
+
+#### The Izalith stop: a race in the HighGraphics task queue (2026-12-06)
+
+- The three stops had one signature: the "HG_Watchdog" worker's non-blocking pop (func_00D4C74C, r4 = 0) took a
+  NULL head (r3 = 0xFFFFFFDC = NULL - 0x24), and HighGraphics then called through zeroed objects. The queue: an
+  lwmutex at obj+0x30 + 8, a manual-reset "not empty" event at obj+0x58 (func_00C28EB8 waits on a sys_cond and
+  returns as soon as it is woken; func_00C28CF8 sets / resets it, waking with sys_cond_signal_all), a list sentinel
+  at obj+0x8C (+4 = head; a task is node - 0x24). Consumers: HighGraphics' blocking pop (func_00EEBB68, r4 = 1) and
+  the worker's peek / pop (func_00EEBD20, r4 = 0).
+- The blocking pop and peek wait on the event when the list is empty, relock, and take the head without looking
+  again. If the worker's non-blocking pop takes the pushed task between the event set and the woken consumer's
+  relock (and resets the event), the woken one "takes" the sentinel as a task, and the lists are garbage from
+  then on. Our sys_cond_wait has no spurious returns (per-waiter records), so it is this interleaving, which a
+  PS3 rarely produces and a PC with a core per thread can.
+- tools/patch_lifted_hgq.py (lift_all.py and mac/setup.sh run it): after the relock an empty list goes back to
+  the wait; nothing else changes. Each re-wait prints "[hgq] ... woke to an empty queue".
+- Not confirmed: the stop did not come back today on the same route -- 0 of 6 runs without the fix (2 of them
+  with the game held to 8 logical CPUs), 0 of 3 with it, and no "[hgq]" line yet. It stays open until a run
+  either prints "[hgq]" or stops again with the fix in.

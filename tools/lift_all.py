@@ -9,7 +9,7 @@ Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is
   3. the lifted-code patches, all idempotent: patch_lifted_jq.py (job queue push/sync -> runtime),
      patch_lifted_regions.py (Edge's loops as C loops), patch_lifted_zp.py (zero-product float sites),
      patch_lifted_fps.py (DSR_60FPS frame pacing), patch_lifted_sjlj.py (setjmp / longjmp that really jump:
-     Lua's error recovery)
+     Lua's error recovery), patch_lifted_hgq.py (the HighGraphics task queue re-checked after a wait)
   4. FMOD's DSP plugins + dev_flash codecs, lifted position-independent (lift_ls_overlays.py); extra
      callback entries from port/spu_lsovl_db / logs/lsdump when present
   5. patch_lifted_decloop.py: SPU decrementer delay loops wait once, as long as on a PS3 (all SPU sources)
@@ -83,6 +83,7 @@ def main():
         run([py, 'tools/patch_lifted_outline.py', EDGE_JOB])
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_sjlj.py', 'port/recompiled'])
+    run([py, 'tools/patch_lifted_hgq.py', 'port/recompiled'])
 
     print('==> FMOD plugins, position-independent', flush=True)
     os.makedirs('logs/lsdump', exist_ok=True)
