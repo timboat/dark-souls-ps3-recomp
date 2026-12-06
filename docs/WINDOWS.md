@@ -254,3 +254,18 @@ Same view, no profiler on (the vertex-fetch build: ~49-50 fps there).
   60 in the other directions either way. Every draw then takes the fetch path the misses already took.
 - With both (defaults, run 95): **54.2-55.8, median ~55.0** at the view that was ~39 at the start of the day.
   Still render-thread bound (~97%): vertex fetch + remap + index walk ~40% of it, the FIFO walk ~12%.
+
+### Third round (2026-12-05): the index walk -- Big Lodge's view at 60
+
+- fetch_batches_hoisted walked each indexed batch one index at a time (byte decode, restart test,
+  push_compact_ref with its capacity test): ~10% of the render thread. ld_idx_push_fast (rsx_live_draw.c, SSE4.1):
+  capacity reserved once per batch, then 8 u16 (or 4 u32) indices per step -- pshufb swap, widen, store the
+  {vertex_id, base_index} pairs; a block holding the restart index takes the scalar steps, so its cut lands at the
+  same position (a u16 index never matches a restart value above 0xFFFF, as in the scalar u32 compare). Contiguous
+  batches only; the rest keep the scalar walk.
+- write_topology_indices for triangle lists: the occurrence map copied (or the identity) instead of a call into
+  rsx_vertex_compact.c per index (~5%).
+- Checked in game with LD_FETCH_CHECK=1 (both walks on every contiguous batch, the scalar result used): title,
+  load and a full spin, 17.8 M batches, 0 differ (run 96).
+- Big Lodge's view, defaults: **60.0** (cap; run 97) from 55.0 (run 95). The render thread now has ~10% idle;
+  fetch_many 14%, remap_build 11%, the upload memcpy 7.5%, the FIFO walk ~13% are what is left.

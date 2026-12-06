@@ -2680,7 +2680,7 @@ index 3d74415b..58b85938 100644
          snprintf(text, sizeof text,
              "    float d%u = %s.SampleLevel(rsx_samp[%u], (base + float2(%s, %s)) / size, 0.0).r;\n"
 diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
-index 1c096137..4f885ef6 100644
+index 1c096137..2b97c96e 100644
 --- a/libs/video/rsx_live_draw.c
 +++ b/libs/video/rsx_live_draw.c
 @@ -22,7 +22,7 @@
@@ -2859,7 +2859,185 @@ index 1c096137..4f885ef6 100644
              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
                  const zdepth_t* z = &g.zdepths[zi];
                  if (z->location != ut.location || z->offset != ut.offset)
-@@ -10950,8 +11012,12 @@ static int ld_vc_enabled(void)
+@@ -8917,6 +8979,102 @@ static void fetch_batches(void)
+         }
+ }
+ 
++/* fetch_batches_hoisted's index walk, eight u16 (or four u32) indices at a time: byte swap, widen, store the
++ * {vertex_id, base_index} pairs; a block holding the restart index takes the scalar steps (its cut is recorded
++ * at the same position). The same refs and cuts as the scalar loop below it (LD_FETCH_CHECK=1 runs both on every
++ * contiguous batch and counts differences; 2026-12-05: ~10% of the render thread at Firelink was this walk,
++ * one call, capacity test and byte decode per index). */
++#if defined(__SSE4_1__)
++#include <smmintrin.h>
++#endif
++static int ld_idx_push_scalar1(const u8* s, int is_u32, u32 base_index, int restart_en, u32 restart_val, u32* n)
++{
++    const u32 index = is_u32
++        ? (((u32)s[0] << 24) | ((u32)s[1] << 16) | ((u32)s[2] << 8) | s[3])
++        : (u32)((s[0] << 8) | s[1]);
++    if (restart_en && index == restart_val) {
++        if (!rsx_restart_cut_push(&dc.cuts, &dc.n_cuts, &dc.cap_cuts, *n)) {
++            dc.fetch_ok = 0;
++            return 0;
++        }
++        return 1;
++    }
++    dc.refs[*n].vertex_id = index;
++    dc.refs[*n].base_index = base_index;
++    (*n)++;
++    return 1;
++}
++static int ld_idx_push_fast(const u8* src, u32 count, int is_u32, u32 base_index, int restart_en, u32 restart_val)
++{
++    if ((u64)dc.n_refs + count > dc.cap_refs) {
++        u64 cap = dc.cap_refs ? dc.cap_refs : 4096u;
++        while (cap < (u64)dc.n_refs + count) cap *= 2u;
++        if (cap > 0xFFFFFFFFull) { dc.fetch_ok = 0; return 0; }
++        rsx_vertex_ref* refs = (rsx_vertex_ref*)realloc(dc.refs, (size_t)cap * sizeof(*refs));
++        if (!refs) { dc.fetch_ok = 0; return 0; }
++        dc.refs = refs;
++        dc.cap_refs = (u32)cap;
++    }
++    u32 n = dc.n_refs, i = 0;
++#if defined(__SSE4_1__)
++    const __m128i vb = _mm_set1_epi32((int)base_index);
++    if (!is_u32) {
++        /* a u16 index never equals a restart value above 0xFFFF (the scalar compare is on u32) */
++        const int r16 = restart_en && restart_val <= 0xFFFFu;
++        const __m128i sw = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++        const __m128i rv = _mm_set1_epi16((short)(u16)restart_val);
++        for (; i + 8u <= count; i += 8u) {
++            const __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 2u)), sw);
++            if (r16 && _mm_movemask_epi8(_mm_cmpeq_epi16(x, rv))) {
++                for (u32 k = 0; k < 8u; k++)
++                    if (!ld_idx_push_scalar1(src + (size_t)(i + k) * 2u, 0, base_index, restart_en, restart_val, &n)) {
++                        dc.n_refs = n; return 0;
++                    }
++                continue;
++            }
++            const __m128i lo = _mm_cvtepu16_epi32(x), hi = _mm_cvtepu16_epi32(_mm_srli_si128(x, 8));
++            __m128i* o = (__m128i*)(dc.refs + n);
++            _mm_storeu_si128(o + 0, _mm_unpacklo_epi32(lo, vb));
++            _mm_storeu_si128(o + 1, _mm_unpackhi_epi32(lo, vb));
++            _mm_storeu_si128(o + 2, _mm_unpacklo_epi32(hi, vb));
++            _mm_storeu_si128(o + 3, _mm_unpackhi_epi32(hi, vb));
++            n += 8u;
++        }
++    } else {
++        const __m128i sw = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++        const __m128i rv = _mm_set1_epi32((int)restart_val);
++        for (; i + 4u <= count; i += 4u) {
++            const __m128i x = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)), sw);
++            if (restart_en && _mm_movemask_epi8(_mm_cmpeq_epi32(x, rv))) {
++                for (u32 k = 0; k < 4u; k++)
++                    if (!ld_idx_push_scalar1(src + (size_t)(i + k) * 4u, 1, base_index, restart_en, restart_val, &n)) {
++                        dc.n_refs = n; return 0;
++                    }
++                continue;
++            }
++            __m128i* o = (__m128i*)(dc.refs + n);
++            _mm_storeu_si128(o + 0, _mm_unpacklo_epi32(x, vb));
++            _mm_storeu_si128(o + 1, _mm_unpackhi_epi32(x, vb));
++            n += 4u;
++        }
++    }
++#endif
++    const u32 esz = is_u32 ? 4u : 2u;
++    for (; i < count; i++)
++        if (!ld_idx_push_scalar1(src + (size_t)i * esz, is_u32, base_index, restart_en, restart_val, &n)) {
++            dc.n_refs = n; return 0;
++        }
++    dc.n_refs = n;
++    return 1;
++}
++static int ld_fetch_check(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_FETCH_CHECK"); on = (e && *e == '1') ? 1 : 0; }
++    return on;
++}
++static u64 g_ld_fetch_checked, g_ld_fetch_bad;
++
+ static void fetch_batches_hoisted(
+     const rsx_vertex_layout_plan* layout, int packed_payload)
+ {
+@@ -8950,6 +9108,30 @@ static void fetch_batches_hoisted(
+                 contiguous = guest_ptr(
+                     index_array.location, (u32)start64, (u32)bytes64);
+             }
++            if (contiguous && !ld_fetch_check()) {
++                ld_idx_push_fast(contiguous, count, index_array.is_u32, base_index,
++                                 restart_enabled, restart_value);
++                continue;
++            }
++            /* LD_FETCH_CHECK=1: the fast walk first, its refs and cuts kept aside, then the scalar walk below,
++             * compared after it (the scalar result is the one used). */
++            u32 chk_n0 = dc.n_refs, chk_c0 = dc.n_cuts, chk_fn = 0, chk_fc = 0;
++            int chk_ok = 1;
++            rsx_vertex_ref* chk_refs = NULL;
++            u32* chk_cuts = NULL;
++            if (contiguous) {
++                chk_ok = ld_idx_push_fast(contiguous, count, index_array.is_u32, base_index,
++                                          restart_enabled, restart_value) && dc.fetch_ok;
++                chk_fn = dc.n_refs - chk_n0;
++                chk_fc = dc.n_cuts - chk_c0;
++                chk_refs = (rsx_vertex_ref*)malloc((size_t)(chk_fn ? chk_fn : 1) * sizeof(*chk_refs));
++                chk_cuts = (u32*)malloc((size_t)(chk_fc ? chk_fc : 1) * sizeof(u32));
++                if (chk_refs && chk_fn) memcpy(chk_refs, dc.refs + chk_n0, (size_t)chk_fn * sizeof(*chk_refs));
++                if (chk_cuts && chk_fc) memcpy(chk_cuts, dc.cuts + chk_c0, (size_t)chk_fc * sizeof(u32));
++                dc.n_refs = chk_n0;
++                dc.n_cuts = chk_c0;
++                dc.fetch_ok = 1;
++            }
+             for (u32 i = 0; i < count && dc.fetch_ok; i++) {
+                 const u32 source_offset =
+                     index_array.offset + (first + i) * element_size;
+@@ -8977,6 +9159,22 @@ static void fetch_batches_hoisted(
+                 }
+                 push_compact_ref(index, base_index);
+             }
++            if (contiguous) {
++                const int same = chk_refs && chk_cuts && chk_ok == dc.fetch_ok &&
++                    dc.n_refs - chk_n0 == chk_fn && dc.n_cuts - chk_c0 == chk_fc &&
++                    (!chk_fn || !memcmp(chk_refs, dc.refs + chk_n0, (size_t)chk_fn * sizeof(*chk_refs))) &&
++                    (!chk_fc || !memcmp(chk_cuts, dc.cuts + chk_c0, (size_t)chk_fc * sizeof(u32)));
++                g_ld_fetch_checked++;
++                if (!same && g_ld_fetch_bad++ < 16)
++                    fprintf(stderr, "[fetch-check] MISMATCH batch of %u (%s, restart %d %08X): fast %u refs %u cuts, scalar %u refs %u cuts\n",
++                            count, index_array.is_u32 ? "u32" : "u16", restart_enabled, restart_value,
++                            chk_fn, chk_fc, dc.n_refs - chk_n0, dc.n_cuts - chk_c0);
++                if ((g_ld_fetch_checked & 0xFFFFFu) == 0)
++                    fprintf(stderr, "[fetch-check] %llu index batches compared, %llu differ\n",
++                            (unsigned long long)g_ld_fetch_checked, (unsigned long long)g_ld_fetch_bad);
++                free(chk_refs);
++                free(chk_cuts);
++            }
+         }
+     }
+ 
+@@ -10733,8 +10931,18 @@ static void write_topology_indices(u32 prim, u32* indices)
+     case PRIM_TRIANGLES: {
+         const u32 count =
+             dc.n_source_refs - dc.n_source_refs % 3u;
+-        for (u32 occurrence = 0; occurrence < count; occurrence++)
+-            indices[write++] = topology_vertex_index(occurrence);
++        /* topology_vertex_index for every occurrence in order: the occurrence map itself, or the identity
++         * (a call into rsx_vertex_compact.c per index was ~5% of the render thread at Firelink). */
++        if (!dc.refs_remapped) {
++            for (u32 occurrence = 0; occurrence < count; occurrence++)
++                indices[occurrence] = occurrence;
++        } else if (count <= dc.ref_remap.occurrence_capacity) {
++            memcpy(indices, dc.ref_remap.occurrence_to_unique, (size_t)count * sizeof(u32));
++        } else {
++            for (u32 occurrence = 0; occurrence < count; occurrence++)
++                indices[occurrence] = topology_vertex_index(occurrence);
++        }
++        write = count;
+         break;
+     }
+     case PRIM_TRIANGLE_STRIP:
+@@ -10950,8 +11158,12 @@ static int ld_vc_enabled(void)
      if (on < 0) {
          const char* e = getenv("LD_VCACHE");
          /* The draw CSV and its vertex dumps read dc's converted vertices,
@@ -2874,7 +3052,7 @@ index 1c096137..4f885ef6 100644
          if (on) g_ld_vc = (ld_vc_entry*)calloc(LD_VC_SLOTS, sizeof(ld_vc_entry));
          if (!g_ld_vc) on = 0;
          fprintf(stderr, "[vcache] converted-vertex cache %s\n", on ? "on" : "off");
-@@ -11338,6 +11404,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11338,6 +11550,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
          indexed = (int)vc_hit->indexed;
      } else if (!rsx_vertex_topology_plan(prim, dc.refs_remapped, &indexed)) {
          g_ld_stats.group_drop_primitive++;
@@ -2891,7 +3069,7 @@ index 1c096137..4f885ef6 100644
          return;
      }
      u32 n_tri = vc_hit ? vc_hit->n_tri : indexed
-@@ -11742,7 +11818,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11742,7 +11964,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
           * depth read: try the zeta first. Before, the colour surface at the
           * same address was taken (zeros). */
          int zeta_pref = 0;
@@ -2900,7 +3078,7 @@ index 1c096137..4f885ef6 100644
              for (u32 i = 0; i < g.n_zdepths; i++)
                  if (g.zdepths[i].location == t.location &&
                      g.zdepths[i].offset == t.offset &&
-@@ -11881,7 +11957,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11881,7 +12103,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                    fprintf(stderr, "\n");
                }
            } }
@@ -2909,7 +3087,7 @@ index 1c096137..4f885ef6 100644
              static u32 n_dbg = 0;
              if (PS3_LOG_FIRST(n_dbg, 24)) {
                  fprintf(stderr, "[alias-miss] tex %u:0x%08X fmt=0x%02X %ux%u target=%u surf:",
-@@ -11934,7 +12010,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11934,7 +12156,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              /* Mirror the replay-proven depth-RT contract: address and format
               * must match, and the pass must have executed a depth-writing draw.
               * Clear-only zetas intentionally fall through to guest VRAM. */
@@ -2918,7 +3096,7 @@ index 1c096137..4f885ef6 100644
                  for (u32 i = 0; i < g.n_zdepths; i++)
                      if (g.zdepths[i].location == t.location &&
                          g.zdepths[i].offset == t.offset &&
-@@ -11971,7 +12047,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11971,7 +12193,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
                      if (g.zdepths[i].location == t.location && g.zdepths[i].offset == t.offset &&
                          (current_zslot != 1 + i || self_zeta_read) &&
                          (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
@@ -2927,7 +3105,7 @@ index 1c096137..4f885ef6 100644
                          break;
                      }
              if (argb_slot) {
-@@ -11988,6 +12064,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+@@ -11988,6 +12210,18 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
              } else {
                  slots[u] = texture_srv_slot(&t);
                  if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
@@ -2946,7 +3124,7 @@ index 1c096137..4f885ef6 100644
                  if (slots[u] >= SRV_TEXTURE_BASE && slots[u] < SRV_TEXTURE_BASE + MAX_TEXTURES) {
                      const texcache_t* te = &g.textures[slots[u] - SRV_TEXTURE_BASE];
                      if (te->tp_state == 2 && te->tp_lod) {
-@@ -13812,6 +13900,72 @@ static void ld_rt_writeback_commit(void)
+@@ -13812,6 +14046,72 @@ static void ld_rt_writeback_commit(void)
      }
  }
  
@@ -3019,7 +3197,7 @@ index 1c096137..4f885ef6 100644
  static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface)
  {
      ID3D12Resource* rt = surface ? surface->tex : NULL;
-@@ -14374,6 +14528,11 @@ void rsx_live_draw_present(u32 buffer_id)
+@@ -14374,6 +14674,11 @@ void rsx_live_draw_present(u32 buffer_id)
                        g.surfaces[i].last_draw_generation,
                        g.surfaces[i].last_clear_generation);
            }
