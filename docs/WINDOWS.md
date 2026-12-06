@@ -201,3 +201,34 @@ Built from the good parts of PR #2 (huanghuangdaquan-beep), reviewed and reworke
   deps / venv / game / firmware / decrypt / toolkit in a scratch clone from the real disc image; the build step's
   configure (DSR_CONFIGURE_ONLY); the launcher on a stubbed copy (status, env, SET UP). A full SETUP.bat run to
   PLAY is for the 3070 PC.
+
+## Speed on Windows (2026-12-05)
+
+Measured on the 7950X3D + RTX 4090 (guarded runs), the user's character Big Lodge loaded at Firelink
+(`logs/path_lodge_stand.txt`: LOAD GAME, 6th slot, stand). Facing the cliff and the far ruins the build ran at
+**~39-40 fps** (the Mac holds 60 there); the other directions of a slow camera spin, 56-60.
+
+Where the time went (`tools/win_thread_sample.py`: per-thread CPU, and a RIP sampler named from the linker
+map / DLL exports):
+- **rsx render ~95% busy**, over half of it vertex fetching: `rsx_vertex_fetch_many` 24%, `rsx_vertex_remap_build`
+  13%, `fetch_batches_hoisted` 7.5%, `ld_vc_hash` 5%. Both functions had fast paths for arm64 only (NEON, Demon's
+  Souls fix 135 / Mac fifth round); x86 ran the scalar per-component loop and the hash-table remap.
+- Edge workers ~77% busy (6, the cap: each is one of the six SPU numbers Edge keeps per-SPU state for), ~100
+  us/job (Mac: 63). A quarter of their time waiting for jobs.
+- One "spu job" thread at 100% = FMOD's SPURS mixer polling its job counters (spu_llar_pollset): on Windows the
+  idle backoff is SwitchToThread / Sleep(0), which return at once when cores are free. Costs a core, not frames,
+  on 16 cores.
+
+**Fix: the x86 fast paths** (libs/video/rsx_vertex_compact.c, SSE4.1; the runtime is built with -msse4.1). The NEON
+forms lane for lane: pshufb byte swaps, pmovzx/pmovsx widening, cvtdq2ps, divps, blendvps for the 0,0,0,1 defaults;
+the element list once per draw; the dense stamped-array remap (one base, ids within 2^20) instead of the hash table,
+with an SSE4.1 range scan. The arm64 code is unchanged. Exact: tests/test_vertex_fetch_plan.c (fetch_many against
+fetch_one, 6000 random plans, both PS3_S1_D3D modes) and a new tests/test_vertex_remap.c (20000 random lists
+against a first-use-order reference), both with and without -msse4.1; planted bugs (byte swap, SNORM divisor, lane
+mask, element off-by-one, remap minimum) all caught.
+
+A/B at Big Lodge's view, same route, SPU_JOBPROF=5 on both, last 70 s: before 38.7 (run 84) / 39.7 (run 86, the
+old exe again after the new one); after **46.3** (run 85), +17-20%. Without the job profiler the new build holds
+~49 (run 87). After it the six Edge workers are ~100% busy and the render thread ~98% (fetch_many 12%):
+the next limits are Edge's per-job cost on x86 (the Mac's NEON-only SPU helpers: shli/shlhi/rotmi/rotmhi,
+frest/frsqest, constant shifts -- check their x86 forms) and the renderer's remaining per-draw work.
