@@ -1,6 +1,6 @@
 @echo off
 rem Unhollowed - Dark Souls native port (BLUS-30782 via ps3recomp): play on Windows.
-rem Build it first with build.bat (see docs/WINDOWS.md).
+rem Set it up first with SETUP.bat (or build.bat in a developer tree; see docs/WINDOWS.md).
 rem
 rem Controls: a controller (XInput: Xbox pads, or a PlayStation pad through Steam / DS4Windows), or
 rem keyboard + mouse:
@@ -30,7 +30,7 @@ if "%D:~-1%"=="\" set "D=%D:~0,-1%"
 set "EXE=%D%\port\build\DarkSoulsRecomp.exe"
 set "EBOOT=%D%\game\PS3_GAME\USRDIR\EBOOT.elf"
 if not exist "%EXE%" (
-  echo DarkSoulsRecomp.exe is not built yet: run build.bat first.
+  echo DarkSoulsRecomp.exe is not built yet: run SETUP.bat first.
   if not defined DSR_LAUNCHER pause
   exit /b 1
 )
@@ -105,7 +105,12 @@ echo Starting Dark Souls (the logos and first load take about a minute)...
 cd /d "%D%"
 "%EXE%" "%EBOOT%" > "%D%\logs\last_run_out.txt" 2> "%D%\logs\last_run_err.txt"
 set "CODE=%errorlevel%"
-if not "%CODE%"=="0" (
+if "%CODE%"=="78" (
+  echo.
+  echo This build needs a CPU with AVX2, FMA and SSE4.1. Run SETUP.bat build again: on a CPU without AVX2 it
+  echo builds the SSE4.1 version.
+  if not defined DSR_LAUNCHER pause
+) else if not "%CODE%"=="0" (
   echo.
   echo Dark Souls stopped with code %CODE%. The log is logs\last_run_err.txt.
   if not defined DSR_LAUNCHER pause

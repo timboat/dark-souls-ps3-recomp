@@ -4174,6 +4174,160 @@ index 00000000..0fc087d9
 +#endif
 +
 +#endif
+diff --git a/runtime/platform/win32_compat.h b/runtime/platform/win32_compat.h
+index d57a5fb4..da03fa24 100644
+--- a/runtime/platform/win32_compat.h
++++ b/runtime/platform/win32_compat.h
+@@ -51,6 +51,10 @@
+ #    define WIN32_LEAN_AND_MEAN
+ #  endif
+ #  include <windows.h>
++#  include <stdlib.h>
++#  include <string.h>
++#  include <stddef.h>
++#  include <process.h>   /* _beginthreadex */
+ #else
+ 
+ #include <pthread.h>
+@@ -67,11 +71,13 @@
+ #include <wchar.h>
+ #include <sys/stat.h>
+ #include <sys/syscall.h>
++#include <dirent.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+ 
++
+ /* ---------------------------------------------------------------------------
+  * Scalar types and constants
+  * -----------------------------------------------------------------------*/
+@@ -1248,4 +1254,124 @@ static inline BOOL SetProcessInformation(HANDLE process, PROCESS_INFORMATION_CLA
+ #endif
+ 
+ #endif /* !_WIN32 */
++
++/* ---------------------------------------------------------------------------
++ * Listing a directory
++ *
++ * The Edge capture/replay feature reads a directory of .ecap recordings
++ * (runtime/spu/spu_edgecap.c), which POSIX spells with opendir/readdir.
++ * Windows has no directory stream, so the shape is different: the listing is
++ * taken in one go by FindFirstFileA/FindNextFileA, and the caller walks the
++ * array.
++ *
++ * The names are the file names only, without the directory, which is what
++ * readdir gives too. The "." and ".." entries are NOT included on either
++ * host: Windows does not report them, and a caller that filters by
++ * extension would skip them anyway, so including them would only make the
++ * two hosts differ.
++ *
++ * The list is allocated with malloc and the caller frees it with free(); on
++ * Windows that is the same allocator the C runtime uses, so the pairing is
++ * sound.
++ *
++ * This sits outside the _WIN32 / POSIX split on purpose: it is the one place
++ * where the two hosts spell the same thing differently, and a caller that
++ * uses it must not have to know which host it is on.
++ * -----------------------------------------------------------------------*/
++typedef struct {
++    char** names;       /* the file names */
++    size_t count;
++} ps3_dir_list;
++
++#ifdef _WIN32
++
++static inline int ps3_list_dir(const char* path, ps3_dir_list* out)
++{
++    char pattern[1024];
++    WIN32_FIND_DATAA fd;
++    HANDLE h;
++    size_t cap = 0;
++
++    if (!out) return -1;
++    out->names = NULL;
++    out->count = 0;
++
++    if (!path) return -1;
++    size_t n = strlen(path);
++    if (n + 3 >= sizeof pattern) return -1;
++    memcpy(pattern, path, n);
++    if (n && path[n - 1] != '\\' && path[n - 1] != '/') pattern[n++] = '\\';
++    pattern[n++] = '*';
++    pattern[n] = '\0';
++
++    h = FindFirstFileA(pattern, &fd);
++    if (h == INVALID_HANDLE_VALUE) {
++        /* An empty directory reports ERROR_FILE_NOT_FOUND; that is not an
++         * error here, it is an empty listing. */
++        return (GetLastError() == ERROR_FILE_NOT_FOUND) ? 0 : -1;
++    }
++
++    do {
++        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
++        if (out->count == cap) {
++            cap = cap ? cap * 2 : 32;
++            char** grown = (char**)realloc(out->names, cap * sizeof *grown);
++            if (!grown) { free(out->names); out->names = NULL; out->count = 0; return -1; }
++            out->names = grown;
++        }
++        const size_t len = strlen(fd.cFileName);
++        char* copy = (char*)malloc(len + 1);
++        if (!copy) { free(out->names); out->names = NULL; out->count = 0; return -1; }
++        memcpy(copy, fd.cFileName, len + 1);
++        out->names[out->count++] = copy;
++    } while (FindNextFileA(h, &fd));
++
++    FindClose(h);
++    return 0;
++}
++
++#else /* POSIX: opendir/readdir, without the "." and ".." entries */
++
++static inline int ps3_list_dir(const char* path, ps3_dir_list* out)
++{
++    DIR* d;
++    struct dirent* de;
++    size_t cap = 0;
++
++    if (!out) return -1;
++    out->names = NULL;
++    out->count = 0;
++    if (!path) return -1;
++
++    d = opendir(path);
++    if (!d) return -1;
++
++    while ((de = readdir(d))) {
++        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
++        if (out->count == cap) {
++            cap = cap ? cap * 2 : 32;
++            char** grown = (char**)realloc(out->names, cap * sizeof *grown);
++            if (!grown) { free(out->names); out->names = NULL; out->count = 0; closedir(d); return -1; }
++            out->names = grown;
++        }
++        const size_t len = strlen(de->d_name);
++        char* copy = (char*)malloc(len + 1);
++        if (!copy) { free(out->names); out->names = NULL; out->count = 0; closedir(d); return -1; }
++        memcpy(copy, de->d_name, len + 1);
++        out->names[out->count++] = copy;
++    }
++    closedir(d);
++    return 0;
++}
++
++#endif /* _WIN32 */
++
++static inline void ps3_dir_list_free(ps3_dir_list* list)
++{
++    if (!list || !list->names) return;
++    for (size_t i = 0; i < list->count; i++) free(list->names[i]);
++    free(list->names);
++    list->names = NULL;
++    list->count = 0;
++}
+ #endif /* PS3RECOMP_WIN32_COMPAT_H */
 diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
 index c78fbe52..f787cf55 100644
 --- a/runtime/ppu/ppu_hle.cpp
@@ -5510,10 +5664,10 @@ index 49bc2b94..e3823826 100644
  void spu_task_launch_check(spu_context* ctx, void* fn)
 diff --git a/runtime/spu/spu_edgecap.c b/runtime/spu/spu_edgecap.c
 new file mode 100644
-index 00000000..30df5ba1
+index 00000000..04358552
 --- /dev/null
 +++ b/runtime/spu/spu_edgecap.c
-@@ -0,0 +1,327 @@
+@@ -0,0 +1,360 @@
 +/* spu_edgecap.c -- record and replay whole SPURS jobs, for proving native rewrites of a job exact.
 + *
 + * DSR_EDGE_CAP=<dir>[:<every>[:<max>]]   record: every Nth job of image DSR_EDGE_CAP_IMAGE (default 100, Dark Souls'
@@ -5542,12 +5696,16 @@ index 00000000..30df5ba1
 + * spu_rdch, spu_rchcnt), taken only on the thread running a captured or replayed job. */
 +#include "spu_context.h"
 +#include "spu_edgecap.h"
++#include "../platform/win32_compat.h"
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <string.h>
 +#include <stdint.h>
 +#include <time.h>
-+#include <dirent.h>
++#if !defined(_WIN32)
++#include <pthread.h>
++#include <unistd.h>
++#endif
 +
 +extern uint8_t* vm_base;
 +
@@ -5736,7 +5894,18 @@ index 00000000..30df5ba1
 +
 +static uint32_t get32(FILE* f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) v = 0; return v; }
 +static int cmp_name(const void* a, const void* b) { return strcmp(*(char* const*)a, *(char* const*)b); }
-+static double now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec; }
++static double now_ns(void)
++{
++#if defined(_WIN32)
++    /* The performance counter, in nanoseconds. */
++    LARGE_INTEGER qpf, c;
++    QueryPerformanceFrequency(&qpf);
++    QueryPerformanceCounter(&c);
++    return (double)c.QuadPart * 1e9 / (double)qpf.QuadPart;
++#else
++    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e9 + t.tv_nsec;
++#endif
++}
 +
 +void spu_edgecap_replay_maybe(int image_id, void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*))
 +{
@@ -5746,14 +5915,22 @@ index 00000000..30df5ba1
 +static void replay_run(void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*), const char* dir);
 +extern int spu_run_with_halt(void (*)(spu_context*), spu_context*);
 +extern void (*spu_workload_entry_for_image(int image_id))(spu_context*);
++#if !defined(_WIN32)
 +#include <pthread.h>
 +#include <unistd.h>
++#endif
 +static void* edgecap_replay_thread(void* arg)
 +{
 +    const char* dir = (const char*)arg;
 +    cfg();
 +    void (*entry)(spu_context*) = NULL;
-+    for (int i = 0; i < 1200 && !(entry = spu_workload_entry_for_image(s_cfg.image)); i++) usleep(50000);
++    for (int i = 0; i < 1200 && !(entry = spu_workload_entry_for_image(s_cfg.image)); i++) {
++#if defined(_WIN32)
++        Sleep(50);
++#else
++        usleep(50000);
++#endif
++    }
 +    if (!entry) { fprintf(stderr, "[edgecap] replay: image %d never registered\n", s_cfg.image); _Exit(2); }
 +    replay_run(entry, spu_run_with_halt, dir);
 +    return NULL;
@@ -5762,24 +5939,34 @@ index 00000000..30df5ba1
 +{
 +    const char* dir = getenv("DSR_EDGE_REPLAY");
 +    if (!dir || !*dir) return;
++#if defined(_WIN32)
++    unsigned tid = 0;
++    _beginthreadex(NULL, 0, (unsigned (__cdecl*)(void*))edgecap_replay_thread,
++                   (void*)dir, 0, &tid);
++#else
 +    pthread_t t;
 +    pthread_create(&t, NULL, edgecap_replay_thread, (void*)dir);
 +    pthread_detach(t);
++#endif
 +}
 +
 +static void replay_run(void (*entry)(spu_context*), int (*run)(void (*)(spu_context*), spu_context*), const char* dir)
 +{
 +    const int reps = getenv("DSR_EDGE_REPLAY_REPS") ? atoi(getenv("DSR_EDGE_REPLAY_REPS")) : 1;
-+    DIR* d = opendir(dir);
-+    if (!d) { fprintf(stderr, "[edgecap] replay: cannot open %s\n", dir); exit(2); }
-+    char** names = NULL; size_t nn = 0, cn = 0; struct dirent* de;
-+    while ((de = readdir(d))) {
-+        const size_t l = strlen(de->d_name);
-+        if (l < 6 || strcmp(de->d_name + l - 5, ".ecap")) continue;
-+        if (nn == cn) { cn = cn ? cn * 2 : 64; names = (char**)realloc(names, cn * sizeof *names); }
-+        names[nn++] = strdup(de->d_name);
++    /* One listing, taken in one go on both hosts: Windows has no directory
++     * stream, so the compat shim takes the whole list at once. */
++    ps3_dir_list listing;
++    if (ps3_list_dir(dir, &listing) != 0) {
++        fprintf(stderr, "[edgecap] replay: cannot open %s\n", dir); exit(2);
 +    }
-+    closedir(d);
++    char** names = NULL; size_t nn = 0, cn = 0;
++    for (size_t i = 0; i < listing.count; i++) {
++        const size_t l = strlen(listing.names[i]);
++        if (l < 6 || strcmp(listing.names[i] + l - 5, ".ecap")) continue;
++        if (nn == cn) { cn = cn ? cn * 2 : 64; names = (char**)realloc(names, cn * sizeof *names); }
++        names[nn++] = strdup(listing.names[i]);
++    }
++    ps3_dir_list_free(&listing);
 +    qsort(names, nn, sizeof *names, cmp_name);
 +    spu_context* c = (spu_context*)calloc(1, sizeof(spu_context));
 +    unsigned ok = 0, bad = 0, skipped = 0;
@@ -7655,6 +7842,73 @@ index 28bf94c0..2b8c7877 100644
  
      sys_event_queue_info* q = &g_sys_event_queues[queue_id - 1];
      if (!q->active) {
+diff --git a/runtime/syscalls/sys_fs.c b/runtime/syscalls/sys_fs.c
+index c6691d5c..74358e26 100644
+--- a/runtime/syscalls/sys_fs.c
++++ b/runtime/syscalls/sys_fs.c
+@@ -145,6 +145,52 @@ static void vfs_casefold_resolve(char* path, size_t cap)
+ }
+ #endif
+ 
++/* The disc's Joliet names and the extracted ISO9660 names differ: the game
++ * asks for "script/title.menuesdbnd.dcx.sdat" while iso_extract.py writes
++ * "SCRIPT/TITLE_MENUESDBND_DCX.SDAT" (all caps, every dot but the last one
++ * turned into '_'). On a case-insensitive host the casefold resolver above is
++ * not enough -- the dots really are different characters -- so every menu
++ * script open failed and the game sat on a black screen. Try the ISO form as
++ * a fallback, component by component, after the exact path has missed. */
++static void vfs_iso_name_resolve(char* path, size_t cap)
++{
++    char out[1024];
++    size_t i = 0, o = 0;
++
++    while (path[i]) {
++        size_t s, n, k, last = 0;
++        if (path[i] == '/' || path[i] == '\\') {
++            if (o + 1 >= sizeof out) return;
++            out[o++] = path[i++];
++            continue;
++        }
++        s = i;
++        while (path[i] && path[i] != '/' && path[i] != '\\') i++;
++        n = i - s;
++        if (o + n >= sizeof out) return;
++        /* Never rewrite "." or "..". */
++        if (n == 1 && path[s] == '.') {
++            out[o++] = path[s];
++            continue;
++        }
++        if (n == 2 && path[s] == '.' && path[s + 1] == '.') {
++            out[o++] = path[s]; out[o++] = path[s + 1];
++            continue;
++        }
++        for (k = 0; k < n; k++) if (path[s + k] == '.') last = k;
++        for (k = 0; k < n; k++) {
++            char c = path[s + k];
++            if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
++            if (c == '.' && k != last) c = '_';
++            out[o++] = c;
++        }
++    }
++    out[o] = '\0';
++
++    { struct stat st;
++      if (stat(out, &st) == 0 && o < cap) memcpy(path, out, o + 1); }
++}
++
+ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
+ {
+     struct stat st;
+@@ -155,6 +201,9 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
+     if (stat(path, &st) == 0)
+         return;
+ #endif
++    vfs_iso_name_resolve(path, cap);
++    if (stat(path, &st) == 0)
++        return;
+     /* An HDD game (a PSN title, CATEGORY "HG") boots from /dev_hdd0/game/<id>/,
+      * so that directory is the booted game tree: <root>/game/<id>/X is
+      * <boot>/PS3_GAME/X when the former does not exist. Simpsons Arcade reads
 diff --git a/runtime/syscalls/sys_ppu_thread.c b/runtime/syscalls/sys_ppu_thread.c
 index 8aac96e8..9d89c5f1 100644
 --- a/runtime/syscalls/sys_ppu_thread.c

@@ -7,8 +7,8 @@
 
 **macOS only, for now.** This release is a native build for Apple silicon Macs (Metal). On Windows and Linux,
 [RPCS3](https://rpcs3.net) already runs Dark Souls well, so this port is for the Mac, where it does not: RPCS3 has
-to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). Windows and Linux builds
-are planned for later releases (the tree already builds for Windows), and an Android build after that.
+to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). An early **Windows** version
+builds from source with one double-click (`SETUP.bat`, below); Linux is planned, and an Android build after that.
 
 **Game version:** the US disc release (BLUS-30782), v1.00, only. Support for the game's updates, and for the
 other regions' disc releases, is planned. The Artorias of the Abyss DLC
@@ -58,6 +58,23 @@ the work run as NEON code), and the GPU commands go straight to Metal. How it go
 Everything else (the PS3 firmware's audio codecs, the decryption keys, the toolkit) comes from your disc or is
 downloaded during the install. The terminal way is the same thing: `DSR_ISO=<your .iso> mac/install.sh`, then
 `mac/play.sh`. Details: [mac/installer/README.md](mac/installer/README.md) and [docs/MACOS.md](docs/MACOS.md).
+
+## Windows (early): build it from your disc
+
+1. Install the build tools once: **Visual Studio 2022** (the free Community edition or the Build Tools) with
+   *Desktop development with C++* and *C++ CMake tools*, **LLVM** (`winget install LLVM.LLVM`), **Git**
+   (`winget install Git.Git`) and **Python 3.12** (`winget install Python.Python.3.12`).
+2. Download this repository (Code > Download ZIP, or `git clone`) to a folder with about 20 GB free.
+3. Double-click **`SETUP.bat`** and choose your **Dark Souls (USA)** disc image (the Redump `.iso`, with its
+   `.dkey` next to it if the image is encrypted). It extracts the game, takes the audio codecs from the disc's
+   own firmware update, decrypts the EBOOT, fetches and patches the toolkit, lifts the game's code and builds it.
+   The first run takes a while (mostly the compile); running it again continues where it stopped.
+4. **`UnhollowedLauncher.exe`** then appears next to it: resolution (1x to 4x), 60 or 30 fps, fullscreen,
+   movies, and PLAY. Saves go to `saves\`; `PLAY.bat` starts the game without the launcher.
+
+Windows plays through the Undead Asylum to Firelink Shrine on the developer's PCs (D3D12, 60 fps, character
+shadows, fog gates); it has had far less play than the Mac build. Keyboard and mouse use the same keys as below
+(Alt+Enter or F11 for fullscreen, F1 releases the mouse), and XInput controllers work. Details: [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Controls
 

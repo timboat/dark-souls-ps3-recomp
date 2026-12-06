@@ -56,6 +56,7 @@ struct Settings {
     int fps60 = 1;          // 1 = 60, 0 = 30
     int fullscreen = 0;
     int gpu_warm = 1;       // LD_GPU_WARM=2: needed on a PC that powers off on GPU load steps
+    int movies = 1;         // 0: DSR_MOVIES=0 (PLAY.bat skips the cutscene movies)
 };
 static Settings g_set;
 
@@ -68,12 +69,14 @@ static void load_settings() {
     g_set.fps60 = ini_int(L"fps", 60) == 30 ? 0 : 1;
     g_set.fullscreen = ini_int(L"fullscreen", 0) ? 1 : 0;
     g_set.gpu_warm = ini_int(L"gpu_warm", 1) ? 1 : 0;
+    g_set.movies = ini_int(L"movies", 1) ? 1 : 0;
 }
 static void save_settings() {
     ini_put(L"res", g_set.res);
     ini_put(L"fps", g_set.fps60 ? 60 : 30);
     ini_put(L"fullscreen", g_set.fullscreen);
     ini_put(L"gpu_warm", g_set.gpu_warm);
+    ini_put(L"movies", g_set.movies);
 }
 
 static wstring exe_path() { return at(L"port\\build\\DarkSoulsRecomp.exe"); }
@@ -102,6 +105,16 @@ static wstring game_env(const Settings& s) {
     set(L"DSR_EDGE_WORKERS", nullptr);   // PLAY.bat picks 6 at 60 fps, 2 at 30
     set(L"DES_FULLSCREEN", s.fullscreen ? L"1" : nullptr);
     set(L"DSR_GPU_WARM", s.gpu_warm ? L"1" : L"0");
+    set(L"DSR_MOVIES", s.movies ? nullptr : L"0");
+    // Test and diagnostic switches must never reach a player's game from the environment the launcher was started
+    // in (a scripted pad file would drive it, a dump would fill the disk). From PR #2 (huanghuangdaquan-beep).
+    static const wchar_t* const CLEAR[] = {
+        L"PAD_SCRIPT", L"PAD_CMD_FILE", L"PS3_RSX_NULL", L"PS3_NULL_READ_STACK", L"PS3_CRASH_TEST", L"OSK_BOX_AUTO",
+        L"LD_FRAME_DUMP", L"LD_SURF_DUMP", L"LD_DRAW_DUMP", L"LD_CAPTURE_AT", L"LD_SHADOW_LOG", L"LD_TEXFLAG_LOG",
+        L"DSR_HANGDUMP", L"DSR_HANGDUMP_TRACE", L"DSR_EDGE_CAP", L"DSR_EDGE_REPLAY", L"DSR_DIAG", L"DSR_SECONDS",
+        L"SPU_DUMP_UNLIFTED", L"SPU_INTERP_COUNT", L"AUDIO_RATE", L"TS_SLOT_DBG", L"TS_EXIT_HIST", L"PS3_VERBOSE",
+        L"DSR_KEY", L"DSR_KEYS"};
+    for (const wchar_t* name : CLEAR) set(name, nullptr);
     std::sort(vars.begin(), vars.end(), [](const wstring& a, const wstring& b) {
         return _wcsicmp(a.c_str(), b.c_str()) < 0; });
     wstring out;
@@ -134,6 +147,12 @@ static bool game_running() {   // a running exe cannot be opened for writing
 
 static void show_exit(HWND w, DWORD code) {
     if (!code) return;
+    if (code == 78) {   // project/win_cpu_guard.c: the build needs AVX2 / FMA / SSE4.1 (it showed its own box already)
+        MessageBoxW(w, L"This build of Dark Souls needs a CPU with AVX2, FMA and SSE4.1, and this one does not have "
+                       L"them all.\n\nRun SETUP.bat build again: on a CPU without AVX2 it builds the SSE4.1 version.",
+                    L"Unhollowed", MB_ICONWARNING);
+        return;
+    }
     wstring msg = L"Dark Souls stopped with code " + std::to_wstring((long)code) +
                   L".\n\nThe log is logs\\last_run_err.txt";
     if (exists(at(L"logs"))) {
@@ -155,8 +174,8 @@ const COLORREF BG = RGB(13, 11, 9), FIELD = RGB(23, 18, 12), GOLD = RGB(201, 165
                BRIGHT = RGB(236, 224, 191), MUTED = RGB(133, 116, 84), PRESSED = RGB(32, 25, 15),
                HEADER = RGB(18, 14, 10);
 }
-enum { ID_RES = 100, ID_FPS, ID_FULL, ID_WARM, ID_PLAY, ID_SAVES, ID_LOGS, ID_WMIN, ID_WCLOSE };
-static const UINT WM_GAME_DONE = WM_APP + 1;
+enum { ID_RES = 100, ID_FPS, ID_FULL, ID_WARM, ID_PLAY, ID_SAVES, ID_LOGS, ID_WMIN, ID_WCLOSE, ID_MOVIES };
+static const UINT WM_GAME_DONE = WM_APP + 1, WM_SETUP_DONE = WM_APP + 2;
 static const int W_LOG = 440, HEADER_H = 78;
 
 static HWND g_wnd, g_tip;
@@ -221,12 +240,21 @@ static void read_controls() {
     g_set.fps60 = SendMessageW(item(ID_FPS), CB_GETCURSEL, 0, 0) == 1 ? 0 : 1;
     g_set.fullscreen = checked(ID_FULL);
     g_set.gpu_warm = checked(ID_WARM);
+    g_set.movies = checked(ID_MOVIES);
 }
 
+static bool ready_to_play() { return exists(exe_path()) && exists(eboot_path()); }
+
 static void update_status() {
+    if (HWND play = item(ID_PLAY)) {   // not built yet: the big button sets the game up instead
+        SetWindowTextW(play, ready_to_play() ? L"PLAY" : L"SET UP");
+        InvalidateRect(play, nullptr, TRUE);
+    }
     if (g_game) { set_status(L"Dark Souls is running. This window comes back when it closes."); return; }
-    if (!exists(exe_path())) { set_status(L"Not built yet: run build.bat first (docs\\WINDOWS.md)."); return; }
-    if (!exists(eboot_path())) { set_status(L"No game files: game\\PS3_GAME\\USRDIR\\EBOOT.elf is missing."); return; }
+    if (!ready_to_play()) {
+        set_status(L"Not set up yet: SET UP builds the game from your disc image (SETUP.bat).");
+        return;
+    }
     set_status(L"Ready. Saves are kept in the saves folder.");
 }
 
@@ -252,6 +280,9 @@ static void create_controls() {
     y += 38;
     checkbox(L"Fullscreen (Alt+Enter or F11 switches in game)", ID_FULL, x, y, w, g_set.fullscreen != 0,
              L"Start in borderless fullscreen. Alt+Enter or F11 toggles it while playing.");
+    y += 30;
+    checkbox(L"Play the movies", ID_MOVIES, x, y, w, g_set.movies != 0,
+             L"The opening and story movies. Off: the game skips them.");
     y += 40;
     g_sections.push_back({L"System", y});
     y += 30;
@@ -388,10 +419,39 @@ static DWORD WINAPI wait_game(void* h) {
     return 0;
 }
 
+static DWORD WINAPI wait_setup(void* h) {
+    WaitForSingleObject((HANDLE)h, INFINITE);
+    CloseHandle((HANDLE)h);
+    PostMessageW(g_wnd, WM_SETUP_DONE, 0, 0);
+    return 0;
+}
+
+// SET UP: SETUP.bat in a console window of its own (it asks for the disc image and shows its progress there).
+static void on_setup() {
+    if (!exists(at(L"SETUP.bat"))) { set_status(L"SETUP.bat is missing from this folder."); return; }
+    wchar_t cs[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"ComSpec", cs, MAX_PATH);
+    wstring comspec = (n && n < MAX_PATH) ? wstring(cs, n) : wstring(L"C:\\Windows\\System32\\cmd.exe");
+    wstring cmd = L"\"" + comspec + L"\" /d /c \"\"" + at(L"SETUP.bat") + L"\"\"";
+    SetEnvironmentVariableW(L"DSR_FROM_LAUNCHER", L"1");   // SETUP.bat: do not open another launcher at the end
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(comspec.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr,
+                        g_root.c_str(), &si, &pi)) {
+        set_status(L"Could not start SETUP.bat.");
+        return;
+    }
+    CloseHandle(pi.hThread);
+    EnableWindow(item(ID_PLAY), FALSE);
+    set_status(L"Setting up in the other window. This one updates when it is done.");
+    CloseHandle(CreateThread(nullptr, 0, wait_setup, pi.hProcess, 0, nullptr));
+}
+
 static void on_play() {
     read_controls();
     save_settings();
-    if (!exists(exe_path()) || !exists(eboot_path())) { update_status(); MessageBeep(MB_ICONWARNING); return; }
+    if (!ready_to_play()) { on_setup(); return; }
     if (game_running()) {
         MessageBoxW(g_wnd, L"Dark Souls is already running (maybe stuck on a black screen). Close it first.",
                     L"Unhollowed", MB_ICONINFORMATION);
@@ -430,6 +490,11 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (g_checkboxes.count(id) && HIWORD(wp) == BN_CLICKED) check(id, !checked(id));
         return 0;
     }
+    case WM_SETUP_DONE:
+        EnableWindow(item(ID_PLAY), TRUE);
+        update_status();
+        SetForegroundWindow(w);
+        return 0;
     case WM_GAME_DONE: {
         DWORD code = 0;
         if (g_game) { GetExitCodeProcess(g_game, &code); CloseHandle(g_game); g_game = nullptr; }
@@ -510,8 +575,37 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool play_now = false;
-    for (int i = 1; i < argc; ++i)
+    for (int i = 1; i < argc; ++i) {
         if (!_wcsicmp(argv[i], L"--play")) play_now = true;
+        // Headless checks (from PR #2, huanghuangdaquan-beep): print and exit, no window, nothing started.
+        //   --status          whether the game is set up, which exe PLAY would use, dev_flash, AVX2
+        //   --print-play-env  the environment PLAY.bat gets, one KEY=VALUE a line
+        if (!_wcsicmp(argv[i], L"--status") || !_wcsicmp(argv[i], L"--print-play-env")) {
+            wstring text;
+            if (!_wcsicmp(argv[i], L"--status")) {
+                const bool avx2 = IsProcessorFeaturePresent(40 /* PF_AVX2_INSTRUCTIONS_AVAILABLE */) != 0;
+                text = L"root=" + g_root + L"\r\nexe=" + exe_path() + L" (" + (exists(exe_path()) ? L"built" : L"not built") +
+                       L")\r\neboot=" + (exists(eboot_path()) ? L"yes" : L"no") +
+                       L"\r\ndev_flash=" + (exists(at(L"dev_flash\\sys\\external\\flashMP3.pic")) ? L"yes" : L"no") +
+                       L"\r\navx2=" + (avx2 ? L"yes" : L"no") + L"\r\nready=" + (ready_to_play() ? L"yes" : L"no") + L"\r\n";
+            } else {
+                const wstring env = game_env(g_set);
+                for (const wchar_t* p = env.c_str(); *p; p += wcslen(p) + 1) { text += p; text += L"\r\n"; }
+            }
+            HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if (!out || out == INVALID_HANDLE_VALUE) {   // started from a console without redirection
+                AttachConsole(ATTACH_PARENT_PROCESS);
+                out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            }
+            const int len = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+            std::string utf8((size_t)len, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, text.c_str(), (int)text.size(), utf8.data(), len, nullptr, nullptr);
+            DWORD wrote = 0;
+            if (out && out != INVALID_HANDLE_VALUE) WriteFile(out, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+            LocalFree(argv);
+            return 0;
+        }
+    }
     LocalFree(argv);
     if (play_now) {   // the saved settings, no window
         HANDLE h = start_game(g_set);

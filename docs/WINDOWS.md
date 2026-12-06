@@ -165,3 +165,39 @@ the 3070 PC (or a run here only when the user asks, with `LD_GPU_WARM=2`); build
   r2/r9/r17/r22/r31/r79/r82 and the GETLLAR line next to main memory.
 - Next: check the Asylum picture against the Mac (ghost,
   Edge holes), measure fps further in, saves / LOAD GAME, then packaging (SETUP / PLAY).
+
+## The Windows version: SETUP.bat + launcher (2026-12-05)
+
+Built from the good parts of PR #2 (huanghuangdaquan-beep), reviewed and reworked:
+
+- **`SETUP.bat` -> `win/setup.ps1`**: the eight steps of mac/setup.sh (deps, venv, game, firmware, decrypt, toolkit,
+  lift, build), each skipped once done. The PR's toolchain discovery (Visual Studio via vswhere, LLVM via the
+  registry, CMake / Ninja also from Visual Studio's own copy, Python without the Store stubs, conda last) and its
+  line-ending-safe patch apply (tools/patch_eol.py through a byte pipe) are kept. Changed from the PR: the firmware
+  step now copies PS3_UPDATE/PS3UPDAT.PUP during extraction and calls install_firmware.py with --pup/-o/--keys
+  (the PR's call had the wrong arguments and looked for a PUP that --all does not extract, so music was missing);
+  it runs from the repo root (lift_all.py uses relative paths); AVX2 is detected with IsProcessorFeaturePresent
+  (the PR's WMI caption / .NET probe always said no on Windows PowerShell 5.1); the build goes to port\build with
+  the boot harness, as build.bat and the Mac (the PR's release preset switched the harness off, never run on
+  Windows); every PPU unit at -O2 like the Mac; jobs capped at min(CPUs - 2, 8); a .dkey is read as 16 raw bytes;
+  an existing game\ is never wiped (it can be a link); no ACL change on the Demon's Souls key file; keys in
+  %LOCALAPPDATA%\dark-souls-recomp\keys (DSR_KEYS). DSR_CONFIGURE_ONLY=1 configures the build and stops.
+- **Runtime (patch)**: spu_edgecap.c (the Mac's Edge capture / replay) built for Windows (QPC clock, Sleep,
+  _beginthreadex, a directory listing through win32_compat.h's new ps3_list_dir), so main compiles with clang-cl
+  again; sys_fs.c retries a missed path with ISO9660 names (upper case, inner dots as '_') for a game\ extracted
+  without udf_rename. Everything else in the PR's patch was line-ending churn and is not taken.
+- **project/win_cpu_guard.c**: a pre-main AVX2 / FMA / SSE4.1 check in the AVX2 build (message box, exit 78), built
+  without AVX2 itself; PLAY.bat and the launcher explain code 78.
+- **Launcher**: SET UP instead of PLAY until the game is built (runs SETUP.bat in its own console, then refreshes),
+  "Play the movies", test / diagnostic variables (PAD_CMD_FILE, LD_FRAME_DUMP, OSK_BOX_AUTO, ...) cleared from the
+  game's environment, `--status` and `--print-play-env` (headless checks). It still starts the game through PLAY.bat
+  (the PR's direct start forced dev_flash to <repo>\dev_flash, left the HDD1 cache's subfolders, and pointed the
+  input map at a file nothing writes).
+- **tools/resolve_map.py**: an address -> linker-map function, for crash reports.
+- Not taken: the frame clock (new and never called, though the PR described it as a drift fix), CMakePresets.json
+  and win/install.ps1 / run_dev.ps1 / run_null.ps1 (duplicates of build.bat, SETUP.bat and tools/run_*.sh), the
+  regenerated patch's CRLF rewrites, the portability audit doc.
+- Checked here (no game launch on this PC): lift + full build of main with these changes (clang-cl, -j8); setup's
+  deps / venv / game / firmware / decrypt / toolkit in a scratch clone from the real disc image; the build step's
+  configure (DSR_CONFIGURE_ONLY); the launcher on a stubbed copy (status, env, SET UP). A full SETUP.bat run to
+  PLAY is for the 3070 PC.

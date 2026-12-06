@@ -211,6 +211,19 @@ add_executable(${PROJECT_NAME}
     ${SPU_SOURCES}
 )
 
+# Windows: a pre-main CPU check (win_cpu_guard.c, from PR #2 by huanghuangdaquan-beep). An AVX2 build on a CPU
+# without AVX2 / FMA / SSE4.1 otherwise dies with an illegal instruction and no message; this shows one and exits
+# with 78, which the launcher and PLAY.bat explain. Built without AVX2 itself, or it would fault on that CPU too.
+if(WIN32)
+    target_sources(${PROJECT_NAME} PRIVATE win_cpu_guard.c)
+    if(MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+        set_source_files_properties(win_cpu_guard.c PROPERTIES COMPILE_OPTIONS "-mno-avx;-mno-avx2;-mno-fma")
+    endif()
+    if(DS_AVX2)
+        target_compile_definitions(${PROJECT_NAME} PRIVATE DS_REQUIRE_AVX2)
+    endif()
+endif()
+
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
 # changes the compile command of every lifted PPU TU, and those are large enough
