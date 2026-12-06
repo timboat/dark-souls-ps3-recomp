@@ -1,14 +1,14 @@
 # Unhollowed
-### Dark Souls (PS3) native port for macOS
+### Dark Souls (PS3) native port for macOS and Windows
 
 **Unhollowed** (Dark Souls PS3 Recomp) is a static recompilation of the PS3 disc release of **Dark Souls** (BLUS-30782, v1.00) to native arm64 code with
 [ps3recomp](https://github.com/sp00nznet/ps3recomp), sharing the runtime work done for
 [demons-souls-recomp](https://github.com/timboat/demons-souls-recomp).
 
-**macOS only, for now.** This release is a native build for Apple silicon Macs (Metal). On Windows and Linux,
-[RPCS3](https://rpcs3.net) already runs Dark Souls well, so this port is for the Mac, where it does not: RPCS3 has
-to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). An early **Windows** version
-builds from source with one double-click (`SETUP.bat`, below); Linux is planned, and an Android build after that.
+**macOS and Windows.** The macOS release is a native build for Apple silicon Macs (Metal), where it matters most:
+RPCS3 has to go through MoltenVK there and falls to 30-48 fps in the heavy areas (table below). **Windows** has a
+working build too (Direct3D 12): it builds from your disc with one double-click (`SETUP.bat`, below).
+**Linux is coming soon**, and an Android build after that.
 
 **Game version:** the US disc release (BLUS-30782), v1.00, only. Support for the game's updates, and for the
 other regions' disc releases, is planned. The Artorias of the Abyss DLC
