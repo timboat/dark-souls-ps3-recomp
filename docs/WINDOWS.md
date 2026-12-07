@@ -324,3 +324,21 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
 - Not confirmed: the stop did not come back today on the same route -- 0 of 6 runs without the fix (2 of them
   with the game held to 8 logical CPUs), 0 of 3 with it, and no "[hgq]" line yet. It stays open until a run
   either prints "[hgq]" or stops again with the fix in.
+
+## Picture filters and key bindings (2026-12-06)
+
+- Picture filters: the Demon's Souls port's picture options (its NOTES fix 217), carried over as that commit's
+  exact toolkit diff (rebuilt from its ps3recomp-local.patch before / after; all 18 rsx_live_draw.c hunks applied,
+  ~300 lines offset by this port's own changes): libs/video/rsx_post_fx.h (option parsing, LUT presets, HLSL),
+  the D3D12 pass in rsx_live_draw.c (ld_post_*, run in the present on the presented surface before it is scaled
+  to the window), the Vulkan pass (rsx_vulkan_backend.c, for the coming Linux build) and SMAA 1x
+  (third_party/smaa/smaa_hlsl.h, the same SMAA.hlsl the Metal backend uses). Variables, as on the Mac:
+  PS3_AA=fxaa|smaa, PS3_SHARPEN (AMD CAS), PS3_VIBRANCE, PS3_CONTRAST, PS3_LUT / PS3_LUT_PRESET /
+  PS3_LUT_STRENGTH, PS3_VIGNETTE, PS3_GRAIN, PS3_DISPLAY_GAMMA, PS3_ANISO. All off = the present as before.
+  Checked: Big Lodge with SMAA + sharpen 0.75 + vibrance 0.5 + vignette 0.75 + grain 0.5 holds 60.0, and a
+  desktop grab shows the filtered image against the unfiltered frame dump (LD_FRAME_DUMP reads the surface
+  before the filters). No DLSS / FSR 2: they need per-pixel motion vectors, which a PS3 renderer never makes.
+- Launcher: "Controls..." (every keyboard / mouse action, two keys each, stored in launcher.ini [controls]; the
+  ones that differ from the defaults reach the game as PAD_KEYS, read by cellPad.c's souls layout; letters by key
+  position, so AZERTY works; F1 / F11 / F12 are fixed) and "Picture..." (one dropdown per filter, the same
+  values as the Demon's Souls launchers). Both windows ported from the Demon's Souls launcher (fixes 103, 217).

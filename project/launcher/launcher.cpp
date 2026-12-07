@@ -57,8 +57,95 @@ struct Settings {
     int fullscreen = 0;
     int gpu_warm = 1;       // LD_GPU_WARM=2: needed on a PC that powers off on GPU load steps
     int movies = 1;         // 0: DSR_MOVIES=0 (PLAY.bat skips the cutscene movies)
+    int pic[8] = {0, 0, 2, 1, 0, 0, 0, 0};   // PICS: each picture option's choice (its def)
 };
 static Settings g_set;
+
+// The picture options (the Picture window): libs/video/rsx_post_fx.h reads them on Windows (D3D12), the Metal
+// backend on the Mac; the same names, values and defaults as the Demon's Souls launchers (its NOTES fix 217).
+// vals[i] is what the game gets, nullptr = unset (off, or the game's own).
+struct PicOpt {
+    const wchar_t* ini; const wchar_t* label; const wchar_t* env;
+    const wchar_t* names[6]; const wchar_t* vals[6]; int n, def; const wchar_t* tip;
+};
+static const PicOpt PICS[8] = {
+    {L"pic_aa", L"Anti-aliasing", L"PS3_AA", {L"Off", L"FXAA", L"SMAA"}, {nullptr, L"fxaa", L"smaa"}, 3, 0,
+     L"Smooths jagged edges after the frame is drawn. FXAA: cheapest, a little softer (Sharpen goes well with it). "
+     L"SMAA: sharper on text and fine detail, a little more GPU work."},
+    {L"pic_sharpen", L"Sharpen", L"PS3_SHARPEN", {L"Off", L"Light", L"Medium", L"Strong", L"Maximum"},
+     {nullptr, L"0.25", L"0.50", L"0.75", L"1.00"}, 5, 0,
+     L"Contrast-adaptive sharpening (AMD FidelityFX CAS): crisper detail without bright halos."},
+    {L"pic_vibrance", L"Vibrance", L"PS3_VIBRANCE", {L"Much less", L"Less", L"Off", L"More", L"Much more"},
+     {L"-0.50", L"-0.25", nullptr, L"0.25", L"0.50"}, 5, 2,
+     L"More (or less) colour, mostly in dull colours, so skin and sky do not blow out."},
+    {L"pic_contrast", L"Contrast", L"PS3_CONTRAST", {L"Lower", L"Off", L"Higher", L"Much higher"},
+     {L"0.90", nullptr, L"1.10", L"1.20"}, 4, 1, L"Contrast around mid-grey."},
+    {L"pic_grade", L"Colour grade", L"PS3_LUT_PRESET", {L"Off", L"Warm", L"Cool", L"Film", L"Vivid"},
+     {nullptr, L"warm", L"cool", L"film", L"vivid"}, 5, 0,
+     L"A built-in colour grade. Your own ReShade-style LUT (a 1024x32 PNG): set PS3_LUT=C:\\path\\lut.png in the "
+     L"environment, with this Off."},
+    {L"pic_vignette", L"Vignette", L"PS3_VIGNETTE", {L"Off", L"Light", L"Medium", L"Strong"},
+     {nullptr, L"0.25", L"0.50", L"0.75"}, 4, 0, L"Darker corners."},
+    {L"pic_grain", L"Film grain", L"PS3_GRAIN", {L"Off", L"Light", L"Medium", L"Strong"},
+     {nullptr, L"0.25", L"0.50", L"0.75"}, 4, 0, L"Moving film grain."},
+    {L"pic_aniso", L"Texture filtering", L"PS3_ANISO", {L"The game's", L"2x", L"4x", L"8x", L"16x"},
+     {nullptr, L"2", L"4", L"8", L"16"}, 5, 0,
+     L"Anisotropic filtering: sharper textures on floors and walls seen at a slant. The game's = what it asks for "
+     L"(up to 16x on some textures). Higher costs a little GPU time."},
+};
+
+// Key bindings: launcher.ini [controls] <action>=<KEY>[+<KEY>] (no line = the default, empty = unbound). The game
+// gets the ones that differ from the defaults as PAD_KEYS (deps/ps3recomp libs/input/cellPad.c s_kb: the same
+// action names, defaults and key names, PAD_KEYMAP=souls); tools\kbm_icons.py draws the button icons from them.
+struct Action { const wchar_t* name; const wchar_t* label; const wchar_t* def; };
+static const Action ACTIONS[] = {
+    {L"move_forward", L"Move forward", L"W"}, {L"move_back", L"Move back", L"S"},
+    {L"move_left", L"Move left", L"A"}, {L"move_right", L"Move right", L"D"},
+    {L"camera_up", L"Camera up", L"I"}, {L"camera_down", L"Camera down", L"K"},
+    {L"camera_left", L"Camera left", L"J"}, {L"camera_right", L"Camera right", L"L"},
+    {L"attack", L"Attack (R1)", L"LMB"}, {L"strong_attack", L"Strong attack (R2)", L"SHIFT"},
+    {L"block", L"Block (L1)", L"RMB"}, {L"parry", L"Parry (L2)", L"CTRL"},
+    {L"roll", L"Roll / back (Circle)", L"SPACE"}, {L"interact", L"Interact (Cross)", L"E"},
+    {L"two_hand", L"Two-hand (Triangle)", L"F"}, {L"use_item", L"Use item (Square)", L"R"},
+    {L"lock_on", L"Lock on (R3)", L"TAB+MMB"}, {L"l3", L"L3", L"C"},
+    {L"dpad_up", L"D-pad up (spells)", L"UP"}, {L"dpad_down", L"D-pad down (items)", L"DOWN"},
+    {L"dpad_left", L"D-pad left (left hand)", L"LEFT"}, {L"dpad_right", L"D-pad right (right hand)", L"RIGHT"},
+    {L"start", L"Start (menu)", L"ENTER"}, {L"select", L"Select", L"BACK"},
+};
+enum { N_ACTIONS = (int)(sizeof ACTIONS / sizeof *ACTIONS) };
+static wstring g_keys[N_ACTIONS][2];   // key names; "" = none
+
+static void split_keys(const wstring& v, wstring out[2]) {
+    out[0].clear(); out[1].clear();
+    size_t plus = v.find(L'+');
+    out[0] = v.substr(0, plus);
+    if (plus != wstring::npos) out[1] = v.substr(plus + 1);
+    if (out[0].empty()) { out[0] = out[1]; out[1].clear(); }
+}
+static wstring join_keys(const wstring k[2]) {
+    if (k[0].empty()) return k[1];
+    return k[1].empty() ? k[0] : k[0] + L"+" + k[1];
+}
+static void load_keys() {
+    for (int a = 0; a < N_ACTIONS; ++a) {
+        wchar_t buf[64];
+        GetPrivateProfileStringW(L"controls", ACTIONS[a].name, L"\x7f", buf, 64, g_ini.c_str());
+        split_keys(wcscmp(buf, L"\x7f") ? wstring(buf) : wstring(ACTIONS[a].def), g_keys[a]);
+    }
+}
+static void save_keys() {
+    for (int a = 0; a < N_ACTIONS; ++a)
+        WritePrivateProfileStringW(L"controls", ACTIONS[a].name, join_keys(g_keys[a]).c_str(), g_ini.c_str());
+}
+static wstring pad_keys_env() {   // the actions that differ from the defaults
+    wstring e;
+    for (int a = 0; a < N_ACTIONS; ++a) {
+        wstring v = join_keys(g_keys[a]);
+        if (v != ACTIONS[a].def) e += wstring(ACTIONS[a].name) + L"=" + v + L";";
+    }
+    if (!e.empty()) e.pop_back();
+    return e;
+}
 
 static int ini_int(const wchar_t* k, int def) { return (int)GetPrivateProfileIntW(L"launcher", k, def, g_ini.c_str()); }
 static void ini_put(const wchar_t* k, int v) {
@@ -70,6 +157,16 @@ static void load_settings() {
     g_set.fullscreen = ini_int(L"fullscreen", 0) ? 1 : 0;
     g_set.gpu_warm = ini_int(L"gpu_warm", 1) ? 1 : 0;
     g_set.movies = ini_int(L"movies", 1) ? 1 : 0;
+    for (int i = 0; i < 8; i++) {   // the picture options: their value, back to the dropdown's choice
+        const PicOpt& p = PICS[i];
+        wchar_t buf[64];
+        GetPrivateProfileStringW(L"launcher", p.ini, L"", buf, 64, g_ini.c_str());
+        g_set.pic[i] = p.def;
+        if (buf[0])
+            for (int k = 0; k < p.n; k++)
+                if (!_wcsicmp(buf, p.vals[k] ? p.vals[k] : L"off")) g_set.pic[i] = k;
+    }
+    load_keys();
 }
 static void save_settings() {
     ini_put(L"res", g_set.res);
@@ -77,6 +174,11 @@ static void save_settings() {
     ini_put(L"fullscreen", g_set.fullscreen);
     ini_put(L"gpu_warm", g_set.gpu_warm);
     ini_put(L"movies", g_set.movies);
+    for (int i = 0; i < 8; i++) {
+        const PicOpt& p = PICS[i];
+        const int k = std::clamp(g_set.pic[i], 0, p.n - 1);
+        WritePrivateProfileStringW(L"launcher", p.ini, p.vals[k] ? p.vals[k] : L"off", g_ini.c_str());
+    }
 }
 
 static wstring exe_path() { return at(L"port\\build\\DarkSoulsRecomp.exe"); }
@@ -106,6 +208,9 @@ static wstring game_env(const Settings& s) {
     set(L"DES_FULLSCREEN", s.fullscreen ? L"1" : nullptr);
     set(L"DSR_GPU_WARM", s.gpu_warm ? L"1" : L"0");
     set(L"DSR_MOVIES", s.movies ? nullptr : L"0");
+    const wstring keys = pad_keys_env();
+    set(L"PAD_KEYS", keys.empty() ? nullptr : keys.c_str());
+    for (int i = 0; i < 8; i++) set(PICS[i].env, PICS[i].vals[std::clamp(s.pic[i], 0, PICS[i].n - 1)]);
     // Test and diagnostic switches must never reach a player's game from the environment the launcher was started
     // in (a scripted pad file would drive it, a dump would fill the disk). From PR #2 (huanghuangdaquan-beep).
     static const wchar_t* const CLEAR[] = {
@@ -175,7 +280,8 @@ const COLORREF BG = RGB(13, 11, 9), FIELD = RGB(23, 18, 12), GOLD = RGB(201, 165
                BRIGHT = RGB(236, 224, 191), MUTED = RGB(133, 116, 84), PRESSED = RGB(32, 25, 15),
                HEADER = RGB(18, 14, 10);
 }
-enum { ID_RES = 100, ID_FPS, ID_FULL, ID_WARM, ID_PLAY, ID_SAVES, ID_LOGS, ID_WMIN, ID_WCLOSE, ID_MOVIES };
+enum { ID_RES = 100, ID_FPS, ID_FULL, ID_WARM, ID_PLAY, ID_SAVES, ID_LOGS, ID_WMIN, ID_WCLOSE, ID_MOVIES, ID_CONTROLS,
+       ID_PICTURE };
 static const UINT WM_GAME_DONE = WM_APP + 1, WM_SETUP_DONE = WM_APP + 2;
 static const int W_LOG = 440, HEADER_H = 78;
 
@@ -284,7 +390,15 @@ static void create_controls() {
     y += 30;
     checkbox(L"Play the movies", ID_MOVIES, x, y, w, g_set.movies != 0,
              L"The opening and story movies. Off: the game skips them.");
-    y += 40;
+    y += 32;
+    add(L"BUTTON", L"Controls...", BS_OWNERDRAW | WS_TABSTOP, ID_CONTROLS, x, y, 120, 22,
+        L"Keyboard and mouse keys: change any of them.");
+    add(L"BUTTON", L"Picture...", BS_OWNERDRAW | WS_TABSTOP, ID_PICTURE, x + 132, y, 120, 22,
+        L"Picture filters: anti-aliasing (FXAA / SMAA), sharpening, vibrance, contrast, colour grade, "
+        L"vignette, film grain, texture filtering.");
+    g_links.insert(ID_CONTROLS);
+    g_links.insert(ID_PICTURE);
+    y += 36;
     g_sections.push_back({L"System", y});
     y += 30;
     checkbox(L"Keep the GPU warm", ID_WARM, x, y, w, g_set.gpu_warm != 0,
@@ -427,6 +541,300 @@ static DWORD WINAPI wait_setup(void* h) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The Controls and Picture windows (ported from the Demon's Souls launcher, its NOTES fixes 103 / 217)
+// ---------------------------------------------------------------------------------------------
+struct KeyDef { const wchar_t* name; int vk; const wchar_t* label; };
+static const KeyDef KEYDEFS[] = {
+    {L"LMB", VK_LBUTTON, L"Left mouse"}, {L"RMB", VK_RBUTTON, L"Right mouse"}, {L"MMB", VK_MBUTTON, L"Middle mouse"},
+    {L"MB4", VK_XBUTTON1, L"Mouse 4"}, {L"MB5", VK_XBUTTON2, L"Mouse 5"}, {L"SPACE", VK_SPACE, L"Space"},
+    {L"SHIFT", VK_LSHIFT, L"Shift"}, {L"RSHIFT", VK_RSHIFT, L"Right Shift"}, {L"CTRL", VK_LCONTROL, L"Ctrl"},
+    {L"RCTRL", VK_RCONTROL, L"Right Ctrl"}, {L"ALT", VK_LMENU, L"Alt"}, {L"RALT", VK_RMENU, L"Right Alt"},
+    {L"TAB", VK_TAB, L"Tab"}, {L"ENTER", VK_RETURN, L"Enter"}, {L"BACK", VK_BACK, L"Backspace"},
+    {L"CAPS", VK_CAPITAL, L"Caps Lock"}, {L"UP", VK_UP, L"Up"}, {L"DOWN", VK_DOWN, L"Down"}, {L"LEFT", VK_LEFT, L"Left"},
+    {L"RIGHT", VK_RIGHT, L"Right"}, {L"INS", VK_INSERT, L"Insert"}, {L"DEL", VK_DELETE, L"Delete"},
+    {L"HOME", VK_HOME, L"Home"}, {L"END", VK_END, L"End"}, {L"PGUP", VK_PRIOR, L"Page Up"},
+    {L"PGDN", VK_NEXT, L"Page Down"}, {L"F2", VK_F2, L"F2"}, {L"F3", VK_F3, L"F3"}, {L"F4", VK_F4, L"F4"},
+    {L"F5", VK_F5, L"F5"}, {L"F6", VK_F6, L"F6"}, {L"F7", VK_F7, L"F7"}, {L"F8", VK_F8, L"F8"}, {L"F9", VK_F9, L"F9"},
+    {L"F10", VK_F10, L"F10"},
+    {L"NUM0", VK_NUMPAD0, L"Num 0"}, {L"NUM1", VK_NUMPAD1, L"Num 1"}, {L"NUM2", VK_NUMPAD2, L"Num 2"},
+    {L"NUM3", VK_NUMPAD3, L"Num 3"}, {L"NUM4", VK_NUMPAD4, L"Num 4"}, {L"NUM5", VK_NUMPAD5, L"Num 5"},
+    {L"NUM6", VK_NUMPAD6, L"Num 6"}, {L"NUM7", VK_NUMPAD7, L"Num 7"}, {L"NUM8", VK_NUMPAD8, L"Num 8"},
+    {L"NUM9", VK_NUMPAD9, L"Num 9"}, {L"MINUS", VK_OEM_MINUS, nullptr}, {L"EQUALS", VK_OEM_PLUS, nullptr},
+    {L"LBRACKET", VK_OEM_4, nullptr}, {L"RBRACKET", VK_OEM_6, nullptr}, {L"BACKSLASH", VK_OEM_5, nullptr},
+    {L"SEMICOLON", VK_OEM_1, nullptr}, {L"QUOTE", VK_OEM_7, nullptr}, {L"COMMA", VK_OEM_COMMA, nullptr},
+    {L"PERIOD", VK_OEM_PERIOD, nullptr}, {L"SLASH", VK_OEM_2, nullptr}, {L"GRAVE", VK_OEM_3, nullptr},
+};
+// A..Z: the US QWERTY scan code of each letter. Letters are stored by position, as the game reads them (AZERTY
+// players get the same hand positions): the key pressed here is turned into the US letter in that place, and shown
+// as this keyboard's letter there.
+static const unsigned char US_SC[26] = {0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+                                         0x31, 0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C};
+static HKL key_layout() { return GetKeyboardLayout(0); }
+static wstring key_name_of_vk(int vk) {   // "" = not a key the game takes
+    if (vk >= '0' && vk <= '9') return wstring(1, (wchar_t)vk);
+    if (vk >= 'A' && vk <= 'Z') {
+        UINT sc = MapVirtualKeyExW((UINT)vk, MAPVK_VK_TO_VSC, key_layout());
+        for (int i = 0; i < 26; ++i)
+            if (US_SC[i] == sc) return wstring(1, (wchar_t)(L'A' + i));
+        return wstring(1, (wchar_t)vk);
+    }
+    for (auto& k : KEYDEFS)
+        if (k.vk == vk) return k.name;
+    return L"";
+}
+static wstring key_label(const wstring& name) {   // what a slot shows
+    if (name.empty()) return L"-";
+    if (name.size() == 1 && name[0] >= L'A' && name[0] <= L'Z') {
+        UINT vk = MapVirtualKeyExW(US_SC[name[0] - L'A'], MAPVK_VSC_TO_VK, key_layout());
+        if (vk >= 'A' && vk <= 'Z') return wstring(1, (wchar_t)vk);
+    }
+    if (name.size() == 1) return name;
+    for (auto& k : KEYDEFS)
+        if (name == k.name) {
+            if (k.label) return k.label;
+            wchar_t c = (wchar_t)(MapVirtualKeyExW((UINT)k.vk, MAPVK_VK_TO_CHAR, key_layout()) & 0x7FFF);
+            return c > L' ' ? wstring(1, c) : wstring(k.name);
+        }
+    return name;
+}
+
+// Both windows share one class: dark like the launcher, standard controls on it.
+enum { ID_K_FIRST = 300, ID_K_RESET = 400, ID_K_DONE, ID_K_STATUS, ID_K_HELP, ID_P_FIRST = 420, ID_P_RESET = 440,
+       ID_P_DONE, ID_P_HELP };
+static HWND g_kw, g_pw;           // the Controls window, the Picture window
+static int g_listen = -1;         // slot (action * 2 + 0/1) waiting for a key
+static bool g_listen_armed;       // everything was released since the click that started it
+static bool g_keys_changed;
+static ULONGLONG g_key_set_at;    // a key was just set: the click / right-click that set it is not a command too
+
+static void keys_refresh() {
+    for (int a = 0; a < N_ACTIONS; ++a)
+        for (int k = 0; k < 2; ++k) {
+            int slot = a * 2 + k;
+            SetWindowTextW(GetDlgItem(g_kw, ID_K_FIRST + slot), slot == g_listen ? L"press a key..." : key_label(g_keys[a][k]).c_str());
+        }
+}
+static void keys_status(const wstring& t) { SetWindowTextW(GetDlgItem(g_kw, ID_K_STATUS), t.c_str()); }
+
+static bool key_down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+static void keys_poll() {   // the timer while a slot listens: the first key or mouse button pressed
+    if (g_listen < 0 || GetForegroundWindow() != g_kw) return;
+    std::vector<int> vks = {VK_ESCAPE, VK_F1, VK_F11, VK_F12, VK_LWIN, VK_RWIN};
+    for (int c = '0'; c <= '9'; ++c) vks.push_back(c);
+    for (int c = 'A'; c <= 'Z'; ++c) vks.push_back(c);
+    for (auto& k : KEYDEFS) vks.push_back(k.vk);
+    int hit = 0;
+    for (int vk : vks)
+        if (key_down(vk)) { hit = vk; break; }
+    if (!g_listen_armed) { if (!hit) g_listen_armed = true; return; }   // the click (or a key) that started it
+    if (!hit) return;
+    const int slot = g_listen, a = slot / 2, k = slot % 2;
+    g_listen = -1;
+    KillTimer(g_kw, 1);
+    g_key_set_at = GetTickCount64();
+    if (hit == VK_ESCAPE) { keys_status(L"Cancelled."); keys_refresh(); return; }
+    if (hit == VK_F1 || hit == VK_F11 || hit == VK_F12 || hit == VK_LWIN || hit == VK_RWIN) {
+        keys_status(L"That key is taken (F1 frees the mouse, F11 fullscreen, F12 a capture). Pick another one.");
+        keys_refresh();
+        return;
+    }
+    wstring name = key_name_of_vk(hit);
+    if (name.empty()) { keys_refresh(); return; }
+    wstring moved;
+    for (int b = 0; b < N_ACTIONS; ++b)
+        for (int j = 0; j < 2; ++j)
+            if ((b != a || j != k) && g_keys[b][j] == name) {
+                g_keys[b][j].clear();
+                if (j == 0) { g_keys[b][0] = g_keys[b][1]; g_keys[b][1].clear(); }
+                moved = ACTIONS[b].label;
+            }
+    g_keys[a][k] = name;
+    if (k == 1 && g_keys[a][0].empty()) { g_keys[a][0] = name; g_keys[a][1].clear(); }
+    g_keys_changed = true;
+    keys_status(moved.empty() ? key_label(name) + L" is now " + ACTIONS[a].label + L"."
+                              : key_label(name) + L" is now " + ACTIONS[a].label + L" (taken off " + moved + L").");
+    keys_refresh();
+}
+
+static void pic_refresh() {
+    for (int i = 0; i < 8; i++)
+        SendMessageW(GetDlgItem(g_pw, ID_P_FIRST + i), CB_SETCURSEL, std::clamp(g_set.pic[i], 0, PICS[i].n - 1), 0);
+}
+
+static LRESULT CALLBACK popup_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
+    using namespace nx;
+    switch (m) {
+    case WM_COMMAND: {
+        const int id = LOWORD(wp);
+        if (w == g_pw) {
+            if (id >= ID_P_FIRST && id < ID_P_FIRST + 8 && HIWORD(wp) == CBN_SELCHANGE) {
+                const int k = (int)SendMessageW((HWND)lp, CB_GETCURSEL, 0, 0);
+                if (k >= 0 && k < PICS[id - ID_P_FIRST].n) g_set.pic[id - ID_P_FIRST] = k;
+            } else if (id == ID_P_RESET) {
+                for (int i = 0; i < 8; i++) g_set.pic[i] = PICS[i].def;
+                pic_refresh();
+            } else if (id == ID_P_DONE) DestroyWindow(w);
+            return 0;
+        }
+        if (GetTickCount64() - g_key_set_at < 500) return 0;   // the mouse button / Space that was just bound
+        if (id >= ID_K_FIRST && id < ID_K_FIRST + 2 * N_ACTIONS) {
+            g_listen = id - ID_K_FIRST;
+            SetFocus(w);   // keys go to the window, not to a button (Space would click it again)
+            g_listen_armed = false;
+            keys_status(L"Press the key or mouse button for " + wstring(ACTIONS[g_listen / 2].label) + L" (Esc cancels).");
+            keys_refresh();
+            SetTimer(w, 1, 15, nullptr);
+        } else if (id == ID_K_RESET) {
+            for (int a = 0; a < N_ACTIONS; ++a) split_keys(ACTIONS[a].def, g_keys[a]);
+            g_listen = -1;
+            g_keys_changed = true;
+            keys_status(L"Back to the default keys.");
+            keys_refresh();
+        } else if (id == ID_K_DONE) DestroyWindow(w);
+        return 0;
+    }
+    case WM_CONTEXTMENU: {   // right-click a slot: clear it
+        if (w != g_kw) break;
+        int id = GetDlgCtrlID((HWND)wp);
+        if (GetTickCount64() - g_key_set_at < 500) return 0;   // the right button was just bound
+        if (g_listen < 0 && id >= ID_K_FIRST && id < ID_K_FIRST + 2 * N_ACTIONS) {
+            int a = (id - ID_K_FIRST) / 2, k = (id - ID_K_FIRST) % 2;
+            g_keys[a][k].clear();
+            if (k == 0) { g_keys[a][0] = g_keys[a][1]; g_keys[a][1].clear(); }
+            g_keys_changed = true;
+            keys_status(wstring(ACTIONS[a].label) + (g_keys[a][0].empty() ? L" has no key now." : L": one key less."));
+            keys_refresh();
+        }
+        return 0;
+    }
+    case WM_TIMER: keys_poll(); return 0;
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)wp;
+        const int id = GetDlgCtrlID((HWND)lp);
+        SetTextColor(dc, id == ID_K_HELP || id == ID_K_STATUS || id == ID_P_HELP ? MUTED : TEXT);
+        SetBkColor(dc, BG);
+        return (LRESULT)g_br_bg;
+    }
+    case WM_CTLCOLORLISTBOX:
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)wp;
+        SetTextColor(dc, BRIGHT);
+        SetBkColor(dc, FIELD);
+        return (LRESULT)g_br_field;
+    }
+    case WM_CLOSE: DestroyWindow(w); return 0;
+    case WM_DESTROY:
+        if (w == g_kw) {
+            KillTimer(w, 1);
+            g_listen = -1;
+            if (g_keys_changed) save_keys();
+            g_kw = nullptr;
+        } else {
+            save_settings();
+            g_pw = nullptr;
+        }
+        EnableWindow(g_wnd, TRUE);
+        SetForegroundWindow(g_wnd);
+        return 0;
+    }
+    return DefWindowProcW(w, m, wp, lp);
+}
+
+static HWND popup_window(const wchar_t* title, int cw, int ch) {
+    static bool reg = false;
+    if (!reg) {
+        WNDCLASSEXW wc{sizeof wc};
+        wc.lpfnWndProc = popup_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = g_br_bg;
+        wc.lpszClassName = L"UnhollowedPopup";
+        RegisterClassExW(&wc);
+        reg = true;
+    }
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+    RECT r{0, 0, S(cw), S(ch)};
+    AdjustWindowRect(&r, style, FALSE);
+    RECT pr;
+    GetWindowRect(g_wnd, &pr);
+    return CreateWindowExW(0, L"UnhollowedPopup", title, style, pr.left + 20, pr.top + 20, r.right - r.left,
+                           r.bottom - r.top, g_wnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+}
+static HWND popup_add(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD st, int id, int x, int y, int w, int h,
+                      const wchar_t* tip = nullptr) {
+    HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | st, S(x), S(y), S(w), S(h), parent,
+                             (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)g_font, FALSE);
+    SetWindowTheme(c, !_wcsicmp(cls, WC_COMBOBOXW) ? L"DarkMode_CFD" : L"DarkMode_Explorer", nullptr);
+    if (tip && g_tip) {
+        TOOLINFOW ti{};
+        ti.cbSize = sizeof ti;
+        ti.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+        ti.hwnd = parent;
+        ti.uId = (UINT_PTR)c;
+        ti.lpszText = (LPWSTR)tip;
+        SendMessageW(g_tip, TTM_ADDTOOLW, 0, (LPARAM)&ti);
+    }
+    return c;
+}
+
+static void on_controls() {
+    if (g_kw) { SetForegroundWindow(g_kw); return; }
+    const int ROWS = (N_ACTIONS + 1) / 2, CW = 340, TOP = 100, RH = 27;
+    const int cw = 2 * CW + 16, ch = TOP + ROWS * RH + 90;
+    g_kw = popup_window(L"Controls - keyboard and mouse", cw, ch);
+    if (!g_kw) return;
+    g_keys_changed = false;
+    popup_add(g_kw, L"STATIC",
+              L"Click a slot, then press the key or mouse button for it. Right-click a slot to clear it. Two keys per "
+              L"action; a key goes to one action only. Fixed keys: F1 frees the mouse, F11 / Alt+Enter fullscreen, "
+              L"F12 a capture. "
+              L"An Xbox controller always works too (DualShock / DualSense: Steam Input or DS4Windows).",
+              SS_LEFT, ID_K_HELP, 12, 8, cw - 24, TOP - 14);
+    for (int a = 0; a < N_ACTIONS; ++a) {
+        int col = a / ROWS, row = a % ROWS;
+        int x = 12 + col * (CW + 8), y = TOP + row * RH;
+        popup_add(g_kw, L"STATIC", ACTIONS[a].label, SS_LEFT, -1, x, y + 4, 144, 20);
+        for (int k = 0; k < 2; ++k)
+            popup_add(g_kw, WC_BUTTONW, L"", BS_PUSHBUTTON, ID_K_FIRST + a * 2 + k, x + 148 + k * 94, y, 90, 24);
+    }
+    int y = TOP + ROWS * RH + 8;
+    popup_add(g_kw, L"STATIC", L"", SS_LEFT, ID_K_STATUS, 12, y, cw - 24, 36);
+    y += 42;
+    popup_add(g_kw, WC_BUTTONW, L"Reset to defaults", BS_PUSHBUTTON, ID_K_RESET, 12, y, 140, 28);
+    popup_add(g_kw, WC_BUTTONW, L"Done", BS_DEFPUSHBUTTON, ID_K_DONE, cw - 12 - 100, y, 100, 28);
+    keys_refresh();
+    keys_status(L"Saved when this window closes.");
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(g_kw, SW_SHOW);
+}
+
+static void on_picture() {
+    if (g_pw) { SetForegroundWindow(g_pw); return; }
+    const int TOP = 64, RH = 32, cw = 420, ch = TOP + 8 * RH + 56;
+    g_pw = popup_window(L"Picture filters", cw, ch);
+    if (!g_pw) return;
+    popup_add(g_pw, L"STATIC",
+              L"Applied to the finished frame, before it is scaled to the window; the HUD and menus included. "
+              L"Hover an option for what it does. Saved when this window closes.",
+              SS_LEFT, ID_P_HELP, 12, 8, cw - 24, TOP - 14);
+    for (int i = 0; i < 8; i++) {
+        const PicOpt& p = PICS[i];
+        const int y = TOP + i * RH;
+        popup_add(g_pw, L"STATIC", p.label, SS_LEFT, -1, 12, y + 3, 140, 20);
+        HWND cb = popup_add(g_pw, WC_COMBOBOXW, nullptr, CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, ID_P_FIRST + i,
+                            156, y, cw - 156 - 12, 200, p.tip);
+        for (int k = 0; k < p.n; k++) SendMessageW(cb, CB_ADDSTRING, 0, (LPARAM)p.names[k]);
+    }
+    const int y = TOP + 8 * RH + 14;
+    popup_add(g_pw, WC_BUTTONW, L"All off", BS_PUSHBUTTON, ID_P_RESET, 12, y, 120, 28);
+    popup_add(g_pw, WC_BUTTONW, L"Done", BS_DEFPUSHBUTTON, ID_P_DONE, cw - 12 - 100, y, 100, 28);
+    pic_refresh();
+    EnableWindow(g_wnd, FALSE);
+    ShowWindow(g_pw, SW_SHOW);
+}
+
 // SET UP: SETUP.bat in a console window of its own (it asks for the disc image and shows its progress there).
 static void on_setup() {
     if (!exists(at(L"SETUP.bat"))) { set_status(L"SETUP.bat is missing from this folder."); return; }
@@ -488,6 +896,8 @@ static LRESULT CALLBACK wnd_proc(HWND w, UINT m, WPARAM wp, LPARAM lp) {
         else if (id == ID_WMIN) ShowWindow(w, SW_MINIMIZE);
         else if (id == ID_SAVES) open_folder(L"saves");
         else if (id == ID_LOGS) open_folder(L"logs");
+        else if (id == ID_CONTROLS) on_controls();
+        else if (id == ID_PICTURE) { read_controls(); on_picture(); }
         else if (g_checkboxes.count(id) && HIWORD(wp) == BN_CLICKED) check(id, !checked(id));
         return 0;
     }

@@ -70,7 +70,8 @@ downloaded during the install. The terminal way is the same thing: `DSR_ISO=<you
    own firmware update, decrypts the EBOOT, fetches and patches the toolkit, lifts the game's code and builds it.
    The first run takes a while (mostly the compile); running it again continues where it stopped.
 4. **`UnhollowedLauncher.exe`** then appears next to it: resolution (1x to 4x), 60 or 30 fps, fullscreen,
-   movies, and PLAY. Saves go to `saves\`; `PLAY.bat` starts the game without the launcher.
+   movies, **Controls...** (rebind every keyboard and mouse key), **Picture...** (anti-aliasing: FXAA or SMAA,
+   sharpening, vibrance, contrast, colour grades, vignette, film grain, texture filtering), and PLAY. Saves go to `saves\`; `PLAY.bat` starts the game without the launcher.
 
 Windows plays through the Undead Asylum to Firelink Shrine on the developer's PCs (D3D12, 60 fps, character
 shadows, fog gates); it has had far less play than the Mac build. Keyboard and mouse use the same keys as below
