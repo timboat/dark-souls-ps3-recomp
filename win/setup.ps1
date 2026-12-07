@@ -240,6 +240,12 @@ foreach ($s in $Steps) {
                 Fail 'no Python here loads cryptography (install Python 3.12 from python.org, then run this again)'
             }
         }
+        # Pillow: tools\kbm_icons.py draws the keyboard / mouse and Xbox button icons with it (an older venv gets it now)
+        & $Vpy -c 'import PIL' *> $null
+        if ($LASTEXITCODE -ne 0) {
+            & $Vpy -m pip install --quiet --disable-pip-version-check 'Pillow>=10'
+            if ($LASTEXITCODE -ne 0) { Warn 'pip could not install Pillow: the game keeps the PS3 button icons' }
+        }
         Info "$(& $Vpy --version 2>&1) in $Venv"
     }
     'game' {
@@ -422,6 +428,14 @@ foreach ($s in $Steps) {
         if ($env:DSR_CONFIGURE_ONLY) { Info 'configured (DSR_CONFIGURE_ONLY: not compiled)'; continue }
         if (-not (Test-Path (Join-Path $Build 'DarkSoulsRecomp.exe'))) { Fail 'the build ended without DarkSoulsRecomp.exe' }
         Info "built: $Build\DarkSoulsRecomp.exe  (play: UnhollowedLauncher.exe or PLAY.bat)"
+        # The keyboard / mouse and Xbox button icons, drawn from this disc's own atlases (textures\kbm, textures\xbox;
+        # the launcher draws the keyboard ones again when the key bindings change). Not fatal: without them the
+        # game shows the PS3 icons.
+        & $Vpy -c 'import PIL' *> $null
+        if ($LASTEXITCODE -eq 0) {
+            & $Vpy (Join-Path $Root 'tools\kbm_icons.py') $UsrDir
+            if ($LASTEXITCODE -ne 0) { Warn 'the button icons could not be drawn: the game keeps the PS3 icons' }
+        } else { Warn 'no Pillow in the Python environment: the game keeps the PS3 button icons' }
     }
     }
 }

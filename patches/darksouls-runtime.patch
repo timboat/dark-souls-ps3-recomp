@@ -17,7 +17,7 @@ index 81fb3d77..bb26a8c3 100644
          }
          if (-left > 50e6) { due = now; late_drops++; }   /* a hitch: no burst to catch up */
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..a7d31add 100644
+index 9c9182cd..cfc96aa9 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
 @@ -48,6 +48,7 @@
@@ -104,10 +104,34 @@ index 9c9182cd..a7d31add 100644
      }
      memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
      for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
-@@ -2643,6 +2706,81 @@ skip_inject: ;
+@@ -2643,6 +2706,133 @@ skip_inject: ;
            }
        } }
  
++    /* PAD_WATCH=<ea>[,<ea>...] (up to 8 guest addresses): print a 32-bit word whenever it changes, checked at
++     * every port-0 pad read, with the pad-read count and milliseconds since the first read. For finding which of
++     * a game's state words follow a screen (a test aid, like PAD_CMD_FILE's M snapshots). */
++    { static int s_wn = -1; static u32 s_wa[8], s_wv[8]; static unsigned long long s_w0, s_wreads;
++      if (s_wn < 0) {
++          s_wn = 0;
++          const char* e = getenv("PAD_WATCH");
++          while (e && *e && s_wn < 8) { s_wa[s_wn++] = (u32)strtoul(e, (char**)&e, 0); if (*e == ',') e++; else break; }
++          for (int i = 0; i < s_wn; i++) s_wv[i] = 0xDEADBEEFu;
++      }
++      if (s_wn > 0 && port_no == 0) {
++          const unsigned long long now = GetTickCount64();
++          if (!s_w0) s_w0 = now;
++          s_wreads++;
++          for (int i = 0; i < s_wn; i++) {
++              const u32 v = vm_read32(s_wa[i]);
++              if (v != s_wv[i]) {
++                  fprintf(stderr, "[watch] %08X: %08X -> %08X (read %llu, %llu ms)\n", s_wa[i], s_wv[i], v, s_wreads,
++                          now - s_w0);
++                  s_wv[i] = v;
++              }
++          }
++      } }
++
 +    /* PAD_CMD_FILE=<path>: live input for a driven (headless) test run. Lines appended to the
 +     * file while the title runs are executed in order, one at a time:
 +     *     <mask> [polls]          hold buttons (PAD_SCRIPT encoding) for <polls> pad reads (default 40)
@@ -120,6 +144,7 @@ index 9c9182cd..a7d31add 100644
 +      static unsigned long long s_cf_last;
 +      static struct { char kind; unsigned mask; int x, y, polls; } q[256];
 +      static int q_head, q_tail, cur = -1, cur_left; static unsigned long long cur_until;
++      static char s_mpath[256][400];   /* M <path>: each queued snapshot's file */
 +      if (s_cf < 0) { const char* e = getenv("PAD_CMD_FILE"); s_cf = (e && *e) ? 1 : 0;
 +                      if (s_cf) snprintf(s_cf_path, sizeof s_cf_path, "%s", e); }
 +      if (s_cf && port_no == 0) {
@@ -155,6 +180,13 @@ index 9c9182cd..a7d31add 100644
 +                          }
 +                          continue;
 +                      }
++                      if (k == 'M') {
++                          /* M <path>: queued like a button: when its turn comes, write guest memory 0 .. 0x20000000
++                           * (512 MB: main memory and the game's heap) to <path>, for snapshots before / after a game
++                           * state change (finding where the game keeps it). A test aid. */
++                          if (sscanf(line + 1, " %399[^\r\n]", s_mpath[q_tail]) != 1) continue;
++                          p = 1;
++                      } else
 +                      if (k == 'L' || k == 'R') { if (sscanf(line + 1, "%d %d %d", &a, &b, &p) < 2) continue; }
 +                      else if (k == 'W') { k = 'W'; if (sscanf(line + 1, "%d", &p) < 1) continue; }
 +                      else if (k == 'T') { if (sscanf(line + 1, "%d", &p) < 1) continue; }
@@ -168,8 +200,28 @@ index 9c9182cd..a7d31add 100644
 +              }
 +          }
 +          if (cur < 0 && q_head != q_tail) { cur = q_head; q_head = (q_head + 1) % 256; cur_left = q[cur].polls;
++                                             if (q[cur].kind == 'B')
++                                                 fprintf(stderr, "[padcmd] press 0x%04X for %d reads\n", q[cur].mask, q[cur].polls);
 +                                             if (q[cur].kind == 'T') cur_until = GetTickCount64() + (unsigned long long)q[cur].polls; }
 +          if (cur >= 0 && q[cur].kind == 'T') { if (GetTickCount64() >= cur_until) cur = -1; }
++          else if (cur >= 0 && q[cur].kind == 'M') {
++              /* chunks whose host pages are not committed are written as zeros */
++              FILE* mf = fopen(s_mpath[cur], "wb");
++              if (mf) {
++                  static unsigned char zero[0x10000];
++                  for (u32 ea = 0; ea < 0x20000000u; ea += 0x10000u) {
++                      const void* hp = vm_base + ea;
++                      MEMORY_BASIC_INFORMATION mbi;
++                      const int ok = VirtualQuery(hp, &mbi, sizeof mbi) == sizeof mbi && mbi.State == MEM_COMMIT &&
++                                     !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
++                                     (const char*)mbi.BaseAddress + mbi.RegionSize >= (const char*)hp + 0x10000u;
++                      fwrite(ok ? hp : zero, 1, 0x10000u, mf);
++                  }
++                  fclose(mf);
++                  fprintf(stderr, "[padcmd] memory snapshot -> %s\n", s_mpath[cur]);
++              } else fprintf(stderr, "[padcmd] memory snapshot: cannot write %s\n", s_mpath[cur]);
++              cur = -1;
++          }
 +          else if (cur >= 0) {
 +              if (q[cur].kind == 'B') {
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] |= (u16)(q[cur].mask & 0xFF);
@@ -186,7 +238,7 @@ index 9c9182cd..a7d31add 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
-@@ -2791,6 +2929,14 @@ skip_inject: ;
+@@ -2791,6 +2981,14 @@ skip_inject: ;
      }
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;

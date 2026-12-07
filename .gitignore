@@ -69,3 +69,6 @@ __pycache__/
 *.RIF
 *.edat
 *.EDAT
+
+# button icons drawn from the game's own atlases (tools/kbm_icons.py) and texture dumps / packs: never commit
+textures/

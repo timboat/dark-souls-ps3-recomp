@@ -342,3 +342,24 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
   ones that differ from the defaults reach the game as PAD_KEYS, read by cellPad.c's souls layout; letters by key
   position, so AZERTY works; F1 / F11 / F12 are fixed) and "Picture..." (one dropdown per filter, the same
   values as the Demon's Souls launchers). Both windows ported from the Demon's Souls launcher (fixes 103, 217).
+
+## Button icons: keyboard / mouse and Xbox (2026-12-06)
+
+- tools/kbm_icons.py (ported from the Demon's Souls port's, its fixes 91 / 103 / 163) draws textures\kbm and
+  textures\xbox from YOUR disc: Dark Souls' glyph page DSFont24_1000 (in /font/english/dsfont24.tpf.dcx; texture
+  pack KEY 9AD1B8C4BE633291) and Menu11 (the item / equipment menus' tab hints L1< >R1 L2< >R2; dvdbnd entry hash
+  2071192D, KEY B0C1FEE47FF78E42), read out of USRDIR\dvdbnd.bdt through the BHD5 index (path hash h = h*37 + c
+  over the lower-case path; files DCX-compressed). sha1 guards: 2bb08999a64520cf / 95b26c75989681d7 (BLUS-30782).
+  Letters are the game's own dsfont24 (/font/english/dsfont24.ccm.dcx, the same format as Demon's Souls').
+- Dark Souls keeps Demon's Souls' glyph order on that page but not its 26-px grid, so each cell box is the glyph's
+  own, measured from the alpha. Found by dumping textures (LD_TEX_DUMP=1) at the bonfire and matching decoded
+  pixels against every TPF in dvdbnd (a one-off scan).
+- The runtime part was already in the shared toolkit: rsx_tex_pack.c loads both folders, rsx_live_draw.c shows
+  textures\kbm while the keyboard / mouse was used last and textures\xbox while an XInput pad was (LD_TEX_KBM,
+  LD_TEX_PAD to force either). SETUP's build step draws both sets (Pillow joins the venv); the launcher draws the
+  keyboard set again before Play when the bindings changed (--if-stale, 0.2 s when they did not).
+- Checked in game (forced sets): the START panel reads "Select / E: Enter / Space: Close" with the mouse buttons on
+  its tabs, and "Select / A: Enter / B: Close" with LB / RB for the Xbox pad. Not done yet: the title screen's
+  PRESS START BUTTON text, and the Mac (its input map is not PAD_KEYS; no Xbox set there).
+- Test aids added while looking for the game's menu state (cellPad.c): PAD_CMD_FILE "M <file>" (queued) writes guest
+  memory 0..512 MB to a file; PAD_WATCH=<ea>,... logs every change of up to 8 words with the pad-read count.

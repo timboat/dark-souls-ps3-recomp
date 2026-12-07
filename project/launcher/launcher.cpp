@@ -228,7 +228,26 @@ static wstring game_env(const Settings& s) {
     return out;
 }
 
+// The keyboard / mouse button icons follow the key bindings: tools\kbm_icons.py --if-stale draws them again when the
+// bindings or its art changed (about a second), else returns at once. No Python environment (.venv, made by
+// SETUP.bat) or no game files: the icons stay as they are.
+static void refresh_icons() {
+    const wstring py = at(L".venv\\Scripts\\python.exe"), tool = at(L"tools\\kbm_icons.py");
+    if (!exists(py) || !exists(tool) || !exists(at(L"game\\PS3_GAME\\USRDIR\\dvdbnd.bhd5"))) return;
+    wstring cmd = L"\"" + py + L"\" \"" + tool + L"\" --if-stale";
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(py.c_str(), cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, g_root.c_str(),
+                        &si, &pi))
+        return;
+    WaitForSingleObject(pi.hProcess, 60000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+}
+
 static HANDLE start_game(const Settings& s) {
+    refresh_icons();
     wchar_t cs[MAX_PATH];
     DWORD n = GetEnvironmentVariableW(L"ComSpec", cs, MAX_PATH);
     wstring comspec = (n && n < MAX_PATH) ? wstring(cs, n) : wstring(L"C:\\Windows\\System32\\cmd.exe");
@@ -392,7 +411,7 @@ static void create_controls() {
              L"The opening and story movies. Off: the game skips them.");
     y += 32;
     add(L"BUTTON", L"Controls...", BS_OWNERDRAW | WS_TABSTOP, ID_CONTROLS, x, y, 120, 22,
-        L"Keyboard and mouse keys: change any of them.");
+        L"Keyboard and mouse keys: change any of them. The button prompts in the game follow them.");
     add(L"BUTTON", L"Picture...", BS_OWNERDRAW | WS_TABSTOP, ID_PICTURE, x + 132, y, 120, 22,
         L"Picture filters: anti-aliasing (FXAA / SMAA), sharpening, vibrance, contrast, colour grade, "
         L"vignette, film grain, texture filtering.");
@@ -789,7 +808,7 @@ static void on_controls() {
     popup_add(g_kw, L"STATIC",
               L"Click a slot, then press the key or mouse button for it. Right-click a slot to clear it. Two keys per "
               L"action; a key goes to one action only. Fixed keys: F1 frees the mouse, F11 / Alt+Enter fullscreen, "
-              L"F12 a capture. "
+              L"F12 a capture. The button prompts in the game follow these keys while you play with the keyboard. "
               L"An Xbox controller always works too (DualShock / DualSense: Steam Input or DS4Windows).",
               SS_LEFT, ID_K_HELP, 12, 8, cw - 24, TOP - 14);
     for (int a = 0; a < N_ACTIONS; ++a) {
