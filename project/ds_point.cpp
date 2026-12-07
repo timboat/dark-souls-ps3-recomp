@@ -305,7 +305,35 @@ extern "C" void ds_pt_apply_gate(ppu_context* ctx)
                 ps3_host_menu_step(c - cur, 0);
             }
         }
-    } else if (vf34 == 0x00906BA0u || rd32(rd32(vt + 0x8C)) == 0x009113E0u) {
+    } else if (vt == 0x017C6988u || vt == 0x017C2980u) {
+        // One-column menus whose row moves only by input: the Start menu's fourth tab (017C6988, row +0xF8) and the
+        // title's NEW GAME / LOAD GAME (017C2980, row +0x100). Rows are button%d_0 (inside cursor%d_0); the count is
+        // what is drawn. The pointer walks there with up / down presses, reading the row back after each.
+        static unsigned done = 0xFFFFFFFFu, tgt_frame, step_frame;
+        static uint32_t tgt_dlg; static int tr = -1, presses;
+        const uint32_t row_off = vt == 0x017C6988u ? 0xF8u : 0x100u;
+        int n = 0;
+        for (int i = 0; i < g_n; i++)
+            if (g_tab[i].dlg == self && ds_pt_current(&g_tab[i]) && g_tab[i].col == 0 && g_tab[i].row + 1 > n &&
+                (g_tab[i].kind == PK_BUTTON || g_tab[i].kind == PK_CURSOR))
+                n = g_tab[i].row + 1;
+        const int r0 = (int)rd32(self + row_off);
+        if (n > 0 && n <= 16 && r0 >= 0 && r0 < n) {
+            int r, c; unsigned seq; float x, y;
+            int over = ds_pt_find(self, PK(PK_BUTTON), &r, &c);
+            if (!over) over = ds_pt_find(self, PK(PK_CURSOR), &r, &c);
+            over = over && c == 0 && r < n;
+            ds_pt_publish(over ? (r == r0 ? 1 : 2) : 0);
+            if (over && r != r0 && ps3_host_pointer(&x, &y, &seq) && seq != done) {
+                done = seq; tgt_dlg = self; tr = r; tgt_frame = f; presses = 0; step_frame = 0;
+                ds_pt_log_apply(vt == 0x017C6988u ? "tab3menu" : "title", self, r0, r);
+            }
+            if (tr >= 0 && tgt_dlg == self) {
+                if (r0 == tr || f - tgt_frame > 180u || presses > 16) tr = -1;
+                else if (f - step_frame >= 6u) { step_frame = f; presses++; ps3_host_menu_step(0, tr > r0 ? 1 : -1); }
+            }
+        }
+    } else if (vf34 == 0x00906BA0u || vf34 == 0x00952B10u || rd32(rd32(vt + 0x8C)) == 0x009113E0u) {
         // ButtonGroup family (the equipment grid I02-00, ...; Demon's Souls' DsMenuDlgButtonGroup): row +0xF4, column
         // +0xF8 of rows +0xFC x columns +0x100, cells button%d_%d (inside the slightly larger cursor%d_%d). The rows
         // are irregular (a down press may change the column), so the pointer walks there with d-pad presses

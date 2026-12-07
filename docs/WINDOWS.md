@@ -410,8 +410,17 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
   keeps the plain menu mouse (a click confirms anywhere).
 - Checked in game with a scripted pointer (new PAD_CMD_FILE "P x y", queued with the presses, and PAD_TEST_POINT=1,
   which now also works with the window in the back): inventory rows 0 -> 2 -> 3 -> 0, Start tabs 0 -> 3 -> 0 -> 1
-  (then Cross opened tab 1), equipment grid (2,0) -> (1,4) -> (0,4) -> (0,0), each confirmed on frame dumps. Not
-  done: the title's NEW GAME / LOAD GAME pair (its own class), dialogs not seen yet (bonfire, shops and level-up
-  are probably lists: not checked), a real mouse click (no click test hook on Windows), the Mac (no d-pad steps).
+  (then Cross opened tab 1), equipment grid (2,0) -> (1,4) -> (0,4) -> (0,0), each confirmed on frame dumps.
+- Second round (2026-12-07), from a logged tour (d-pad steps in each screen, the field that moves = the selection):
+  the bonfire menu (017C0E70) is a list (covered as it was); the item popup Ins_I01-01 (017C3BB8, vf34 0x00952B10:
+  Use / Drop / Change Order / Reset Order) has the button-group layout and joins the grid walker (it steps over a
+  greyed-out row); the Start menu's fourth tab, the System menu (017C6988: Options / Brightness / Quit Game, row
+  +0xF8), and the title's NEW GAME / LOAD GAME (017C2980, row +0x100) get a one-column walker. All checked on frame
+  dumps. The third tab (017C3ED0) does not move on d-pad presses: a view, nothing to select.
+  Test aid: PAD_CMD_FILE "X <n>" presses Circle only while a menu is open (at most n times): backing out of menus
+  without rolling in the game (blind Circle presses once rolled the test character off the Lodge).
+- Not done: level-up, shops and talk choices (not reachable from the test save; Demon's Souls' are lists, as
+  Dark Souls' bonfire menu, inventory and load list are), a real mouse click (no click test hook on Windows),
+  the Mac (no d-pad steps).
 - DS_POINT=0 turns hover-select off; DS_POINT_LOG=1 logs drawn items (every DS_POINT_EVERY frames), the focused
   dialogs' fields and every move.
