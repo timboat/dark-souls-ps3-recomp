@@ -17,10 +17,10 @@ index 81fb3d77..bb26a8c3 100644
          }
          if (-left > 50e6) { due = now; late_drops++; }   /* a hitch: no burst to catch up */
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..f90e9c03 100644
+index 9c9182cd..a5bf95f1 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -43,11 +43,22 @@
+@@ -43,11 +43,23 @@
  #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
  #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
  
@@ -40,10 +40,11 @@ index 9c9182cd..f90e9c03 100644
   * flip schedule replays the same screens however slow the run is. */
  extern u32 cellGcm_flip_request_count(void);
 +static int g_padcmd_stick[6];   /* PAD_CMD_FILE: L active,x,y, R active,x,y for the current read */
++static volatile LONG g_padcmd_ptr = -1;   /* PAD_CMD_FILE P x y: the scripted pointer, client x << 16 | y (-1 none) */
  static double pad_clock(unsigned long long t0_ms)
  {
      static int flips = -1;
-@@ -779,7 +790,7 @@ int ps3_host_mouse_captured(void) { return s_mouse_cap != 0; }
+@@ -779,9 +791,15 @@ int ps3_host_mouse_captured(void) { return s_mouse_cap != 0; }
   * uncaptured clicks count
   * only inside the game window, and need no capturing click first. PAD_MENU_MOUSE=0 = off. DES_MENU_LOG=1 logs the
   * mask. Wheel counts come from WM_INPUT (rsx_null_backend.c); PAD_TEST_WHEEL="<sec>:<notches>[;...]" (TEST). */
@@ -51,8 +52,117 @@ index 9c9182cd..f90e9c03 100644
 +#define DES_MENU_GATE (pad_menu_gate())
  static volatile LONG s_menu_mask;     /* the game's menu bitmask (game thread) */
  static volatile LONG s_wheel_acc;     /* wheel delta not yet used (WHEEL_DELTA = 120 per notch) */
++/* Pointer steps (ps3_host_menu_step): d-pad presses a game's pointing code asks for -- e.g. Dark Souls' Start menu
++ * tabs, whose selection moves only by input -- pressed through the wheel's queue below, so the game sees real
++ * presses (its own sound, help text and highlight). x: + right / - left, y: + down / - up. */
++static volatile LONG s_step_x, s_step_y;
++static int s_step_pulse;   /* this poll's d-pad press is a pointer step: it does not take the pointer's authority */
++void ps3_host_menu_step(int dx, int dy) { if (dx) InterlockedAdd(&s_step_x, dx); if (dy) InterlockedAdd(&s_step_y, dy); }
  static volatile LONG s_pad_reports;   /* fresh reports handed to the game on port 0 (wheel pulse timing) */
-@@ -1701,6 +1712,67 @@ static void pad_poll_sdl2(void)
+ /* A game menu is open (the same gate as the menu mouse above); the window's idle-cursor hiding stays off in menus
+  * (rsx_null_backend.c, Demon's Souls NOTES fix 161). */
+@@ -1035,7 +1053,7 @@ static void pad_poll_keyboard_souls(PadHostState* hs, int mouse_ok)
+      * cursor. Outside menus the wheel is dropped. */
+     {
+         static int hold = -1, rem = 0, phase = 0, dir = 0, qn = 0, qh = 0;
+-        static signed char q[8];   /* ring of queued notches: +1 = d-pad up, -1 = down */
++        static signed char q[16];  /* queued presses: wheel +1 up / -1 down; pointer steps +2 right / -2 left, +3 up / -3 down */
+         static unsigned last_mask;
+         static LONG mark;
+         if (hold < 0) { const char* e = getenv("PAD_WHEEL_HOLD"); hold = e ? atoi(e) : 2; if (hold < 1 || hold > 30) hold = 2; }
+@@ -1049,25 +1067,37 @@ static void pad_poll_keyboard_souls(PadHostState* hs, int mouse_ok)
+         rem += (int)InterlockedExchange(&s_wheel_acc, 0);
+         int notches = rem / 120;
+         rem -= notches * 120;
+-        if (!menu || mask_now != last_mask || menu_click) { qn = 0; rem = 0; notches = 0; }
++        int sx = (int)InterlockedExchange(&s_step_x, 0), sy = (int)InterlockedExchange(&s_step_y, 0);
++        if (!menu || mask_now != last_mask || menu_click) { qn = 0; rem = 0; notches = 0; sx = sy = 0; }
+         if (!menu) phase = 0;
+         last_mask = mask_now;
+         if (menu) {
+-            for (; notches && qn < 8; notches += notches > 0 ? -1 : 1, qn++)
+-                q[(qh + qn) & 7] = (signed char)(notches > 0 ? 1 : -1);
++            for (; notches && qn < 16; notches += notches > 0 ? -1 : 1, qn++)
++                q[(qh + qn) & 15] = (signed char)(notches > 0 ? 1 : -1);
++            for (; sx && qn < 16; sx += sx > 0 ? -1 : 1, qn++) q[(qh + qn) & 15] = (signed char)(sx > 0 ? 2 : -2);
++            for (; sy && qn < 16; sy += sy > 0 ? -1 : 1, qn++) q[(qh + qn) & 15] = (signed char)(sy > 0 ? -3 : 3);
+             const LONG now = s_pad_reports;
+             if (phase == 1 && (unsigned)(now - mark) >= (unsigned)hold) { phase = 2; mark = now; }
+             else if (phase == 2 && (unsigned)(now - mark) >= (unsigned)hold) phase = 0;
+             if (phase == 0 && qn) {
+-                const int e = q[qh]; qh = (qh + 1) & 7; qn--;
+-                dir = e > 0 ? 1 : -1; phase = 1; mark = now;
++                dir = q[qh]; qh = (qh + 1) & 15; qn--;
++                phase = 1; mark = now;
+             }
+-            if (phase == 1) btns |= dir > 0 ? CELL_PAD_CTRL_UP : CELL_PAD_CTRL_DOWN;   /* wheel forward = up */
++            s_step_pulse = phase == 1 && (dir < -1 || dir > 1);
++            if (phase == 1)   /* wheel forward = up */
++                btns |= (dir == 1 || dir == 3) ? CELL_PAD_CTRL_UP : (dir == -1 || dir == -3) ? CELL_PAD_CTRL_DOWN :
++                        dir == 2 ? CELL_PAD_CTRL_RIGHT : CELL_PAD_CTRL_LEFT;
+         }
+     }
+     hs->buttons = btns;
+     hs->connected = 1;
+ 
++    {   /* DES_POINT_LOG=1: once a second, whether the pointing block runs at all */
++        static int glog = -1; static ULONGLONG glast;
++        if (glog < 0) { const char* e = getenv("DES_POINT_LOG"); glog = (e && *e && *e != '0') ? 1 : 0; }
++        if (glog && menu && GetTickCount64() - glast >= 1000) { glast = GetTickCount64();
++            fprintf(stderr, "[pt-gate0] point_on=%d menu=%d mouse_cap=%d\n", pad_point_on(), menu, (int)s_mouse_cap); }
++    }
+     if (pad_point_on() && menu && !s_mouse_cap) {   /* pointing: where the arrow is in menu units */
+         static struct { double t; int x, y; } tc[16]; static int ntc = -1;
+         if (ntc < 0) { ntc = 0; const char* e = getenv("PAD_TEST_CLIENT");
+@@ -1077,7 +1107,9 @@ static void pad_poll_keyboard_souls(PadHostState* hs, int mouse_ok)
+         HWND g = pad_game_hwnd();
+         RECT cr; POINT q; int have = 0;
+         if (g && GetClientRect(g, &cr) && cr.right > 0 && cr.bottom > 0) {
+-            if (ntc) {   /* TEST: the last scripted point that has started */
++            if (g_padcmd_ptr >= 0) {   /* TEST: PAD_CMD_FILE P x y */
++                q.x = (LONG)((unsigned long)g_padcmd_ptr >> 16); q.y = (LONG)(g_padcmd_ptr & 0xFFFF); have = 1;
++            } else if (ntc) {   /* TEST: the last scripted point that has started */
+                 const double t = pad_clock(s_key_t0);
+                 for (int i = 0; i < ntc; i++) if (t >= tc[i].t) { q.x = tc[i].x; q.y = tc[i].y; have = 1; }
+             } else if ((scr || GetForegroundWindow() == g) && GetCursorPos(&q) && ScreenToClient(g, &q))
+@@ -1085,6 +1117,16 @@ static void pad_poll_keyboard_souls(PadHostState* hs, int mouse_ok)
+         }
+         float gx = 0, gy = 0;
+         const int inside = have && ps3_host_client_to_guest(q.x, q.y, cr.right, cr.bottom, &gx, &gy);
++        {   /* DES_POINT_LOG=1: once a second, why the arrow is or is not seen */
++            static int slog = -1; static ULONGLONG slast;
++            if (slog < 0) { const char* e = getenv("DES_POINT_LOG"); slog = (e && *e && *e != '0') ? 1 : 0; }
++            if (slog && GetTickCount64() - slast >= 1000) {
++                slast = GetTickCount64();
++                fprintf(stderr, "[pt-state] t=%.2f hwnd=%p client=%ldx%ld have=%d q=(%ld,%ld) inside=%d guest=(%.1f,%.1f) ntc=%d\n",
++                        s_key_t0 ? pad_clock(s_key_t0) : 0.0, (void*)g, g ? (long)cr.right : -1L, g ? (long)cr.bottom : -1L,
++                        have, have ? (long)q.x : 0L, have ? (long)q.y : 0L, inside, gx, gy, ntc);
++            }
++        }
+         /* A move = the arrow moved 3+ client pixels in the same client area (a resize, Alt+Enter or a letterbox
+          * change moves the picture under a resting arrow: that is not the player pointing). The published position
+          * always follows the current mapping. */
+@@ -1107,7 +1149,7 @@ static void pad_poll_keyboard_souls(PadHostState* hs, int mouse_ok)
+         if (!inside) InterlockedExchange(&s_ptr_auth, 0);   /* in a black bar / outside the window */
+         const u16 dirs = CELL_PAD_CTRL_UP | CELL_PAD_CTRL_DOWN | CELL_PAD_CTRL_LEFT | CELL_PAD_CTRL_RIGHT;
+         const PadHostState* ps = &s_host_state[0];   /* the pad's own state (merged with the keys after this poll) */
+-        if ((btns & dirs) || pad_kb_down(KB_MOVE_F) || pad_kb_down(KB_MOVE_L) || pad_kb_down(KB_MOVE_B) ||
++        if (((btns & dirs) && !s_step_pulse) || pad_kb_down(KB_MOVE_F) || pad_kb_down(KB_MOVE_L) || pad_kb_down(KB_MOVE_B) ||
+             pad_kb_down(KB_MOVE_R) ||
+             (ps->connected && ((ps->buttons & dirs) || pad_stick_moved(ps->analog_lx) || pad_stick_moved(ps->analog_ly) ||
+                                pad_stick_moved(ps->analog_rx) || pad_stick_moved(ps->analog_ry))))
+@@ -1240,7 +1282,9 @@ static void pad_poll_keyboard(void)
+                 pad_stick_moved(hs->analog_rx) || pad_stick_moved(hs->analog_ry) ||
+                 hs->trigger_l2 > 30 || hs->trigger_r2 > 30))
+         kb_last = 0;
+-    const int script = pad_key_script_active();
++    static int test_point = -1;   /* PAD_TEST_POINT=1 (TEST): the scripted pointer works with the window in the back too */
++    if (test_point < 0) { const char* e = getenv("PAD_TEST_POINT"); test_point = (e && *e == '1') ? 1 : 0; }
++    const int script = pad_key_script_active() || test_point;
+     if (!script && !pad_host_window_focused()) {
+         /* Release everything on focus loss, or a key held while alt-tabbing
+          * would stay down forever. A pad keeps its own state. */
+@@ -1701,6 +1745,67 @@ static void pad_poll_sdl2(void)
      }
  }
  
@@ -120,7 +230,7 @@ index 9c9182cd..f90e9c03 100644
  static void pad_init_backend(void)
  {
      if (pad_sdl_off()) return;
-@@ -1732,6 +1804,7 @@ static void pad_init_backend(void)
+@@ -1732,6 +1837,7 @@ static void pad_init_backend(void)
              SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
          }
          s_sdl_inited = 1;
@@ -128,7 +238,7 @@ index 9c9182cd..f90e9c03 100644
      }
      memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
      for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
-@@ -1926,7 +1999,7 @@ static int pad_input_mode(void)
+@@ -1926,7 +2032,7 @@ static int pad_input_mode(void)
   *   PAD_TEST_GUEST="<sec>:<x>,<y>;..."       the arrow at menu units x, y
   *   PAD_TEST_MBTN="<sec>:<mask>:<dur>;..."   mouse buttons (1 left, 2 right, 8 / 16 side)
   *   PAD_TEST_WHEEL="<sec>:<notches>;..."     wheel notches (+ = up) */
@@ -137,7 +247,15 @@ index 9c9182cd..f90e9c03 100644
  #define PAD_MK_PAGEUP   116u
  #define PAD_MK_PAGEDOWN 121u
  static _Atomic unsigned  s_menu_mask;
-@@ -2643,6 +2716,133 @@ skip_inject: ;
+@@ -1953,6 +2059,7 @@ void ps3_host_menu_state(unsigned mask)
+                 (mask & PAD_MENU_GATE) ? "  (menu open: mouse = menu controls)" : "");
+ }
+ void ps3_host_point_hit(int state) { atomic_store(&s_hit_state, state); }
++void ps3_host_menu_step(int dx, int dy) { (void)dx; (void)dy; }   /* Windows only for now */
+ int ps3_host_pointer_pos(float* x, float* y)
+ {
+     if (!atomic_load(&s_ptr_inside)) return 0;
+@@ -2643,6 +2750,137 @@ skip_inject: ;
            }
        } }
  
@@ -220,6 +338,7 @@ index 9c9182cd..f90e9c03 100644
 +                          if (sscanf(line + 1, " %399[^\r\n]", s_mpath[q_tail]) != 1) continue;
 +                          p = 1;
 +                      } else
++                      if (k == 'P') { if (sscanf(line + 1, "%d %d", &a, &b) < 2) continue; p = 1; } else
 +                      if (k == 'L' || k == 'R') { if (sscanf(line + 1, "%d %d %d", &a, &b, &p) < 2) continue; }
 +                      else if (k == 'W') { k = 'W'; if (sscanf(line + 1, "%d", &p) < 1) continue; }
 +                      else if (k == 'T') { if (sscanf(line + 1, "%d", &p) < 1) continue; }
@@ -261,6 +380,9 @@ index 9c9182cd..f90e9c03 100644
 +                  data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= (u16)((q[cur].mask >> 8) & 0xFF);
 +              } else if (q[cur].kind == 'L') {   /* applied after the host sticks below overwrite them */
 +                  g_padcmd_stick[0] = 1; g_padcmd_stick[1] = q[cur].x; g_padcmd_stick[2] = q[cur].y;
++              } else if (q[cur].kind == 'P') {
++                  InterlockedExchange(&g_padcmd_ptr, (LONG)(((unsigned)q[cur].x & 0x7FFF) << 16 | ((unsigned)q[cur].y & 0xFFFF)));
++                  fprintf(stderr, "[padcmd] pointer at client (%d,%d)\n", q[cur].x, q[cur].y);
 +              } else if (q[cur].kind == 'R') {
 +                  g_padcmd_stick[3] = 1; g_padcmd_stick[4] = q[cur].x; g_padcmd_stick[5] = q[cur].y;
 +              }
@@ -271,7 +393,7 @@ index 9c9182cd..f90e9c03 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
-@@ -2791,6 +2991,14 @@ skip_inject: ;
+@@ -2791,6 +3029,14 @@ skip_inject: ;
      }
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;

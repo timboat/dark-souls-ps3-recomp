@@ -205,11 +205,15 @@ endif()
 add_executable(${PROJECT_NAME}
     ${DS_RUNNER}
     stubs.cpp
+    ds_point.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}
     ${SPU_SOURCES}
 )
+
+# Menu pointing (project/ds_point.cpp) calls the game's lifted functions: their header
+set_source_files_properties(ds_point.cpp PROPERTIES INCLUDE_DIRECTORIES "${RECOMP_DIR}")
 
 # Windows: a pre-main CPU check (win_cpu_guard.c, from PR #2 by huanghuangdaquan-beep). An AVX2 build on a CPU
 # without AVX2 / FMA / SSE4.1 otherwise dies with an illegal instruction and no message; this shows one and exits

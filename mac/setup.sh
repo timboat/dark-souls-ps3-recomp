@@ -246,6 +246,8 @@ for s in $steps; do
         "$VPY" tools/patch_lifted_hgq.py port/recompiled || fail "patch_lifted_hgq.py failed"
         # the game's menu mask to the runtime: the mouse confirms / goes back in menus (tools/patch_lifted_menumask.py)
         "$VPY" tools/patch_lifted_menumask.py port/recompiled || fail "patch_lifted_menumask.py failed"
+        # menu items under the mouse arrow get selected (project/ds_point.cpp; tools/patch_lifted_point.py)
+        "$VPY" tools/patch_lifted_point.py port/recompiled || fail "patch_lifted_point.py failed"
         # FMOD's DSP plugins + the dev_flash MP3/ATRAC codecs, lifted position-independent from their ELFs (they run
         # wherever FMOD loads them); LS dumps from DSR_DIAG=1 runs (logs/lsdump) only add callback entries
         mkdir -p logs/lsdump

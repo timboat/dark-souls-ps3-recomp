@@ -380,5 +380,38 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
 - Checked in game (DES_MENU_LOG=1): the START panel gives mask 0x40, the inventory 0x240, back to the panel 0x40,
   closed 0; title and load screens 0x08. With PAD_TEST_WHEEL, wheel notches while the inventory was open moved its
   highlight down the list (Estus Flask -> ... -> Gold Pine Resin).
-- Not done: pointing (hovering over a menu item selects it, Demon's Souls' fix 93) needs Dark Souls' own dialog and
-  list hooks.
+- Pointing: see "Hover to select in menus" below.
+
+## Hover to select in menus (2026-12-07)
+
+- project/ds_point.cpp + tools/patch_lifted_point.py (lift_all.py and mac/setup.sh run it), ported from the Demon's
+  Souls port's fix 93. Its functions were found in Dark Souls' lift by a similarity ranking against Demon's Souls'
+  (memory offsets, constants, calls; it ranks func_00A7DB30 first for the menu mask, as found by hand): the dialog
+  draw loops func_0110F508 / func_0110F504 (dialog r21, child r28, drawer r31, the child's rect at r1+0x1B0) and
+  func_0110E750 (r15, r31, r19, r1+0x174), the input gate func_01109940 (only the dialog with input calls it with
+  dlg+0xA4 bit 31 set: Dark Souls' base dialog fields sit 4 bytes after Demon's Souls'), the list class's vf34
+  func_00957A44 (line for line Demon's Souls' 0x00781658).
+- Item rectangles: the menu items are Null shapes with Demon's Souls' names (cursor%d_%d, button%d_%d,
+  list_cursor%d_%d, cursor_button%d_%d), drawn right after the dialog's world matrix is put at drawer+0x30 (drawer
+  class 017C84D8); the rect through it is the item in 1280x720 menu units -- checked by drawing them on frame dumps
+  (inventory rows, Start tabs). Each entry keeps the frame it was drawn in (no per-step table swap needed).
+- Per family, the selection moves the game's own way (its sound, help text, highlight):
+  - lists (vf34 0x00957A44: inventory, equipment lists, the title's load list, ...): row +0x100 of +0xF4 visible,
+    count +0x104, top +0x108 (Demon's Souls' offsets); write, then vf33 + vf35 as Demon's Souls does;
+  - the Start panel tabs (dialog 017C1238): the tab is the menu manager's parameter 0x4B (mm+0x140, mm =
+    **(*(TOC-0x6C3C)-0x8000); Demon's Souls' slot too), found by logging the manager's words while stepping;
+  - button groups (vf34 0x00906BA0 / vf35 0x009113E0: the equipment grid I02-00): row +0xF4, column +0xF8 of
+    +0xFC x +0x100.
+  The last two move only by input, so the pointer asks cellPad.c for d-pad presses (new ps3_host_menu_step(dx, dy),
+  on the wheel's pulse queue; those presses do not take the pointer's authority); the grid's rows are irregular,
+  so it walks there one press at a time, reading back where the game put the cursor.
+- The click rule is the Demon's Souls port's (cellPad.c): ds_point.cpp publishes what the arrow is over; a click on
+  the selected item confirms, on another item selects it first, on no item does nothing; a dialog without pointing
+  keeps the plain menu mouse (a click confirms anywhere).
+- Checked in game with a scripted pointer (new PAD_CMD_FILE "P x y", queued with the presses, and PAD_TEST_POINT=1,
+  which now also works with the window in the back): inventory rows 0 -> 2 -> 3 -> 0, Start tabs 0 -> 3 -> 0 -> 1
+  (then Cross opened tab 1), equipment grid (2,0) -> (1,4) -> (0,4) -> (0,0), each confirmed on frame dumps. Not
+  done: the title's NEW GAME / LOAD GAME pair (its own class), dialogs not seen yet (bonfire, shops and level-up
+  are probably lists: not checked), a real mouse click (no click test hook on Windows), the Mac (no d-pad steps).
+- DS_POINT=0 turns hover-select off; DS_POINT_LOG=1 logs drawn items (every DS_POINT_EVERY frames), the focused
+  dialogs' fields and every move.

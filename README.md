@@ -76,7 +76,7 @@ downloaded during the install. The terminal way is the same thing: `DSR_ISO=<you
 
 Windows plays through the Undead Asylum to Firelink Shrine on the developer's PCs (D3D12, 60 fps, character
 shadows, fog gates); it has had far less play than the Mac build. Keyboard and mouse use the same keys as below
-(Alt+Enter or F11 for fullscreen, F1 releases the mouse; in menus the left / right mouse buttons confirm / go
+(Alt+Enter or F11 for fullscreen, F1 releases the mouse; in menus pointing at an item selects it, the left / right mouse buttons confirm / go
 back and the wheel scrolls), and XInput controllers work. Details: [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ## Controls
