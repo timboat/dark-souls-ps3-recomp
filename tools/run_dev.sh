@@ -32,6 +32,7 @@ export DSR_60FPS="${DSR_60FPS:-1}"
 export DSR_EDGE_WORKERS="${DSR_EDGE_WORKERS:-$EDGE_DEFAULT}" GCM_PARK_GRACE_MS="${GCM_PARK_GRACE_MS:-500}"
 export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" SPU_FLOAT_RZ="${SPU_FLOAT_RZ:-1}"
 export OSK_TEXT="${OSK_TEXT:-${DSR_NAME:-Chosen}}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
+export PAD_MENU_GATE="${PAD_MENU_GATE:-0x7FFFF77F}"   # Dark Souls' menu gate (tools/patch_lifted_menumask.py)
 for kv in "$@"; do export "$kv"; done
 cd "$ROOT"
 "$EXE" "$(W "$ROOT/game/PS3_GAME/USRDIR/EBOOT.elf")" > logs/run_out.txt 2> logs/run_err.txt &

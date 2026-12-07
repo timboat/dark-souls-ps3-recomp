@@ -73,6 +73,7 @@ export SPU_DISPQ_WAIT="${SPU_DISPQ_WAIT:-1}" PS3RECOMP_JOIN_WAIT_MS="${PS3RECOMP
 # (runtime/spu/spu_helpers.h, SPU_FLOAT_RZ); SPU_FLOAT_RZ=0 for the emulated form.
 export SPU_FLOAT_RZ="${SPU_FLOAT_RZ:-1}"
 export PS3_INPUT_MAP="${PS3_INPUT_MAP:-$D/mac/input.toml}" PAD_KEYMAP="${PAD_KEYMAP:-souls}"
+export PAD_MENU_GATE="${PAD_MENU_GATE:-0x7FFFF77F}"   # Dark Souls' menu gate (tools/patch_lifted_menumask.py)
 export PS3RECOMP_MSL_CACHE="${PS3RECOMP_MSL_CACHE:-$D/cache/msl}"
 # The name the on-screen keyboard answers at character creation (there is no OSK window yet)
 export OSK_TEXT="${OSK_TEXT:-${DSR_NAME:-Chosen}}"

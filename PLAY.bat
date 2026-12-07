@@ -91,6 +91,8 @@ set "GCM_PARK_GRACE_MS=500"
 set "SPU_DISPQ_WAIT=1"
 set "SPU_FLOAT_RZ=1"
 set "PAD_KEYMAP=souls"
+rem Dark Souls' menu gate (tools/patch_lifted_menumask.py): in menus the mouse confirms / goes back
+set "PAD_MENU_GATE=0x7FFFF77F"
 rem The character name: a small text box asks for it at character creation (the PS3's on-screen
 rem keyboard); DSR_NAME answers it without the box.
 set "OSK_TEXT=%DSR_NAME%"

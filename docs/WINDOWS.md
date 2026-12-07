@@ -363,3 +363,22 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
   PRESS START BUTTON text, and the Mac (its input map is not PAD_KEYS; no Xbox set there).
 - Test aids added while looking for the game's menu state (cellPad.c): PAD_CMD_FILE "M <file>" (queued) writes guest
   memory 0..512 MB to a file; PAD_WATCH=<ea>,... logs every change of up to 8 words with the pad-read count.
+
+## Mouse in menus (2026-12-06)
+
+- func_00A7DB30 is Dark Souls' menu bitmask, the counterpart of Demon's Souls' func_00720F80: the same
+  menu-manager fields at the same offsets set the same bits (+0x5C 0x4, +0x98 0x20, +0x94 0x10, +0x80 0x400,
+  +0x34 0x40, +0x40/44/48 0x1000/2000/4000, ...), the rest from helper calls. Found by its idiom (read a field, test
+  it, OR a bit, over and over), which ranks Demon's Souls' own function first there and only this one here; whole-
+  memory snapshot diffs (PAD_CMD_FILE M) were too noisy (frame-parity words, reused buffers).
+- The player input code calls it every frame (33 sites around 0x00193B00-0x00194200) and ignores its action buttons
+  while mask & 0x7FFFF77F != 0 (Demon's Souls: 0x7FFF777F). tools/patch_lifted_menumask.py (lift_all.py and
+  mac/setup.sh run it) hands each mask to ps3_host_menu_state() at the function's return; cellPad.c's gate is now
+  PAD_MENU_GATE (default Demon's Souls' value), set to 0x7FFFF77F by PLAY.bat, mac/play.sh and tools/run_dev.sh.
+- The menu mouse then works as in the Demon's Souls port (its fix 89): left click = confirm, right click = back, the
+  wheel = d-pad up / down, mouse 4 / 5 and Page Up / Down = L1 / R1.
+- Checked in game (DES_MENU_LOG=1): the START panel gives mask 0x40, the inventory 0x240, back to the panel 0x40,
+  closed 0; title and load screens 0x08. With PAD_TEST_WHEEL, wheel notches while the inventory was open moved its
+  highlight down the list (Estus Flask -> ... -> Gold Pine Resin).
+- Not done: pointing (hovering over a menu item selects it, Demon's Souls' fix 93) needs Dark Souls' own dialog and
+  list hooks.

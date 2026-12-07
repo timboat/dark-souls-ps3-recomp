@@ -17,10 +17,25 @@ index 81fb3d77..bb26a8c3 100644
          }
          if (-left > 50e6) { due = now; late_drops++; }   /* a hitch: no burst to catch up */
 diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
-index 9c9182cd..cfc96aa9 100644
+index 9c9182cd..f90e9c03 100644
 --- a/libs/input/cellPad.c
 +++ b/libs/input/cellPad.c
-@@ -48,6 +48,7 @@
+@@ -43,11 +43,22 @@
+ #include "ps3_sdl_lock.h"                  /* SDL is also pumped by the window thread */
+ #include "pad_input_map.h"                /* PS3_INPUT_MAP: keyboard/mouse/controller bindings */
+ 
++/* The menu gate: while (the game's menu bitmask & gate) != 0, the game ignores its action buttons, and the menu mouse
++ * (LMB confirm, RMB back, the wheel) is on. Demon's Souls' 0x7FFF777F by default; PAD_MENU_GATE=<hex> for another
++ * game (Dark Souls: 0x7FFFF77F, the constant its own input code ANDs with func_00A7DB30's mask). */
++static unsigned pad_menu_gate(void)
++{
++    static unsigned gate; static int init;
++    if (!init) { const char* e = getenv("PAD_MENU_GATE"); gate = (e && *e) ? (unsigned)strtoul(e, NULL, 0) : 0x7FFF777Fu; init = 1; }
++    return gate;
++}
++
+ /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
+  * wall-clock seconds. A loaded machine runs a title at a third of its usual
   * frame rate, and a wall-clock schedule then presses START on the logos; a
   * flip schedule replays the same screens however slow the run is. */
  extern u32 cellGcm_flip_request_count(void);
@@ -28,7 +43,16 @@ index 9c9182cd..cfc96aa9 100644
  static double pad_clock(unsigned long long t0_ms)
  {
      static int flips = -1;
-@@ -1701,6 +1702,67 @@ static void pad_poll_sdl2(void)
+@@ -779,7 +790,7 @@ int ps3_host_mouse_captured(void) { return s_mouse_cap != 0; }
+  * uncaptured clicks count
+  * only inside the game window, and need no capturing click first. PAD_MENU_MOUSE=0 = off. DES_MENU_LOG=1 logs the
+  * mask. Wheel counts come from WM_INPUT (rsx_null_backend.c); PAD_TEST_WHEEL="<sec>:<notches>[;...]" (TEST). */
+-#define DES_MENU_GATE 0x7FFF777Fu
++#define DES_MENU_GATE (pad_menu_gate())
+ static volatile LONG s_menu_mask;     /* the game's menu bitmask (game thread) */
+ static volatile LONG s_wheel_acc;     /* wheel delta not yet used (WHEEL_DELTA = 120 per notch) */
+ static volatile LONG s_pad_reports;   /* fresh reports handed to the game on port 0 (wheel pulse timing) */
+@@ -1701,6 +1712,67 @@ static void pad_poll_sdl2(void)
      }
  }
  
@@ -96,7 +120,7 @@ index 9c9182cd..cfc96aa9 100644
  static void pad_init_backend(void)
  {
      if (pad_sdl_off()) return;
-@@ -1732,6 +1794,7 @@ static void pad_init_backend(void)
+@@ -1732,6 +1804,7 @@ static void pad_init_backend(void)
              SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
          }
          s_sdl_inited = 1;
@@ -104,7 +128,16 @@ index 9c9182cd..cfc96aa9 100644
      }
      memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
      for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
-@@ -2643,6 +2706,133 @@ skip_inject: ;
+@@ -1926,7 +1999,7 @@ static int pad_input_mode(void)
+  *   PAD_TEST_GUEST="<sec>:<x>,<y>;..."       the arrow at menu units x, y
+  *   PAD_TEST_MBTN="<sec>:<mask>:<dur>;..."   mouse buttons (1 left, 2 right, 8 / 16 side)
+  *   PAD_TEST_WHEEL="<sec>:<notches>;..."     wheel notches (+ = up) */
+-#define PAD_MENU_GATE 0x7FFF777Fu
++#define PAD_MENU_GATE (pad_menu_gate())
+ #define PAD_MK_PAGEUP   116u
+ #define PAD_MK_PAGEDOWN 121u
+ static _Atomic unsigned  s_menu_mask;
+@@ -2643,6 +2716,133 @@ skip_inject: ;
            }
        } }
  
@@ -238,7 +271,7 @@ index 9c9182cd..cfc96aa9 100644
      /* g_ps3_pad_inject: buttons the title's own port code holds down right now (PAD_SCRIPT encoding,
       * (DIGITAL2 << 8) | DIGITAL1), e.g. Demon's Souls' DES_SKIP_INTRO confirming the boot notices and skipping
       * the opening movie (NOTES fix 96). 0 = nothing. */
-@@ -2791,6 +2981,14 @@ skip_inject: ;
+@@ -2791,6 +2991,14 @@ skip_inject: ;
      }
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
      data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;

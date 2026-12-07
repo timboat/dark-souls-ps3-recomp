@@ -808,7 +808,8 @@ static void on_controls() {
     popup_add(g_kw, L"STATIC",
               L"Click a slot, then press the key or mouse button for it. Right-click a slot to clear it. Two keys per "
               L"action; a key goes to one action only. Fixed keys: F1 frees the mouse, F11 / Alt+Enter fullscreen, "
-              L"F12 a capture. The button prompts in the game follow these keys while you play with the keyboard. "
+              L"F12 a capture. In menus the left / right mouse buttons confirm / go back and the wheel scrolls. The "
+              L"button prompts in the game follow these keys while you play with the keyboard. "
               L"An Xbox controller always works too (DualShock / DualSense: Steam Input or DS4Windows).",
               SS_LEFT, ID_K_HELP, 12, 8, cw - 24, TOP - 14);
     for (int a = 0; a < N_ACTIONS; ++a) {
