@@ -1362,7 +1362,7 @@ index d626d4aa..0f1eef1e 100644
            fprintf(stderr, "\n"); } }
      spu_lockline_unlock();
 diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
-index 99f5da2d..c539e28b 100644
+index 99f5da2d..621e51e2 100644
 --- a/libs/video/cellGcmSys.c
 +++ b/libs/video/cellGcmSys.c
 @@ -1010,6 +1010,82 @@ static u32 gcm_io2ea(u32 io)
@@ -1448,7 +1448,7 @@ index 99f5da2d..c539e28b 100644
  /* RSX get pointer (IO offset) + one-deep CALL return slot. The FIFO-wrap
   * recycle path teleports these when it resets a ring without a JUMP command. */
  /* Milliseconds on a monotonic clock, for the runtime's own timeouts and rate
-@@ -1029,6 +1105,7 @@ unsigned long long ps3_ms_now(void)
+@@ -1029,9 +1105,11 @@ unsigned long long ps3_ms_now(void)
  static u32 s_sema_offset = 0;   /* NV406E semaphore offset (label window) */
  static int s_sema_blocked_pass = 0;   /* this drain stopped on a semaphore acquire */
  static int s_park_pass = 0;           /* this drain stopped on a self-JUMP park */
@@ -1456,7 +1456,11 @@ index 99f5da2d..c539e28b 100644
  /* The park the walker is waiting on (0 = none), the `put` it saw there, and
   * since when it has stood with that put: the jump-park grace in the walker. */
  static u32 park_off, park_put;
-@@ -1345,6 +1422,22 @@ static void nv3089_blit(void)
++static u32 s_parked_at = 0xFFFFFFFFu;   /* where the last park stopped the walker */
+ static unsigned long long park_since;
+ /* Backlog past which the drain stops honouring one-flip-per-tick and
+  * catches up instead. Sized well above a frame's command list so a
+@@ -1345,6 +1423,22 @@ static void nv3089_blit(void)
      u32 dbpp = (s_gcm2d.color_fmt == 4u /* R5G6B5 */) ? 2u
               : (s_gcm2d.color_fmt == 1u /* Y8 */)     ? 1u : 4u;
      u32 bpp = (sbpp == dbpp) ? sbpp : 4u;
@@ -1479,7 +1483,7 @@ index 99f5da2d..c539e28b 100644
      if (bpp == 4) nv3089_engine_read(in_pitch, out_w, out_h);
      /* NV3089_ROWCOPY (default 1): an unscaled blit copies a row at a time.
       * The per-pixel loop pays a vm_read32 and a vm_write32 per pixel -- the
-@@ -1585,7 +1678,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
+@@ -1585,7 +1679,8 @@ static void gcm_fifo_bad_branch(const char* kind, u32 target, u32 word)
   * chain that led there rather than raw memory around it. */
  #define GCM_TRACE_N 64
  static u32 s_tr_off[GCM_TRACE_N], s_tr_w[GCM_TRACE_N];
@@ -1489,7 +1493,7 @@ index 99f5da2d..c539e28b 100644
  static u32 s_tr_i = 0;
  
  /* A branch we cannot take leaves the walker pointing at whatever it
-@@ -1773,6 +1867,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
+@@ -1773,6 +1868,7 @@ static void gcm_fifo_resync_why(const char* why, u32* getoff, u32 put)
                  else if (m == 0x6Cu) {
                      atomic_thread_fence(memory_order_release);
                      vm_write32(GCM_LABEL_GUEST_BASE + (s_sema_offset & 0xFFFFu), v);
@@ -1497,7 +1501,7 @@ index 99f5da2d..c539e28b 100644
                      labels++;
                  } else if (m == 0x01A4u || m == 0x1D6Cu || m == 0x1D70u || m == 0x1D74u) {
                      rsx_process_method(&s_resync_state, m, v);
-@@ -1888,6 +1983,43 @@ void* cellGcm_fifo_kick_event(void)
+@@ -1888,6 +1984,43 @@ void* cellGcm_fifo_kick_event(void)
      return (void*)s_gcm_kick_ev;
  }
  
@@ -1541,7 +1545,7 @@ index 99f5da2d..c539e28b 100644
  /* The present thread's idle wait. It used to be a flat Sleep(4), which meant
   * the kick above was created, signalled -- and waited on by nobody, so a
   * starved guest still paid the full tick. Waiting here instead costs nothing
-@@ -2187,6 +2319,29 @@ static inline int gcm_3d_acts(u32 m)
+@@ -2187,6 +2320,29 @@ static inline int gcm_3d_acts(u32 m)
  {
      return gcm_legacy_method_has_effect(m) || m == 0x0050u || m == 0x01A8u || m == 0x1800u;
  }
@@ -1571,7 +1575,7 @@ index 99f5da2d..c539e28b 100644
  
  /* One data word for the 3D engine (subchannel 0, or 1 unless GCM_SUBCH1_2D),
   * plus the methods whose answer the walker writes itself. */
-@@ -2370,6 +2525,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2370,6 +2526,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
      }
  
      u32 start_off = s_fifo_getoff;
@@ -1579,7 +1583,7 @@ index 99f5da2d..c539e28b 100644
      /* GCM_DRAINDBG: log one drain pass in GCM_DRAINDBG_EVERY (default 60). */
      static int s_drain_every = -1;
      if (s_drain_every < 0) { const char* e = getenv("GCM_DRAINDBG_EVERY");
-@@ -2518,8 +2674,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2518,8 +2675,10 @@ static void gcm_rsx_process_fifo_unlocked(void)
          s_tr_off[s_tr_i % GCM_TRACE_N] = s_fifo_getoff;
          s_tr_w[s_tr_i % GCM_TRACE_N] = w;
          s_tr_i++;
@@ -1592,7 +1596,25 @@ index 99f5da2d..c539e28b 100644
          /* GCM_WORD_STATS=<secs>: NOP words vs headers vs jumps/calls/returns
           * walked -- a frame that is mostly NOPs is reserved space someone
           * (an SPU job) was supposed to fill. */
-@@ -2696,12 +2854,21 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2580,6 +2739,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
+         if (park_off && (s_fifo_getoff != park_off ||
+                          (w & 0xE0000003u) != 0x20000000u || (w & 0x1FFFFFFCu) != park_off))
+             park_off = 0;
++        /* Back at the word the last pass parked on and it has changed: an SPU
++         * job filled the hole. Its PUT stores the first word last, behind a
++         * release (mfc_put_copy); this acquire keeps the hole's later words
++         * from being read ahead of it on a weakly ordered CPU (Apple silicon),
++         * which would decode the stale contents as commands. */
++        if (s_fifo_getoff == s_parked_at) {
++            if ((w & 0xE0000003u) != 0x20000000u || (w & 0x1FFFFFFCu) != s_fifo_getoff) {
++                atomic_thread_fence(memory_order_acquire);
++                s_parked_at = 0xFFFFFFFFu;
++            }
++        }
+ 
+         if ((w & 0xFFFF0000u) == 0xFEAD0000u) {
+             /* lv1 driver flip: statically-linked libgcm cellGcmSetFlip writes
+@@ -2696,12 +2866,22 @@ static void gcm_rsx_process_fifo_unlocked(void)
                                    * commands it just wrote. */
                                   vm_read32(gcm_io2ea(s_fifo_getoff)) == w) {
                            park_off = 0;
@@ -1609,12 +1631,13 @@ index 99f5da2d..c539e28b 100644
                        }
                    }
                    why = "parked";
++                  s_parked_at = s_fifo_getoff;
                    s_park_pass = 1;
 +                  g_gcm_walker_parked = 1;
                    break;
                }
                if (tgt < s_fifo_getoff) s_fifo_back_jumps++;
-@@ -2799,6 +2966,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2799,6 +2979,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                              vm_write32(GCM_CONTROL_GUEST_ADDR + 4, s_fifo_getoff + 4 + count * 4);
                          atomic_thread_fence(memory_order_release);
                          vm_write32(la, v);
@@ -1622,7 +1645,7 @@ index 99f5da2d..c539e28b 100644
                          { static int rn = 0; if (s_sema_offset != 0x400u && PS3_LOG_FIRST(rn, 40))   /* TEMP */
                              fprintf(stderr, "[SEMA-REL] get=0x%08X off=0x%X val=0x%08X\n", s_fifo_getoff, s_sema_offset, v); }
                      }
-@@ -2860,7 +3028,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2860,7 +3041,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      const u32 sb = subch << 13;
                      for (u32 i = 0; i < count; ) {
                          u32 j = i;
@@ -1631,7 +1654,7 @@ index 99f5da2d..c539e28b 100644
                          else if (!gcm_3d_acts(method)) j = count;
                          if (j > i) {
                              g_gcm_live_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
-@@ -2895,7 +3063,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+@@ -2895,7 +3076,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                      const u32 sb = subch << 13;
                      for (u32 i = 0; i < count; ) {
                          u32 j = i;
@@ -1640,7 +1663,7 @@ index 99f5da2d..c539e28b 100644
                          else if (!gcm_3d_acts(method)) j = count;
                          if (j > i) {
                              rsx_draw_engine_method_run(sb, type == 0 ? method + i * 4 : method, type == 0, src + i, j - i);
-@@ -3613,6 +3781,7 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
+@@ -3613,6 +3794,7 @@ s32 cellGcmSetFlipCommandWithWaitLabel(u32 bufferId, u32 labelIndex, u32 labelVa
      /* Wait until the label reaches the expected value (instant in HLE). Labels
       * live in guest memory (see cellGcmGetLabelAddress) so the game can poll. */
      vm_write32(GCM_LABEL_GUEST_BASE + labelIndex * GCM_LABEL_STRIDE, labelValue);
@@ -1648,7 +1671,7 @@ index 99f5da2d..c539e28b 100644
  
      return cellGcmSetFlipCommand(bufferId);
  }
-@@ -3738,7 +3907,17 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
+@@ -3738,7 +3920,17 @@ s32 cellGcmGetOffsetTable(CellGcmOffsetTable* table)
  /* NID: 0xDB769B32 */
  static u32 gcm_io_alloc(u32 size);   /* defined below */
  
@@ -1666,7 +1689,7 @@ index 99f5da2d..c539e28b 100644
  {
      /* `offset` is a GUEST address; write big-endian via vm_write32. */
      uint32_t off_ea = (uint32_t)(uintptr_t)offset;
-@@ -4569,14 +4748,29 @@ u32 cellGcmGetVBlankCount(void)
+@@ -4569,14 +4761,29 @@ u32 cellGcmGetVBlankCount(void)
      return s_vblank_count++;
  }
  
@@ -4187,7 +4210,7 @@ diff --git a/libs/video/rsx_metal_backend.m b/libs/video/rsx_metal_backend.m
 index fda600ed..66a501c4 100644
 --- a/libs/video/rsx_metal_backend.m
 +++ b/libs/video/rsx_metal_backend.m
-@@ -528,6 +528,7 @@ void rsx_metal_backend_note_guest_frame(void) {}
+@@ -528,6 +528,7 @@ static u32 s_tex_staging_cap;
   * finished frame -- there the stall is the point. */
  #define MTL_MAX_INFLIGHT 3
  static dispatch_semaphore_t s_inflight;
@@ -4195,7 +4218,7 @@ index fda600ed..66a501c4 100644
  
  /* RSX clear colour, ARGB8888, as written by NV4097_SET_COLOR_CLEAR_VALUE. */
  static u32 s_clear_argb = 0xFF000000u;
-@@ -2916,6 +2917,7 @@ static void release_surfaces(void)
+@@ -2916,6 +2917,7 @@ typedef struct {
      MTLCullMode cull;
      MTLWinding  winding;
      _Atomic int state;          /* ENG_PIPE_*: built here or on the build queue */
@@ -4203,7 +4226,7 @@ index fda600ed..66a501c4 100644
  } EngPipeline;
  enum { ENG_PIPE_READY = 0, ENG_PIPE_BUILDING = 1, ENG_PIPE_FAILED = 2 };
  static EngPipeline s_eng_pipe[ENG_MAX_PIPES];
-@@ -2970,11 +2972,13 @@ static void release_surfaces(void)
+@@ -2970,11 +2972,13 @@ typedef struct {
      float clear_depth;
      u8    clear_stencil;
      u32   resolve_dst;          /* snapshot/resolve destination texture */
@@ -4716,7 +4739,7 @@ index fda600ed..66a501c4 100644
          s_eng_stage_peak -= s_eng_stage_peak >> 8;   /* forget a heavy frame over ~3 s */
          eng_collect_retired_objects();
      }
-@@ -6156,12 +6457,15 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -6156,12 +6457,15 @@ static const rsx_draw_backend s_engine_backend = {
      .depth_snapshot       = eng_depth_snapshot,
      .depth_readback       = eng_depth_readback,
      .color_snapshot       = eng_color_snapshot,
@@ -4732,7 +4755,7 @@ index fda600ed..66a501c4 100644
      .bind_ps_constants    = eng_bind_ps_constants,
      .bind_textures        = eng_bind_textures,
      .bind_vertex_textures = eng_bind_vertex_textures,
-@@ -6170,6 +6474,8 @@ static int eng_image_save(void* user, const char* path, const u8* rgba, u32 w, u
+@@ -6170,6 +6474,8 @@ static const rsx_draw_backend s_engine_backend = {
      .set_stencil_ref      = eng_set_stencil_ref,
      .set_depth_bias       = eng_set_depth_bias,
      .draw                 = eng_draw,
@@ -8242,7 +8265,7 @@ index d2bc7bbf..426e61e9 100644
  /* ---------------------------------------------------------------------------
   * Preferred slot extraction
 diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
-index 3b291330..54a55307 100644
+index 3b291330..25ba9d6e 100644
 --- a/runtime/spu/spu_dma.h
 +++ b/runtime/spu/spu_dma.h
 @@ -19,6 +19,7 @@
@@ -8253,7 +8276,52 @@ index 3b291330..54a55307 100644
  #include <stdint.h>
  #include <string.h>
  #include <stdlib.h>
-@@ -721,16 +722,37 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -564,6 +565,26 @@ static inline void mfc_get_ls_watch(spu_context* spu, uint32_t lsa, uint64_t ea,
+               }
+           } }
+ }
++/* A PUT's copy with its first word stored last, behind a release fence.
++ *
++ * Edge geometry reserves holes in the RSX command stream as a JUMP to their
++ * own address, and the RSX walker parks on that word until a job's PUT
++ * overwrites it with the draw commands. A front-to-back memcpy lands that
++ * word first: the walker, spinning on it from another thread, saw it change
++ * and decoded the rest of the hole before the copy reached it -- stale
++ * floats read as commands, "FIFO resync (unmapped-JUMP)", a frame's draws
++ * dropped (Dark Souls, about once a run on Windows and often on Apple
++ * silicon). On hardware a 128-byte line arrives whole. */
++static inline void mfc_put_copy(uint8_t* dst, const uint8_t* src, uint32_t n)
++{
++    if (n >= 8u && !((uintptr_t)dst & 3u)) {
++        memcpy(dst + 4, src + 4, n - 4u);
++        uint32_t w0; memcpy(&w0, src, 4);
++        __atomic_store_n((uint32_t*)dst, w0, __ATOMIC_RELEASE);
++    } else {
++        memcpy(dst, src, n);
++    }
++}
+ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_ptr, uint8_t* ls_ptr, uint32_t size)
+ {
+         {
+@@ -612,7 +633,7 @@ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_p
+                 spu_lockline_unlock();
+             } else if (span_reserved) {
+                 spu_lockline_lock();
+-                memcpy(ea_ptr, ls_ptr, size);
++                mfc_put_copy(ea_ptr, ls_ptr, size);
+                 /* fix 77: one line, which the scan found reserved: marks are never
+                  * cleared, so the loop's re-test of it is always true. */
+                 if (a0 == a1) {
+@@ -625,7 +646,7 @@ static inline void mfc_put_coherent(spu_context* spu, uint64_t ea, uint8_t* ea_p
+                 }
+                 spu_lockline_unlock();
+             } else {
+-                memcpy(ea_ptr, ls_ptr, size);
++                mfc_put_copy(ea_ptr, ls_ptr, size);
+                 for (uint32_t a = a0; ; a += 128u) {
+                     if (spu_coh_line_reserved_now(a)) {
+                         spu_lockline_lock();
+@@ -721,16 +742,37 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                         || (((lsa ^ (uint32_t)ea) & 15) != 0)
                         || (mfc_is_put(cmd) && (uint32_t)ea < 0x10000u);
            if (malformed) {
@@ -8293,7 +8361,7 @@ index 3b291330..54a55307 100644
      /* Validate size */
      if (size == 0 || size > MFC_MAX_DMA_SIZE)
          return -1;
-@@ -1706,6 +1728,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
+@@ -1706,6 +1748,10 @@ static inline void mfc_repeat_watch(spu_context* spu, uint64_t ea, uint32_t lsa)
                    s_since = now;
                    if (s_log) spu_dma_repeat_log_start(spu);
                }
@@ -8304,7 +8372,7 @@ index 3b291330..54a55307 100644
                if (now - s_since >= s_secs * 1000u) {
                    s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
                    extern void spu_halt(spu_context*);
-@@ -1913,6 +1939,7 @@ static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cm
+@@ -1913,6 +1959,7 @@ static inline int mfc_submit_lean(mfc_engine* mfc, spu_context* spu, uint32_t cm
  {
      if (cmd != MFC_GET_CMD && cmd != MFC_PUT_CMD) return 0;
      if (mfc_diag_on() || spu->policy_mode) return 0;
