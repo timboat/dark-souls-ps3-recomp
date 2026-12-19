@@ -684,3 +684,49 @@ adversarial verifiers; no agent ran the game. Verdict: 100 fps at 1x is not reac
   (known up front from the counter) run whole so every register leaves as the lifted loop leaves it. Replay
   400 / 400 exact; ABBA on the same binary, 6 pairs: 17.25 -> 17.01 ms for all 400 jobs (-1.4% of Edge, every pair
   agreeing). The loop iteration went from 209 instructions (21 stack accesses) to 184 (12).
+
+## Memory (2026-12-19): a per-job leak on macOS, then the vertex cache, staging pool and texture cache
+
+Issue #3 (beaten on an 8 GB MacBook at 30 fps) asked how much Unhollowed needs. Measured on an M2 Pro, 16 GB, with
+tools/mem_tour.sh: a copy of the test save, then warps Blighttown, Burg, Izalith, Anor Londo, Kiln, 75 s each;
+`footprint` every 2 s (phys_footprint, GPU memory included), `vmmap --summary` per area, guest fps from the host
+window (PS3RECOMP_METAL_FPS=1). MEMDIAG=1 adds `heap` and `leaks` at Kiln.
+
+- **The leak (most of it).** The game grew all tour long: 2.3 GB at Kiln at 30 fps, 3.7 GB at 60, still rising
+  ~6 MB/s. `heap` at Kiln: 15.9 M live 128-byte blocks (2 GB) that `leaks` called unreferenced; MallocStackLogging
+  put them all in WakeAllConditionVariable from spu_ch_wake. spurs_job.c resets its reused per-thread job context
+  with spu_context_init (a memset) for every job; on POSIX, win32_compat.h's CONDITION_VARIABLE / SRWLOCK in
+  spu_context::ch_wait_cv / ch_wait_lock are pointers to objects made on first use, so the memset orphaned them and
+  the next wake made another: one condvar per SPURS job. Windows has no such leak (the slots hold the objects
+  themselves, idle at zero). Fix: spu_context_reinit (spu_context.h) keeps the two slots; the reused job context uses
+  it, a nested job's malloc'd context keeps the plain init.
+- **Converted-vertex cache off** (Metal, RSX_ENGINE_VCACHE=1 for on). 4.6k hits against 249k misses per 300 frames
+  at Kiln (1.8%, the 1.7% Windows found, 1abdadf), and its 256 MB shared buffer was in the footprint from the title
+  screen on. Now the buffer is made only when the cache is on. 60 fps tour, same binary: on 1497 MB at Kiln, off
+  1270; fps the same (59.5 / 59.4 at Kiln), mean p95 frame time 22.9 -> 17.6 ms.
+- **Staging pool keeps 3 arenas, not 8.** At 60 fps it held 7 arenas of 32-128 MB, 256-368 MB
+  (RSX_ENGINE_STAGE_STATS=1). Keep 3: ~250 MB less, fps and p95 the same (two runs, 17.8 and 22.5 ms against 17.5 and
+  19.9 for 8: run-to-run noise); keep 4 no better than 3. RSX_ENGINE_STAGE_KEEP=n tries others. An arena smaller than
+  a fresh one is now dropped at release (it could never be acquired again); that alone changed nothing here.
+- **Texture cache byte budget** (RSX_ENGINE_TEXTURE_BUDGET_MB, 0 = none). The count cap (1024) let it keep 851
+  textures, 263 MB of guest bytes, at Kiln, of which 57 MB had been bound in the last 600 frames
+  (RSX_ENGINE_TEXTURE_STATS=1). On a machine with 8 GB or less it now keeps 128 MB, evicting the least recently used
+  texture not bound in this frame or the last; more than 8 GB: no budget (unchanged). Forced on here: Kiln 1270 ->
+  1178 MB, fps the same.
+- Not changed: the rest of the GPU memory is render targets and live textures (~390-430 MB of MTLTextures at Kiln,
+  allocatedSize), MALLOC_LARGE ~350 MB from the title on (the guest's memory and the runtime's tables).
+
+Peak footprint per area (MB) and mean fps, before (main at b68c80d) -> after; the "8 GB" column is after with the
+texture budget an 8 GB Mac gets:
+
+| area | 30 fps before | 30 fps after | 60 fps before | 60 fps after | 60 fps after, 8 GB budget |
+|---|---|---|---|---|---|
+| Blighttown | 1303 (29.4) | 888 (29.2) | 2021 (59.8) | 982 (59.6) | 979 (59.5) |
+| Burg | 1554 (29.4) | 986 (29.2) | 2466 (58.8) | 1049 (58.7) | 1007 (59.0) |
+| Izalith | 1848 (29.4) | 1083 (29.4) | 2947 (59.1) | 1196 (59.8) | 1118 (58.6) |
+| Anor Londo | 1942 (29.5) | 1023 (29.1) | 3119 (59.7) | 1138 (59.0) | 1010 (59.6) |
+| Kiln | 2281 (29.6) | 1140 (30.0) | 3688 (*) | 1270 (59.4) | 1178 (59.5) |
+
+(*) The 60 fps "before" run took `heap` / `leaks` at Kiln, which stalls the game: its Kiln fps is not comparable (60
+in the samples before the stall). Mean p95 frame time over the tour: 30 fps 43.4 -> 44.8 ms, 60 fps 17.6 ms after.
+Footprint no longer climbs with play time: the after runs end each area within ~100 MB of where they peak.
