@@ -483,3 +483,18 @@ Measured on the 7950X3D limited to 6 cores / 12 threads (`AFFINITY=0xFFF` in the
 - **What would help next is data from a real low-end machine:** the bottleneck there (thermals, AVX2-only SPU code, a
   slower core) may differ from this PC limited to 6 cores. PLAY.bat records every run now: after a session, `python tools\perf_report.py`
   (attach its output, or the newest `perf\` folder) shows what ran late and where.
+
+### Without AVX-512, and on 4 cores (2026-12-19)
+
+Every CPU without AVX-512 (all the Intel laptops and desktops before 2022 and most others) runs the lifted SPU code built for
+AVX2; the tests above used the AVX-512 build, so a dev switch now builds the SPU sources without it
+(`cmake -DDS_TEST_AVX2_SPU=ON`, only ~60 SPU files rebuild in about a minute; `DSR_EXE=<exe>` makes tools/run_dev.sh run a
+variant kept aside, e.g. `port/build_variants/avx2/`). On the 7950X3D limited with `AFFINITY`:
+- **6 cores / 12 threads:** same frame rates (Izalith spawn view 43.0 vs 42.6, Kiln 60 vs 60); Edge workers use 11% more CPU
+  (360% -> 399% of a core).
+- **4 cores / 8 threads (an older quad-core):** the Kiln spawn view 45 fps with AVX2 against 58 with AVX-512; Izalith 26 against 29.
+  The whole game wants ~510% of a core and the machine has about five cores' worth, so every point of CPU saved is frame rate.
+- `-O3` for the lifted SPU code (the build uses -O2): no measurable difference (Kiln 25.2 / 24.9 against 24.2 / 25.6, two runs each).
+- **The heavy views:** the spawn view of both Izalith and the Kiln is ~1200 draws a frame (a view of a vista; the Kiln drops to
+  ~400-600 once the camera turns, Izalith stays ~1150-1250); at 4 cores the render thread then needs ~21 ms a frame (17 ms at 6 cores,
+  13 at all cores), because it shares cores with the Edge workers. Test scripts: the spawn view is the worst case.

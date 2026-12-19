@@ -5,7 +5,7 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SECS="${1:-60}"; shift || true
-EXE="$ROOT/port/build/DarkSoulsRecomp.exe"
+EXE="${DSR_EXE:-$ROOT/port/build/DarkSoulsRecomp.exe}"   # DSR_EXE: another build of the exe (a variant kept aside)
 [ -f "$EXE" ] || { echo "not built: $EXE"; exit 2; }
 mkdir -p "$ROOT/logs" "$ROOT/hdd0" "$ROOT/hdd1" "$ROOT/port/spu_miss"
 W() { cygpath -w "$1"; }

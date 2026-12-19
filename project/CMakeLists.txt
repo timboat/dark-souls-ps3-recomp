@@ -308,7 +308,11 @@ if(SPU_SOURCES)
                 # vector registers; the 128-bit ops stay as they are, EVEX-encoded. ~half the Edge job's samples
                 # were on stack spills with AVX2's 16.
                 option(DS_SPU_AVX512 "x86: build the lifted SPU code for AVX-512 (32 vector registers)" OFF)
-                if(DS_SPU_AVX512)
+                # DS_TEST_AVX2_SPU (dev only, default OFF): leave the AVX-512 flags off the lifted SPU code while
+                # DS_SPU_AVX512 stays ON, so the target's compile definitions (and so every other file's command line)
+                # do not change and only the SPU sources rebuild. Measures what a CPU without AVX-512 runs.
+                option(DS_TEST_AVX2_SPU "dev: build the lifted SPU code without AVX-512 (keeps DS_SPU_AVX512's defines)" OFF)
+                if(DS_SPU_AVX512 AND NOT DS_TEST_AVX2_SPU)
                     list(APPEND DS_SPU_OPTS "-mavx512f;-mavx512vl;-mavx512bw;-mavx512dq")
                 endif()
                 if(MSVC)
