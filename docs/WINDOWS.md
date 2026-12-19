@@ -477,3 +477,9 @@ Measured on the 7950X3D limited to 6 cores / 12 threads (`AFFINITY=0xFFF` in the
   references): only 20% are in draws with 3+ references per range vertex, 27% in 2-3, 37% of draws are sparse subsets.
 - Bigger levers, not tried: splitting the render thread (FIFO decode / vertex fetch vs D3D recording), moving vertex fetch to
   the GPU, culling draws the game made that nothing can see.
+- **Frame pipelining (`LD_PIPELINE=2`, next frame recorded while the GPU finishes this one):** 52.9-54.1 fps against
+  53.7-54.7 for the default mode 1, alternating runs, 0 resyncs either way. No gain; the render thread's CPU work is
+  already as long as the frame (17.0-17.4 ms of ~18.6), so there is nothing to overlap. Not worth the readback risk.
+- **What would help next is data from a real low-end machine:** the bottleneck there (thermals, AVX2-only SPU code, a
+  slower core) may differ from this PC limited to 6 cores. PLAY.bat records every run now: after a session, `python tools\perf_report.py`
+  (attach its output, or the newest `perf\` folder) shows what ran late and where.
