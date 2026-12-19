@@ -7793,7 +7793,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..20799e0e 100644
+index b2cb61eb..2ac87f96 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -8031,7 +8031,7 @@ index b2cb61eb..20799e0e 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
-@@ -1487,6 +1605,67 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
+@@ -1487,6 +1605,99 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
  
@@ -8070,6 +8070,36 @@ index b2cb61eb..20799e0e 100644
 +static uint64_t spu_llar_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 +#define SPU_LLAR_NOW() spu_llar_now_ns()
 +#endif
++#ifdef _WIN32
++/* A wait loop that really sleeps, not only yields. On Windows SwitchToThread / Sleep(0) return at once when
++ * no other thread wants the core, so an SPU waiting for a line another agent will write (the command
++ * dispatcher between frames) kept a whole host core: two of them in Izalith (99% and 94% of a core), which a
++ * 6-core machine cannot spare. macOS and Linux already sleep 50 us there. A high-resolution waitable timer
++ * sleeps ~0.5 ms. SPU_LLAR_NAP_US=<us> (default 100; 0 = off, the old behaviour) after SPU_LLAR_NAP_AFTER_US
++ * (default 3000) of the same line unchanged. Izalith: process CPU 700% -> 630%, fps unchanged. */
++static unsigned spu_llar_nap_us(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("SPU_LLAR_NAP_US"); v = e ? atoi(e) : 100; }
++    return (unsigned)v;
++}
++static uint64_t spu_llar_nap_after_ticks(void)
++{
++    static uint64_t t;
++    if (!t) { const char* e = getenv("SPU_LLAR_NAP_AFTER_US"); t = spu_llar_ticks_us(e ? (uint64_t)atoi(e) : 3000u); }
++    return t;
++}
++static void spu_llar_nap(unsigned us)
++{
++    static SPU_THREAD_LOCAL HANDLE tm; static SPU_THREAD_LOCAL int init;
++    if (!init) { init = 1; tm = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS); }
++    if (tm) {
++        LARGE_INTEGER due; due.QuadPart = -(LONGLONG)us * 10;
++        if (SetWaitableTimer(tm, &due, 0, NULL, NULL, FALSE)) { WaitForSingleObject(tm, INFINITE); return; }
++    }
++    Sleep(0);   /* no high-resolution timer (Windows before 10 1803): a Sleep(1) could stall 15 ms; just yield */
++}
++#endif
 +typedef struct { uint32_t ea[4]; uint64_t sum[4]; uint32_t n; uint64_t last, idle_since; } spu_llar_set;
 +static void spu_llar_pollset(uint32_t ea, uint64_t sum)
 +{
@@ -8087,7 +8117,9 @@ index b2cb61eb..20799e0e 100644
 +    else if (!P.idle_since) P.idle_since = now;
 +    if (P.idle_since && P.n >= 2 && now - P.idle_since >= idle_t) {
 +#ifdef _WIN32
-+        if (now - P.idle_since < sleep_t) SwitchToThread(); else Sleep(0);
++        if (now - P.idle_since < sleep_t) SwitchToThread();
++        else if (spu_llar_nap_us() && now - P.idle_since >= spu_llar_nap_after_ticks()) spu_llar_nap(spu_llar_nap_us());
++        else Sleep(0);
 +#else
 +        if (now - P.idle_since < sleep_t) sched_yield();
 +        else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
@@ -8099,7 +8131,7 @@ index b2cb61eb..20799e0e 100644
  /* fix 114: spu_wrch(ctx, MFC_Cmd, GETLLAR / PUTLLC) for the lifted-code channel fast path, which calls
   * these only with the fix 77 diagnostics off -- then spu_wrch is exactly spu_mfc_atomic for an atomic
   * command, and these are spu_mfc_atomic with its classification folded. */
-@@ -1495,6 +1674,48 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
+@@ -1495,6 +1706,53 @@ void spu_wrch_mfc_getllar(spu_context* ctx)
      const int light = t_mfc_light;
      t_mfc_light = 0;
      (void)spu_mfc_atomic_line(ctx, MFC_GETLLAR_CMD, light);
@@ -8109,7 +8141,7 @@ index b2cb61eb..20799e0e 100644
 +     * times a second, a whole core taken from the Edge workers and the PPU. Once one line has come back
 +     * unchanged for a while, yield, then sleep briefly between reads: a write is seen within ~50 us.
 +     * SPU_LLAR_BACKOFF=0 = spin as before. */
-+    { static int bo = -1; static SPU_THREAD_LOCAL uint32_t b_ea, b_rep; static SPU_THREAD_LOCAL uint64_t b_sum;
++    { static int bo = -1; static SPU_THREAD_LOCAL uint32_t b_ea, b_rep; static SPU_THREAD_LOCAL uint64_t b_sum, b_t0;
 +      if (bo < 0) { const char* e = getenv("SPU_LLAR_BACKOFF"); bo = !(e && *e == '0'); }
 +      if (bo) {
 +          extern uint8_t* vm_base;
@@ -8124,7 +8156,12 @@ index b2cb61eb..20799e0e 100644
 +               * reads cut the dispatcher's spinning but added that latency to nearly every render
 +               * command in light scenes: the Asylum cell walk fell from 60 to ~41 fps. */
 +#ifdef _WIN32
-+              if (b_rep < 8192u) SwitchToThread(); else Sleep(0);
++              if (b_rep < 8192u) SwitchToThread();
++              else if (spu_llar_nap_us()) {
++                  const uint64_t nw = SPU_LLAR_NOW();
++                  if (b_rep == 8192u) b_t0 = nw;
++                  if (nw - b_t0 >= spu_llar_nap_after_ticks()) spu_llar_nap(spu_llar_nap_us()); else Sleep(0);
++              } else Sleep(0);
 +#else
 +              if (b_rep < 8192u) sched_yield();
 +              else { struct timespec ts = { 0, 50000 }; nanosleep(&ts, NULL); }
@@ -8148,7 +8185,7 @@ index b2cb61eb..20799e0e 100644
  }
  void spu_wrch_mfc_putllc(spu_context* ctx)
  {
-@@ -1978,7 +2199,50 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
+@@ -1978,7 +2236,50 @@ u128 spu_rdch_dispq_wait(spu_context* ctx)
  /* ===========================================================================
   * Channel read (returns value in the preferred word slot)
   * ===========================================================================*/
@@ -8199,7 +8236,7 @@ index b2cb61eb..20799e0e 100644
  {
      spu_honour_stop_request(ctx);
      { static int s_c = -1; if (s_c < 0) { const char* e = getenv("SPU_CHHIST"); s_c = e ? (atoi(e) > 0 ? atoi(e) : 2000) : 0; }
-@@ -2119,7 +2383,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
+@@ -2119,7 +2420,20 @@ u128 spu_rdch(spu_context* ctx, uint32_t channel)
  /* ===========================================================================
   * Channel count (rchcnt) -- how many entries can be read/written right now
   * ===========================================================================*/
@@ -8220,7 +8257,7 @@ index b2cb61eb..20799e0e 100644
  {
      spu_honour_stop_request(ctx);
      /* SPU_WHOPOLLS=<n>: rchcnt/park accounting PER SPU, printed every n calls
-@@ -2642,6 +2919,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+@@ -2642,6 +2956,89 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
      return fn;
  }
  
@@ -8310,7 +8347,7 @@ index b2cb61eb..20799e0e 100644
  /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
   * A title registers each runtime-streamed overlay's SOURCE content EA with
   * the image id its lifted functions were registered under. The MFC GET path
-@@ -3622,6 +3982,14 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3622,6 +4019,14 @@ void spu_indirect_branch(spu_context* ctx)
      }
      /* Use the same ownership order as the interpreter's rejoin probe. */
      spu_fn fn = spu_lifted_lookup(ctx, ctx->pc);
@@ -8325,7 +8362,7 @@ index b2cb61eb..20799e0e 100644
      /* The job returned through the link register we planted: it is finished.
       * Its outermost frame ends in `bi $r0`, and r0 was 0 -- so without this the
       * return landed on LS 0, which is the job's OWN entry, and it ran a second
-@@ -3725,6 +4093,35 @@ void spu_indirect_branch(spu_context* ctx)
+@@ -3725,6 +4130,35 @@ void spu_indirect_branch(spu_context* ctx)
                if (PS3_LOG_FIRST(_n, 8))
                    fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
                            "(runtime-loaded code)\n", ctx->image_id, p);

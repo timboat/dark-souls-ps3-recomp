@@ -448,3 +448,16 @@ by lift_all.py / mac/setup.sh), the once-a-second `edge` (cellSpursJq.c: time th
 Edge workers) and `mem` lines, a `resync` line per FIFO resync, and the exe's link stamp. Windows only for now: the
 perf log lives in the D3D12 renderer, and ds_perf_step is a no-op on the other hosts. tools/resolve_map.py now
 reads lld-link's map layout too (it found no symbols before).
+
+## Lower-end machines: CPU (2026-12-19)
+
+At 60 fps the game uses about 7 cores' worth of CPU on the 7950X3D (Izalith 700%: Edge geometry workers ~300%,
+the other SPU job threads ~220%, render 53%, HighGraphics 45-50%, main 35%). A 6-core laptop cannot supply that, so
+CPU total is what to cut. First finding (thread sampler, tools/win_thread_sample.py): two `spu job` threads sat at
+99% and 94% of a core, SPU wait loops polling a line another agent will write (Dark Souls' command dispatcher
+between frames). Windows only yielded there (SwitchToThread / Sleep(0) return at once on a free core), while
+macOS and Linux already slept 50 us. spu_channels.c now naps with a high-resolution waitable timer (~0.5 ms) after
+3 ms of the same line unchanged: `SPU_LLAR_NAP_US=<us>` (default 100, 0 = off), `SPU_LLAR_NAP_AFTER_US` (default
+3000). Without a high-resolution timer (Windows before 10 1803) it keeps yielding. Measured (4 + 2 runs, alternating,
+Izalith / Firelink / Burg / Kiln): process CPU 700-750% -> 630-710% (spu_job 220% -> 170%), frame rates unchanged
+(60.0 everywhere but Izalith standing, 53-54 either way).
