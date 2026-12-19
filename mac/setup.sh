@@ -248,6 +248,8 @@ for s in $steps; do
         "$VPY" tools/patch_lifted_menumask.py port/recompiled || fail "patch_lifted_menumask.py failed"
         # menu items under the mouse arrow get selected (project/ds_point.cpp; tools/patch_lifted_point.py)
         "$VPY" tools/patch_lifted_point.py port/recompiled || fail "patch_lifted_point.py failed"
+        # the hitch recorder's step hook (project/ds_perf.cpp; a no-op off Windows for now)
+        "$VPY" tools/patch_lifted_perf.py port/recompiled || fail "patch_lifted_perf.py failed"
         # FMOD's DSP plugins + the dev_flash MP3/ATRAC codecs, lifted position-independent from their ELFs (they run
         # wherever FMOD loads them); LS dumps from DSR_DIAG=1 runs (logs/lsdump) only add callback entries
         mkdir -p logs/lsdump

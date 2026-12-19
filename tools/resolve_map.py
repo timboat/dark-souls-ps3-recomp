@@ -50,6 +50,9 @@ _SYMBOL = re.compile(r'^\s*([0-9A-Fa-f]{4}):([0-9A-Fa-f]{8})\s+(\S)\s+(\S+)\s*$'
 _SYMBOL_EQ = re.compile(r'^\s*([0-9A-Fa-f]{4}):([0-9A-Fa-f]{8})\s+\S\s+=\s+(\S+)\s*$')
 
 
+_SYMBOL_VA = re.compile(r'^\s*[0-9A-Fa-f]{4}:[0-9A-Fa-f]{8}\s+(\S+)\s+([0-9A-Fa-f]{16})\s+\S')
+
+
 def parse_map(path):
     """(image_base, [(rva, name)]) from a linker map."""
     base = 0
@@ -61,6 +64,16 @@ def parse_map(path):
             m = _IMAGE_BASE.search(line)
             if m:
                 base = int(m.group(1), 16)
+                continue
+
+            # lld-link's (and link.exe's "Publics by Value") layout: the name, then its
+            # absolute address, then the object: "0001:080f7900  ?func_00C35E88@@YAX... 00000001480f8900  ppu_recomp_032.cpp.obj"
+            m = _SYMBOL_VA.match(line)
+            if m:
+                name = m.group(1)
+                if name.startswith('?') and not name.startswith('??_'):
+                    name = name[1:].split('@', 1)[0]
+                symbols.append((int(m.group(2), 16) - (base or 0x140000000), name))
                 continue
 
             # The section map comes first; the symbol list after it. They are

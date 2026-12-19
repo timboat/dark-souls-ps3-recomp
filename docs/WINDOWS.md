@@ -424,3 +424,27 @@ function tables are zero (`bctr to NULL from func_0012C34C`), then the game's ow
   the Mac (no d-pad steps).
 - DS_POINT=0 turns hover-select off; DS_POINT_LOG=1 logs drawn items (every DS_POINT_EVERY frames), the focused
   dialogs' fields and every move.
+
+## Hitch recorder (2026-12-19)
+
+Every PLAY.bat run records frame timing to `perf\<date_time>\perf.txt` (the newest 10 runs are kept; a few MB an
+hour, no visible cost; `set DSR_RECORD=0` turns it off). Press **F8** in the game right after a hitch or slowdown:
+the window title counts the marks. Then
+
+    python tools\perf_report.py            (the newest run; or give a run folder / perf.txt)
+
+says, for every hitch (a frame on screen longer than usual, or a late present / game step) and for the 10 s before
+each F8 mark, what happened: shader compiles, texture creation, slow file reads, a late game step (the game thread
+busy or waiting), the game blocked on Edge geometry jobs, a graphics resync (dropped draws), page faults, a
+blocked Present or GPU wait -- and, when a game step ran 28 ms or more (45 ms at 30 fps), the functions the main
+thread, HighGraphics and the renderer were in (stack samples, named from `port\build\DarkSoulsRecomp.map`; the
+report warns when the game was rebuilt after the run). Also: thread CPU, memory over the run (with a leak warning),
+Edge wait time and resync count.
+
+The pieces: the perf log and stack sampler are the shared runtime's (rsx_live_draw.c, from the Demon's Souls port's
+fixes 46-79), driven by DES_PERF / LD_PRESENT_LOG / DES_PERF_STACKS(_THREADS, _MS). New for Dark Souls: the game's
+step hook (`project/ds_perf.cpp`, called once per game step from func_001423A0 by `tools/patch_lifted_perf.py`, run
+by lift_all.py / mac/setup.sh), the once-a-second `edge` (cellSpursJq.c: time the dispatcher thread waited for the
+Edge workers) and `mem` lines, a `resync` line per FIFO resync, and the exe's link stamp. Windows only for now: the
+perf log lives in the D3D12 renderer, and ds_perf_step is a no-op on the other hosts. tools/resolve_map.py now
+reads lld-link's map layout too (it found no symbols before).

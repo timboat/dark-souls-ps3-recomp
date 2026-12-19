@@ -79,6 +79,9 @@ shadows, fog gates); it has had far less play than the Mac build. Keyboard and m
 (Alt+Enter or F11 for fullscreen, F1 releases the mouse; in menus pointing at an item selects it, the left / right mouse buttons confirm / go
 back and the wheel scrolls), and XInput controllers work. Details: [docs/WINDOWS.md](docs/WINDOWS.md).
 
+Hitches or slowdowns on Windows: every run records its frame timing to `perf\`. Press **F8** right after a
+hitch, then `python tools\perf_report.py` lists each hitch and what caused it (attach its output to an issue).
+
 ## Controls
 
 Any controller macOS sees (Xbox, DualShock 4, DualSense, wired or Bluetooth) works; the buttons map to their PS3

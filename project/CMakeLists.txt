@@ -206,6 +206,7 @@ add_executable(${PROJECT_NAME}
     ${DS_RUNNER}
     stubs.cpp
     ds_point.cpp
+    ds_perf.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
     ${RECOMP_SOURCES}

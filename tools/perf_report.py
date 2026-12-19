@@ -1,30 +1,30 @@
-"""Stutter report for a recorded run (PLAY.bat records every run) (NOTES fix 46).
+"""Hitch report for a recorded Dark Souls run (PLAY.bat records every run; docs/WINDOWS.md "Hitch recorder").
 
 usage: perf_report.py [perf.txt | run folder]   (default: the newest perf\\<run>)
-       options: --from SEC --to SEC (seconds from the start of the log), --top N
+       options: --from SEC --to SEC (seconds from the start of the log), --top N, --map FILE (default
+                port\\build\\DarkSoulsRecomp.map: names the stack samples)
 
-The log (LD_PRESENT_LOG + DES_PERF) has two kinds of lines, all on one microsecond clock:
+Ported from the Demon's Souls port's stutter report (its NOTES fixes 46-79). The log (LD_PRESENT_LOG + DES_PERF)
+has two kinds of lines, all on one microsecond clock:
   <us> <frame> <pace us> <Present us> <gpu wait us> <last present> <stat present> <stat vblank> <sync vblank> <render cpu us> [<draws>]
   # <us> <kind> ...   kind = info | step <s> <rx> <ry> <pad src> <polls> <mdx> <mdy> <cpu us> | mark <n>
-                              | pso <vs ms> <ps ms> <create ms> | read <sync|aio> <ms> <bytes> <path>
-                              | psof <pipelines> <ms> <disk ms>  (pipeline builds on the drain thread in a frame; fix 62)
-                              | psow <ms> <built here>  (a must-draw waited for a new shader; fix 62)
-                              | psoa <vs> <ps> <create> <ms to ready> <draws skipped>  (built on a worker: no stall)
-                              | texc <textures created> <ms>  (texture creation in a frame; fix 62)
-                              | pos <area>,<block> <x> <y> <z>  (the player, once a second + with each mark;
-                                fix 57. Two logs from 2026-11-01 01:00 have "<mcp AA,BB> x y z <block id>")
-                              | thr <process %> <thread>=<%> ...  (busiest threads, % of a core, 1/s; fix 58)
-What it prints: the display cadence (how many monitor refreshes each frame stayed up), every
-hitch (a frame shown longer than the usual cadence, or a late present / step) with what happened
-in that frame (shader compiles, slow reads, a late game step, a long Present), the F8 marks with
-the hitches just before each, and how the camera stick was driven.
+                              | pso / psof / psow / psoa / texc  (shader and texture creation in a frame)
+                              | read <sync|aio> <ms> <bytes> <path>  (a slow file read)
+                              | thr <process %> <thread>=<%> ...  (busiest threads, % of a core, 1/s)
+                              | stack <thread> <step age ms> <frames outside the exe> <exe RVA> ...  (a late game
+                                step's stack samples: main thread, HighGraphics, the renderer)
+                              | edge <jobs> <waits> <ms waited> <longest ms>  (1/s: the game blocked on Edge jobs)
+                              | mem <working set MB> <private MB> <page faults>  (1/s)
+                              | resync <why> <get> <put>  (the GPU command stream skipped ahead: dropped draws)
+What it prints: the display cadence, every hitch (a frame shown longer than usual, or a late present / step)
+with what happened in that frame and, when a game step ran late, the functions its threads were in; the F8
+marks with the hitches just before each; where late steps spent their time over the whole run; memory.
 """
-import collections, glob, os, statistics, sys
+import collections, glob, os, re, statistics, sys
 
 
 # Map areas (map/mAA_*): the event scripts' world starts (NOTES fix 39) + the Nexus and the tutorial.
-AREAS = {'1': ' (Nexus)', '2': ' (Boletarian Palace)', '3': ' (Shrine of Storms)', '4': ' (Tower of Latria)',
-         '5': ' (Valley of Defilement)', '6': ' (Stonefang Tunnel)', '8': ' (tutorial)'}
+AREAS = {}   # Dark Souls' map names are not wired in yet (no player position lines)
 
 
 def load(path):
@@ -52,9 +52,74 @@ def load(path):
     return pres, steps, notes
 
 
+_MAPSYM = re.compile(r'^\s*0001:[0-9A-Fa-f]{8}\s+(\S+)\s+([0-9A-Fa-f]{16})\s+(\S.*)$')
+
+
+def load_map(path):
+    """lld-link / link.exe map -> (stamp, [rva], [(name, object)]) for the code section, sorted."""
+    base, stamp, syms = 0x140000000, '', []
+    with open(path, errors='replace') as f:
+        for line in f:
+            if not base or not stamp:
+                m = re.search(r'Timestamp is ([0-9a-fA-F]+)', line)
+                if m: stamp = m.group(1).lower().lstrip('0'); continue
+                m = re.search(r'Preferred load address is ([0-9a-fA-F]+)', line)
+                if m: base = int(m.group(1), 16); continue
+            m = _MAPSYM.match(line)
+            if not m:
+                continue
+            name = m.group(1)
+            if name.startswith('??_') or name.startswith('__imp_'):
+                continue
+            if name.startswith('?'):
+                name = name[1:].split('@', 1)[0]   # ?func_00C35E88@@YAX... -> func_00C35E88
+            obj = m.group(3).split()[-1].split(':')[-1].replace('.obj', '').replace('.cpp', '').replace('.c', '')
+            syms.append((int(m.group(2), 16) - base, name, obj))
+    syms.sort()
+    return stamp, [x[0] for x in syms], [(x[1], x[2]) for x in syms]
+
+
+class Symbols:
+    def __init__(self, path):
+        self.ok = False
+        self.note = ''
+        if path and os.path.exists(path):
+            self.stamp, self.rvas, self.names = load_map(path)
+            self.ok = bool(self.rvas)
+        else:
+            self.note = 'no linker map (%s): stack samples left as addresses' % path
+
+    def name(self, rva):
+        if not self.ok:
+            return '0x%X' % rva
+        import bisect
+        i = bisect.bisect_right(self.rvas, rva) - 1
+        if i < 0:
+            return '0x%X' % rva
+        n, obj = self.names[i]
+        # the lifted game code is func_<guest address>; name the runtime's own functions with their file
+        return n if n.startswith('func_') else '%s[%s]' % (n, obj)
+
+
+def stack_text(sym, v, depth=3):
+    """A stack line's fields after the thread tag: <age> <frames outside the exe> <rva> ... -> 'a <- b <- c'."""
+    try:
+        other = int(v[1]); pcs = [int(x, 16) for x in v[2:]]
+    except (ValueError, IndexError):
+        return '?'
+    out = []
+    for pc in pcs:
+        nm = sym.name(pc)
+        if not out or out[-1] != nm:
+            out.append(nm)
+        if len(out) >= depth:
+            break
+    return ('(in Windows / driver) <- ' if other else '') + ' <- '.join(out)
+
+
 def main():
     args = sys.argv[1:]
-    opt = {'--from': None, '--to': None, '--top': '25'}
+    opt = {'--from': None, '--to': None, '--top': '25', '--map': None}
     rest = []
     i = 0
     while i < len(args):
@@ -90,12 +155,24 @@ def main():
         notes = [n for n in notes if a <= n[0] <= b]
     sec = lambda t: (t - t0) / 1e6
     top = int(opt['--top'])
+    sym = Symbols(opt['--map'] or os.path.join(here, '..', 'port', 'build', 'DarkSoulsRecomp.map'))
+    run_stamp = next((a[1].lower().lstrip('0') for t, k, a in notes if k == 'info' and len(a) > 1 and a[0] == 'exe_stamp'), '')
+    stacks = sorted(((t, a) for t, k, a in notes if k == 'stack' and len(a) >= 4), key=lambda x: x[0])
+    stk_t = [x[0] for x in stacks]
+    edges = [(t, [float(x) for x in a[:4]]) for t, k, a in notes if k == 'edge' and len(a) >= 4]
+    edge_t = [x[0] for x in edges]
+    mems = [(t, [float(x) for x in a[:3]]) for t, k, a in notes if k == 'mem' and len(a) >= 3]
+    mem_t = [x[0] for x in mems]
+    resyncs = sorted(t for t, k, a in notes if k == 'resync')
 
     print('log %s' % path)
-    for n in notes:
-        if n[1] == 'info':
-            print('settings:', ' '.join(n[2]))
-            break
+    info = [' '.join(n[2]) for n in notes if n[1] == 'info' and n[2] and n[2][0] not in ('exe_base', 'exe_stamp')]
+    if info:
+        print('settings:', '; '.join(info))
+    if sym.note:
+        print(sym.note)
+    elif run_stamp and sym.stamp and run_stamp != sym.stamp:
+        print('WARNING: the game was rebuilt since this run (exe %s, map %s): stack names may be wrong' % (run_stamp, sym.stamp))
     span = (pres[-1][0] - pres[0][0]) / 1e6
     print('%.0f s logged (%.1f min), %d frames = %.1f fps average' % (span, span / 60, len(pres), len(pres) / span))
 
@@ -257,10 +334,25 @@ def main():
             cause.append('GPU wait %.0f ms' % (r[4] / 1000))
         if r[2] > 8000:
             cause.append('pacing hold %.0f ms' % (r[2] / 1000))
+        if bisect.bisect_right(resyncs, r[0]) > bisect.bisect_right(resyncs, prev[0] - med_p):
+            cause.append('graphics resync (the command stream skipped ahead: draws dropped)')
+        k = bisect.bisect_left(edge_t, r[0])
+        if k < len(edges) and edges[k][0] - r[0] <= 1200000 and edges[k][1][3] >= 8:
+            cause.append('game blocked on Edge geometry jobs (up to %.0f ms that second)' % edges[k][1][3])
+        k = bisect.bisect_left(mem_t, r[0])
+        if k < len(mems) and mems[k][0] - r[0] <= 1200000 and mems[k][1][2] >= 20000:
+            cause.append('page faults %d that second (new memory touched, e.g. loading; or paging)' % mems[k][1][2])
+        per = {}
+        for t, v in stacks[bisect.bisect_right(stk_t, prev[0] - med_p):bisect.bisect_right(stk_t, r[0])]:
+            if v[1].startswith('-'):
+                continue   # a periodic sample, not this late step's
+            per.setdefault(v[0], collections.Counter())[stack_text(sym, v[1:])] += 1
+        in_fn = ['%s in %s%s' % (th, txt, '' if c == 1 else ' (%d of %d samples)' % (c, sum(cnt.values())))
+                 for th, cnt in sorted(per.items()) for txt, c in cnt.most_common(1)]
         if not cause:
             cause.append('no CPU-side delay seen (missed vblank / OS / compositor)' if long_up and not late else
                          'renderer late' + ('' if r[9] < 0 else ' (render thread CPU %.0f ms of %.0f)' % (r[9] / 1000, iv / 1000)))
-        hitches.append((r[0], iv, refreshes, '; '.join(cause)))
+        hitches.append((r[0], iv, refreshes, '; '.join(cause), in_fn))
 
     print()
     big = [h for h in hitches if h[1] >= 2.5 * med_p or (h[2] and usual and h[2] >= usual + 2)]
@@ -270,12 +362,38 @@ def main():
     for h in hitches:
         for c in h[3].split('; '):
             k = c.split(' (')[0].split(' %')[0]
-            for lab in ('shader compile', 'texture creation', 'file reads', 'Present blocked', 'GPU wait', 'pacing hold', 'no CPU-side', 'renderer late'):
+            for lab in ('shader compile', 'texture creation', 'file reads', 'Present blocked', 'GPU wait', 'pacing hold', 'no CPU-side',
+                        'renderer late', 'graphics resync', 'game blocked on Edge', 'page faults'):
                 if c.startswith(lab): k = lab
             if c.startswith('game step late'):
                 k = 'game step late (thread %s)' % ('busy' if 'busy' in c else 'waiting' if 'waiting' in c else '?')
             kinds[k] += 1
     print('causes:', ', '.join('%s %d' % kv for kv in kinds.most_common()))
+    late = [(t, v) for t, v in stacks if not v[1].startswith('-')]
+    if late:
+        print()
+        print('where the late game steps were spent (stack samples; innermost functions first):')
+        for th in sorted({v[0] for _, v in late}):
+            c = collections.Counter(stack_text(sym, v[1:], depth=2) for _, v in late if v[0] == th)
+            tot = sum(c.values())
+            print('  %s, %d samples:' % (th, tot))
+            for txt, n in c.most_common(6):
+                print('    %4.0f%%  %s' % (100.0 * n / tot, txt))
+    if mems:
+        pr = [m[1][1] for m in mems]
+        print()
+        print('memory: private %.0f MB at the start, %.0f MB at the end, peak %.0f MB; working set peak %.0f MB' % (
+            pr[0], pr[-1], max(pr), max(m[1][0] for m in mems)))
+        h = len(mems) // 2
+        if mems[-1][0] - mems[h][0] > 600e6:
+            rate = (pr[-1] - pr[h]) / ((mems[-1][0] - mems[h][0]) / 3.6e9)
+            if rate > 150:
+                print('  still growing %.0f MB an hour over the second half of the run: a leak?' % rate)
+    if edges:
+        print('Edge geometry jobs: %.0f a second; the game waited on them %.1f ms a second on average, longest single wait %.1f ms' % (
+            sum(e[1][0] for e in edges) / len(edges), sum(e[1][2] for e in edges) / len(edges), max(e[1][3] for e in edges)))
+    if resyncs:
+        print('graphics resyncs (draws dropped): %d' % len(resyncs))
 
     marks = [n for n in notes if n[1] == 'mark']
     print()
@@ -363,11 +481,15 @@ def main():
         for h in near:
             print('     %.2f s before: frame %.1f ms, on screen %s refreshes -- %s' % (
                 (m[0] - h[0]) / 1e6, h[1] / 1000, h[2] if h[2] is not None else '?', h[3]))
+            for w in h[4]:
+                print('         ' + w)
 
     print()
     print('worst %d hitches:' % min(top, len(hitches)))
     for h in sorted(hitches, key=lambda h: -h[1])[:top]:
         print('  %8.1f s  frame %6.1f ms  up %s  %s' % (sec(h[0]), h[1] / 1000, h[2] if h[2] is not None else '?', h[3]))
+        for w in h[4]:
+            print('              ' + w)
 
     # Hitches over time (per 10 s bucket), so bursts (loading, new areas) stand out.
     print()

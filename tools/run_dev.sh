@@ -40,10 +40,21 @@ PID=$!
 kill_run() { taskkill //F //IM DarkSoulsRecomp.exe > /dev/null 2>&1; echo "$1"; exit 3; }
 # Power guard: the PC hard-shuts on GPU burst/idle cycling (2 cuts on 2026-11-15). Within 4 s the first gpu line
 # must show the warmer filling the GPU (warm ms >= 500 of the second); otherwise stop before it can trip the PSU.
+# With LD_PRESENT_LOG (the hitch recorder) the gpu lines go to that file as "# <us> gpu ...": read them there.
+gpu_lines() {
+  if [ -n "${LD_PRESENT_LOG:-}" ]; then
+    # (its first line can be written before the warmer's first full second: judge from the second line)
+    # (the file is flushed once a second, so its last line can be cut off: only complete 7-number lines count)
+    sed '$d' "$(cygpath -u "$LD_PRESENT_LOG")" 2>/dev/null | grep -a -E '^# [0-9]+ gpu [0-9]' | awk 'NF == 10' | tail -n +2 | sed -E 's/^# [0-9]+ gpu /[live-draw] gpu /'
+  else
+    grep -a -E '^\[live-draw\] gpu [0-9]' logs/run_err.txt 2>/dev/null
+  fi
+}
 GUARD_OK=0
-for ((t = 0; t < 40; t++)); do
+GUARD_TICKS=40; [ -n "${LD_PRESENT_LOG:-}" ] && GUARD_TICKS=60   # the second line: a second later
+for ((t = 0; t < GUARD_TICKS; t++)); do
   kill -0 $PID 2>/dev/null || break
-  L=$(grep -a -m1 -E '^\[live-draw\] gpu [0-9]' logs/run_err.txt 2>/dev/null)
+  L=$(gpu_lines | head -1)
   if [ -n "$L" ]; then
     WMS=$(echo "$L" | awk '{print int($NF)}')
     [ "$WMS" -ge 500 ] || kill_run "POWER GUARD: warm only ${WMS} ms in the first second -- run stopped ($L)"
@@ -51,11 +62,11 @@ for ((t = 0; t < 40; t++)); do
   fi
   sleep 0.1
 done
-kill -0 $PID 2>/dev/null && [ $GUARD_OK = 0 ] && kill_run "POWER GUARD: no gpu line within 4 s -- run stopped"
+kill -0 $PID 2>/dev/null && [ $GUARD_OK = 0 ] && kill_run "POWER GUARD: no gpu line within $((GUARD_TICKS / 10)) s -- run stopped"
 for ((i = 0; i < SECS; i++)); do
   kill -0 $PID 2>/dev/null || break
   # keep watching: any later second with warm under 500 ms also stops the run
-  if grep -a -E '^\[live-draw\] gpu [0-9]' logs/run_err.txt | awk '{ if (int($NF) < 500) bad=1 } END { exit !bad }'; then
+  if gpu_lines | awk '{ if (int($NF) < 500) bad=1 } END { exit !bad }'; then
     kill_run "POWER GUARD: a later second had warm < 500 ms -- run stopped"
   fi
   sleep 1

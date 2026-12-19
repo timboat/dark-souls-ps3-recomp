@@ -22,6 +22,7 @@ rem                     dev_flash\ here, else ..\deps\rpcs3\dev_flash.
 rem   DSR_MOVIES=0      skip the movies
 rem   LD_RES_SCALE=<1.25|1.5|2|3|4>  internal resolution (the launcher's Resolution)
 rem   DES_FULLSCREEN=1  start in borderless fullscreen
+rem   DSR_RECORD=0      no hitch recording (perf\; F8 marks a hitch; tools\perf_report.py reads it)
 rem UnhollowedLauncher.exe sets these and starts this file with DSR_LAUNCHER=1 (no prompts).
 rem Logs of the last run: logs\last_run_err.txt (and _prev for the run before).
 setlocal
@@ -100,6 +101,30 @@ set "PAD_SCRIPT="
 set "PAD_CMD_FILE="
 if "%DSR_MOVIES%"=="0" set "PS3_NO_SAIL=1"
 
+rem Hitch recorder, on for every run (a few MB an hour, no visible cost): press F8 in the game right after
+rem a hitch or slowdown (the window title counts the marks). Saved to perf\<date_time>\perf.txt; only the
+rem newest 10 runs are kept. "python tools\perf_report.py" reads the newest one and says what caused each
+rem hitch (docs/WINDOWS.md "Hitch recorder"). "set DSR_RECORD=0" before starting turns it off.
+set "DES_PERF="
+set "LD_PRESENT_LOG="
+if "%DSR_RECORD%"=="0" goto :no_record
+for /f %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set "TS=%%T"
+if "%TS%"=="" goto :no_record
+set "PD=%D%\perf\%TS%"
+if not exist "%PD%" mkdir "%PD%"
+for /f "skip=10 delims=" %%P in ('dir /b /ad /o-n "%D%\perf" 2^>nul') do rmdir /s /q "%D%\perf\%%P"
+set "DES_PERF=1"
+set "LD_PRESENT_LOG=%PD%\perf.txt"
+set "LD_PRESENT_LOG_FROM=0"
+set "LD_PRESENT_LOG_SECS=0"
+rem A game step that runs 28 ms or more also gets stack samples of the main thread, HighGraphics and the
+rem renderer, so the report can name the function a hitch was spent in.
+if not defined DES_PERF_STACKS set "DES_PERF_STACKS=1"
+if not defined DES_PERF_STACK_THREADS set "DES_PERF_STACK_THREADS=HighGraphics"
+rem (At 30 fps a normal step is 33 ms: sample from 45 ms there.)
+if not defined DES_PERF_STACK_MS if "%DSR_60FPS%"=="0" set "DES_PERF_STACK_MS=45"
+echo Recording hitches: press F8 in the game right after any hitch or slowdown you see.
+:no_record
 if not exist "%D%\logs" mkdir "%D%\logs"
 if exist "%D%\logs\last_run_out.txt" move /y "%D%\logs\last_run_out.txt" "%D%\logs\last_run_out_prev.txt" >nul
 if exist "%D%\logs\last_run_err.txt" move /y "%D%\logs\last_run_err.txt" "%D%\logs\last_run_err_prev.txt" >nul
