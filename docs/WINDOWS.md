@@ -461,3 +461,19 @@ macOS and Linux already slept 50 us. spu_channels.c now naps with a high-resolut
 3000). Without a high-resolution timer (Windows before 10 1803) it keeps yielding. Measured (4 + 2 runs, alternating,
 Izalith / Firelink / Burg / Kiln): process CPU 700-750% -> 630-710% (spu_job 220% -> 170%), frame rates unchanged
 (60.0 everywhere but Izalith standing, 53-54 either way).
+
+### What limits a 6-core machine, and what did not help (2026-12-19)
+
+Measured on the 7950X3D limited to 6 cores / 12 threads (`AFFINITY=0xFFF` in the scratchpad tour script), Izalith standing:
+~46 fps (unrestricted 54-55).
+- **The render thread is the ceiling.** It is ~93% busy: Izalith is ~1250 draws a frame at ~13-16 us each on a fast CPU,
+  so a slower core is slower by the same factor. HighGraphics (45-50%) and main (35-45%) mostly wait. The profile of
+  the render thread is flat: rsx_vertex_remap_build 13%, rsx_vertex_fetch_many 11%, rsx_dispatch_method_run 9%, FIFO walk 6.5%,
+  sink_end 5%, a wait 8%. Standing still is slower than turning (what is in view sets the draw count).
+- **Edge workers:** 4, 5, 6 and 8 give the same frame rate (45.9-46.8); 3 is clearly worse (38). The default 6 is fine.
+- **Thread priorities** (render thread up, Edge workers down, both): 46.4 / 47.4 / 46.4 / 46.9 fps. No effect; not kept.
+- **Direct vertex remap** (no stamp table for draws with a dense vertex range; verified identical on 262,144 draws):
+  render CPU per frame within 1-2% of the stamped pass at every cutoff tried, i.e. noise; not kept. Draw shapes (by
+  references): only 20% are in draws with 3+ references per range vertex, 27% in 2-3, 37% of draws are sparse subsets.
+- Bigger levers, not tried: splitting the render thread (FIFO decode / vertex fetch vs D3D recording), moving vertex fetch to
+  the GPU, culling draws the game made that nothing can see.
