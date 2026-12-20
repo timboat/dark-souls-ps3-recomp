@@ -520,6 +520,10 @@ them. To work on that without a game running, the runtime's own job capture is u
   In the game on 4 cores (AVX2 build, two alternating runs each): Izalith spawn view 27.7 -> 29.0 / 30.6 fps, turned views +3-9%; noisy.
 - **Not kept / not done:** compiler flags (noise), preserve_all on the cold float path (a latent miscompile unless guarded), the 8760 skinning kernel
   (1.1x on AVX-512, unproven end to end), table-driven quadword rotates (0.25%), cflts fast path (0.4%), job-result memoisation (needs
-  moving-camera captures), clearing only the dirty part of the local store per job (about 3% of an Edge job on low-end cache sizes, runtime-wide, needs an
-  in-game DSR_LS_VERIFY run: the next step). Another round for: domain tracking so lqd -> shufb -> stqd needs no swaps (the swap shuffle is ~2.6% of
+  moving-camera captures), clearing only the dirty part of the local store per job: tried, measured (the clear costs 1.0 us per job instead of 2.9, fps
+  unchanged on this CPU) and dropped. `DSR_LS_VERIFY=1` showed that Edge jobs do NOT stay inside the layout the runtime sets up (spurs_job.c): in
+  ~2*10^7 jobs a few write from the layout's end to ~1.5 KB past it, and some write at fixed addresses 14 KB or more past it (0x16680, 0x17280 with
+  a layout ending at 0x11C00-0x13000). A margin that covers that eats most of the saving (a 32 KB margin leaves ~0.9 of the 1.9 us), for a change in
+  runtime code every platform shares; stale bytes outside the layout would be harmless on real hardware (the store is not zeroed there either), but
+  that is an assumption about the jobs rather than something tested. Another round for: domain tracking so lqd -> shufb -> stqd needs no swaps (the swap shuffle is ~2.6% of
   samples), the straight-line 84B8 / 86A8 regions, captures from other worlds (this one is Izalith only), and a measurement on a real Intel low-end CPU.
