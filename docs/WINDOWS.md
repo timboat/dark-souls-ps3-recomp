@@ -498,3 +498,28 @@ variant kept aside, e.g. `port/build_variants/avx2/`). On the 7950X3D limited wi
 - **The heavy views:** the spawn view of both Izalith and the Kiln is ~1200 draws a frame (a view of a vista; the Kiln drops to
   ~400-600 once the camera turns, Izalith stays ~1150-1250); at 4 cores the render thread then needs ~21 ms a frame (17 ms at 6 cores,
   13 at all cores), because it shares cores with the Edge workers. Test scripts: the spawn view is the worst case.
+
+### Cheaper Edge jobs: record / replay, and what it bought (2026-12-19)
+
+The Edge geometry workers are the biggest CPU consumer (300-400% of a core at 60 fps), and a CPU without AVX-512 pays 11-17% more for
+them. To work on that without a game running, the runtime's own job capture is used as a harness:
+- **Capture:** `DSR_EDGE_CAP=logs/edgecap_iz:40:400 DSR_EDGE_CAP_AFTER=95` (a RELATIVE path: the value splits on `:`) in a normal run records
+  every 40th Edge job (400 of them, 103 MB) from the Izalith spawn view, the heaviest.
+- **Replay:** `DSR_EDGE_REPLAY=logs/edgecap_iz DSR_EDGE_REPLAY_REPS=30` through tools/run_dev.sh replays all 400 through the lifted code,
+  compares every byte the job sends against the recording, and prints `400 job(s) exact ... best-of-30 ... (49.5 us/job)`; it takes 1.4 s.
+  Run-to-run spread is 2-4%, so `tools/edge_replay_cmp.sh <rounds> <variant dirs...>` alternates exes kept in port/build_variants/<name>/
+  and reports medians. `tools/edge_hotinsn.py` turns a win_thread_sample.py RIP dump into per-function / per-mnemonic profiles.
+  `cmake -DDS_TEST_AVX2_SPU=ON` builds the SPU code without AVX-512 (what most low-end CPUs run) in about a minute.
+- **What was found** (nine analysts + nine skeptics reading the real profile; `logs/edge_opt/` while it lasts): the cost is spread over float
+  exactness checks, byte swaps, shuffles and spills; compiler flags (-O3, scheduler options) are noise; the function entry/exit is 0.4%.
+- **Kept** (all exact on the 400 jobs): (1) `spu_cuflt(x, 155)` fast path, one `cvtdq2ps` when every lane is below 2^24 (spu_helpers.h): -4.2% AVX2;
+  (2) swap-free x86 `spu_shufb`, working in host byte order with a nibble lookup for the special selectors (spu_helpers.h): -8% AVX2;
+  (3) a hand-written exact kernel for the 75C0 dequantisation loop (tools/native/edge_hand_75C0.inc, hooked by
+  tools/patch_lifted_hand75c0.py from lift_all.py; AVX2+FMA only, `DSR_EDGE_HAND=0` = the lifted loop; the patcher keeps only a hash of the lifted loop
+  it was written against): -1.7%. **Edge job, median us per job: AVX2 58.77 -> 50.96 (-13.3%), AVX-512 50.30 -> 44.63 (-11.3%).**
+  In the game on 4 cores (AVX2 build, two alternating runs each): Izalith spawn view 27.7 -> 29.0 / 30.6 fps, turned views +3-9%; noisy.
+- **Not kept / not done:** compiler flags (noise), preserve_all on the cold float path (a latent miscompile unless guarded), the 8760 skinning kernel
+  (1.1x on AVX-512, unproven end to end), table-driven quadword rotates (0.25%), cflts fast path (0.4%), job-result memoisation (needs
+  moving-camera captures), clearing only the dirty part of the local store per job (about 3% of an Edge job on low-end cache sizes, runtime-wide, needs an
+  in-game DSR_LS_VERIFY run: the next step). Another round for: domain tracking so lqd -> shufb -> stqd needs no swaps (the swap shuffle is ~2.6% of
+  samples), the straight-line 84B8 / 86A8 regions, captures from other worlds (this one is Izalith only), and a measurement on a real Intel low-end CPU.

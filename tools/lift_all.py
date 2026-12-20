@@ -83,6 +83,7 @@ def main():
     if os.path.isfile(EDGE_JOB):
         run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
         run([py, 'tools/patch_lifted_outline.py', EDGE_JOB])
+        run([py, 'tools/patch_lifted_hand75c0.py', EDGE_JOB])   # x86-only hand kernel for the 75C0 loop (guarded in the source)
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_sjlj.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_hgq.py', 'port/recompiled'])
