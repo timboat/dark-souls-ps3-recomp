@@ -12,6 +12,9 @@ Runs from the repository root, after port/EBOOT.elf exists and deps/ps3recomp is
      Lua's error recovery), patch_lifted_hgq.py (the HighGraphics task queue re-checked after a wait),
      patch_lifted_menumask.py (the menu mask to the runtime: the menu mouse), patch_lifted_point.py (hover-select:
      project/ds_point.cpp), patch_lifted_perf.py (the hitch recorder's step hook: project/ds_perf.cpp)
+  3b. lift_opt.py: a faster copy of the patched PPU code in port/lift_opt, which the build compiles instead of
+      port/recompiled (project/CMakeLists.txt, DS_LIFT_OPT). After every patch: they match the lifter's text.
+      DSR_LIFT_OPT=0 turns it off, DSR_LIFT_OPT_PASSES=a,b,... picks its passes.
   4. FMOD's DSP plugins + dev_flash codecs, lifted position-independent (lift_ls_overlays.py); extra
      callback entries from port/spu_lsovl_db / logs/lsdump when present
   5. patch_lifted_decloop.py: SPU decrementer delay loops wait once, as long as on a PS3 (all SPU sources)
@@ -90,6 +93,12 @@ def main():
     run([py, 'tools/patch_lifted_menumask.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_point.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_perf.py', 'port/recompiled'])
+
+    # after every patch_lifted_* on port/recompiled; port/recompiled itself is not changed
+    if os.environ.get('DSR_LIFT_OPT', '').strip() != '0':
+        print('==> optimised copy of the PPU code (DSR_LIFT_OPT=0 turns it off)', flush=True)
+        passes = os.environ.get('DSR_LIFT_OPT_PASSES', '').strip()
+        run([py, 'tools/lift_opt.py', 'port/recompiled', 'port/lift_opt'] + (['--passes', passes] if passes else []))
 
     print('==> FMOD plugins, position-independent', flush=True)
     os.makedirs('logs/lsdump', exist_ok=True)

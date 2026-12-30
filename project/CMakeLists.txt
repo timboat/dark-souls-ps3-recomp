@@ -51,6 +51,47 @@ if(NOT EXISTS "${RECOMP_DIR}/ppu_recomp.h")
         "or point -DRECOMP_DIR= at wherever it already is.")
 endif()
 
+# DS_LIFT_OPT: build from tools/lift_opt.py's rewrite of the lifted PPU code (a copy, so RECOMP_DIR stays what the
+# lifter and tools/patch_lifted_*.py made). tools/lift_all.py writes that copy after the patches; configure runs the
+# script again so that a later change to RECOMP_DIR is picked up (nothing is written when nothing changed). On for a
+# Windows host and macOS on arm64, as in the Demon's Souls port; win/setup.ps1, build.bat and mac/setup.sh pass
+# DSR_LIFT_OPT=0 as OFF. DS_LIFT_OPT_PASSES picks passes (empty = the script's default for the host).
+# The `mem` pass needs the runtime's ppu_pgcls (runtime/ppu/ppu_loader.cpp).
+if((CMAKE_HOST_WIN32 AND WIN32) OR (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$"))
+    set(DS_LIFT_OPT_DEFAULT ON)
+else()
+    set(DS_LIFT_OPT_DEFAULT OFF)
+endif()
+option(DS_LIFT_OPT "Optimise the lifted PPU code with tools/lift_opt.py" ${DS_LIFT_OPT_DEFAULT})
+set(DS_LIFT_OPT_PASSES "" CACHE STRING "tools/lift_opt.py --passes (empty = its default)")
+if(DS_LIFT_OPT)
+    set(DS_LIFT_OPT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/../tools/lift_opt.py")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    file(GLOB DS_LIFT_OPT_IN CONFIGURE_DEPENDS "${RECOMP_DIR}/*")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DS_LIFT_OPT_IN} "${DS_LIFT_OPT_SCRIPT}")
+    # The usual build folders share lift_all.py's copy; any other (a variant with its own passes) keeps its own.
+    get_filename_component(DS_BUILD_NAME "${CMAKE_BINARY_DIR}" NAME)
+    if(DS_BUILD_NAME MATCHES "^(build|build_mac)$")
+        set(DS_LIFT_OPT_DIR "${RECOMP_DIR}/../lift_opt")
+    else()
+        set(DS_LIFT_OPT_DIR "${CMAKE_BINARY_DIR}/lift_opt")
+    endif()
+    get_filename_component(DS_LIFT_OPT_DIR "${DS_LIFT_OPT_DIR}" ABSOLUTE)
+    set(DS_LIFT_OPT_ARGS)
+    if(DS_LIFT_OPT_PASSES)
+        set(DS_LIFT_OPT_ARGS --passes "${DS_LIFT_OPT_PASSES}")
+    endif()
+    execute_process(COMMAND "${Python3_EXECUTABLE}" "${DS_LIFT_OPT_SCRIPT}" "${RECOMP_DIR}" "${DS_LIFT_OPT_DIR}"
+                            ${DS_LIFT_OPT_ARGS}
+                    RESULT_VARIABLE DS_LIFT_OPT_RC OUTPUT_VARIABLE DS_LIFT_OPT_OUT ERROR_VARIABLE DS_LIFT_OPT_ERR)
+    if(NOT DS_LIFT_OPT_RC EQUAL 0)
+        message(FATAL_ERROR "tools/lift_opt.py failed:\n${DS_LIFT_OPT_OUT}${DS_LIFT_OPT_ERR}")
+    endif()
+    string(REGEX MATCH "lift_opt: [0-9]+ files, [0-9]+ written[^\r\n]*" DS_LIFT_OPT_SUMMARY "${DS_LIFT_OPT_OUT}")
+    message(STATUS "Lift optimiser: ${DS_LIFT_OPT_SUMMARY} -> ${DS_LIFT_OPT_DIR}")
+    set(RECOMP_DIR "${DS_LIFT_OPT_DIR}")
+endif()
+
 # The lifted translation units. A game's lift is hundreds of generated files,
 # so they are globbed rather than listed; re-run CMake after a fresh lift.
 file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS

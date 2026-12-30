@@ -17,7 +17,8 @@
     Ninja (CMake and Ninja also come with Visual Studio), Git and Python 3.10+.
     Everything it writes (game\, port\, deps\, dev_flash\, .venv\) comes from your disc or is fetched, and is
     .gitignore'd. Environment: DSR_ISO, DSR_KEY (32 hex digits or a .dkey file), DSR_KEYS (the key file),
-    DSR_DEV_FLASH, JOBS (compile / lift jobs, at most 8), DSR_ANY_EBOOT=1 (warn instead of stopping on another EBOOT).
+    DSR_DEV_FLASH, JOBS (compile / lift jobs, at most 8), DSR_ANY_EBOOT=1 (warn instead of stopping on another EBOOT),
+    DSR_LIFT_OPT=0 (build the lifted PPU code as it is, not tools/lift_opt.py's copy), DSR_LIFT_OPT_PASSES=a,b,...
 
     Built on the Windows setup contributed in PR #2 by huanghuangdaquan-beep (toolchain discovery, the patch apply
     that copes with mixed line endings), with its steps matched to mac/setup.sh.
@@ -405,12 +406,14 @@ foreach ($s in $Steps) {
                ForEach-Object { $_.BaseName.Substring(11) }) -join ';'
         $R = $Root -replace '\\', '/'
         $L = $t.clang -replace '\\', '/'
+        # tools/lift_opt.py's copy of the lifted PPU code (the lift step wrote it; configure keeps it current)
+        $liftOpt = if ($env:DSR_LIFT_OPT -eq '0') { 'OFF' } else { 'ON' }
         $cfg = @(
             "`"$($t.cmake)`" -S `"$R/project`" -B `"$R/port/build`" -G Ninja -DCMAKE_BUILD_TYPE=Fast -DDS_BOOT_HARNESS=ON",
             "-DCMAKE_MAKE_PROGRAM=`"$($t.ninja -replace '\\', '/')`"",
             "-DPS3RECOMP_DIR=`"$R/deps/ps3recomp`" -DRECOMP_DIR=`"$R/port/recompiled`" -DSPU_DIR=`"$R/port/spu`"",
             "-DCMAKE_C_COMPILER=`"$L/clang-cl.exe`" -DCMAKE_CXX_COMPILER=`"$L/clang-cl.exe`" -DCMAKE_LINKER=`"$L/lld-link.exe`"",
-            "-DCMAKE_RC_COMPILER=`"$L/llvm-rc.exe`" -DCMAKE_AR=`"$L/llvm-lib.exe`" -DDS_AVX2=$avx2 -DDS_SPU_AVX512=$avx512 -DDS_PPU_O2_UNITS=`"$o2`""
+            "-DCMAKE_RC_COMPILER=`"$L/llvm-rc.exe`" -DCMAKE_AR=`"$L/llvm-lib.exe`" -DDS_AVX2=$avx2 -DDS_SPU_AVX512=$avx512 -DDS_PPU_O2_UNITS=`"$o2`" -DDS_LIFT_OPT=$liftOpt `"-DDS_LIFT_OPT_PASSES=$env:DSR_LIFT_OPT_PASSES`""
         ) -join ' '
         $n = Jobs
         # one .cmd so the Visual Studio environment (Windows SDK headers and libraries) is set for both commands

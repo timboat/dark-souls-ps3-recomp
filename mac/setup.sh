@@ -22,7 +22,8 @@
 # Re-running continues where it stopped: each step skips what is already done; the build is incremental.
 # Everything it writes (game/, port/, deps/, .venv/) comes from your disc or is fetched, and is .gitignore'd.
 # Environment: DSR_ISO, DSR_KEY, DSR_KEYS (key file, default ~/Library/Application Support/dark-souls-recomp/
-# keys/self_keys.txt), JOBS (ninja -j), PY (the Python 3.10+ to use).
+# keys/self_keys.txt), JOBS (ninja -j), PY (the Python 3.10+ to use), DSR_LIFT_OPT=0 (build the lifted PPU code as it
+# is, not tools/lift_opt.py's copy of it), DSR_LIFT_OPT_PASSES=a,b,... (its passes).
 set -e
 setopt pipefail
 here=${0:A:h}
@@ -266,8 +267,12 @@ for s in $steps; do
         # DS_AVX2=OFF: on arm64 the SPU/VMX helpers take their exact scalar paths
         # every lifted PPU unit at -O2 (the target-wide -O1 is for build time; -O2 is ~9% less PPU time, same results)
         o2=(port/recompiled/ppu_recomp_[0-9]*.cpp(N:t:r)); o2=(${o2#ppu_recomp_})
+        # tools/lift_opt.py's copy of the lifted PPU code (port/lift_opt; written at configure). Passed every time:
+        # CMake keeps the last value.
+        lift_opt=ON; [ "${DSR_LIFT_OPT:-1}" = 0 ] && lift_opt=OFF
         cmake -S project -B "$BUILD" -G Ninja -DCMAKE_BUILD_TYPE=Fast -DDS_BOOT_HARNESS=ON -DDS_AVX2=OFF \
               -DDS_PPU_O2_UNITS="${(j:;:)o2}" \
+              -DDS_LIFT_OPT=$lift_opt -DDS_LIFT_OPT_PASSES="${DSR_LIFT_OPT_PASSES:-}" \
               -DPS3RECOMP_FFMPEG_RUNTIME=ON \
               -DPS3RECOMP_DIR="$ROOT/deps/ps3recomp" -DRECOMP_DIR="$ROOT/port/recompiled" \
               -DSPU_DIR="$ROOT/port/spu" -DPython3_EXECUTABLE="$VPY" || fail "cmake could not configure the build"
