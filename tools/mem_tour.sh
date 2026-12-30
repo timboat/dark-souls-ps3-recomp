@@ -14,8 +14,8 @@ D=${0:A:h:h}
 TAG=$1; FPS=$2; shift 2
 SAVE=${SAVE:-$HOME/Documents/Dark-Souls-Recomp/test_save_backup}
 OUT=${OUT:-$D/logs/mem}/$TAG; AREA_S=${AREA_S:-75}; LOAD_S=${LOAD_S:-120}
-rm -rf $OUT; mkdir -p $OUT/hdd0/home/00000001/savedata/BLUS30782DRAKS005 $OUT/hdd1 $OUT/logs
-cp -R $SAVE/ $OUT/hdd0/home/00000001/savedata/BLUS30782DRAKS005/
+rm -rf $OUT; mkdir -p $OUT/gamedata/dev_hdd0/home/00000001/savedata/BLUS30782DRAKS005 $OUT/hdd1 $OUT/logs
+cp -R $SAVE/ $OUT/gamedata/dev_hdd0/home/00000001/savedata/BLUS30782DRAKS005/
 # the title menus: Cross through the logos / press start / Continue, with waits long enough for a cold start
 print -l 'T 48000' '0x4000 20' 'T 22000' '0x4000 20' 'T 3000' '0x8 20' 'T 3000' '0x4000 20' 'T 2500' '0x8 20' \
          'T 3000' '0x4000 20' 'T 4000' '0x4000 20' > $OUT/pad.txt
@@ -23,7 +23,7 @@ AREA=title; print -r -- $AREA > $OUT/area
 
 pkill -f DarkSoulsRecomp_window; pkill -x DarkSoulsRecomp; sleep 2
 (cd $D && env "$@" DSR_60FPS=$FPS PS3RECOMP_METAL_FPS=1 DSR_SECONDS=$(( LOAD_S + AREA_S * 5 + 60 + ${MEMDIAG:-0} * 900 )) \
-     PS3_HDD0_ROOT=$OUT/hdd0 PS3_HDD1_ROOT=$OUT/hdd1 DSR_LOG_DIR=$OUT/logs PAD_CMD_FILE=$OUT/pad.txt \
+     PS3_GAMEDATA_ROOT=$OUT/gamedata PS3_HDD0_ROOT=$OUT/hdd0 PS3_HDD1_ROOT=$OUT/hdd1 DSR_LOG_DIR=$OUT/logs PAD_CMD_FILE=$OUT/pad.txt \
      mac/play.sh > $OUT/play.out 2>&1 &)
 for i in {1..30}; do GPID=$(pgrep -x DarkSoulsRecomp | head -1); [ -n "$GPID" ] && break; sleep 1; done
 WPID=$(pgrep -f DarkSoulsRecomp_window | head -1)

@@ -32,8 +32,9 @@ if (( CHECK )); then
     py=$(command -v python3); [ -x "$ROOT/.venv/bin/python" ] && py=$ROOT/.venv/bin/python
     # Windows: python3 may be only the Microsoft Store stub, which runs nothing
     { [ -n "$py" ] && "$py" -c '' 2>/dev/null; } || py=$(command -v python)
-    "$py" "$ROOT/tools/patch_eol.py" patches/darksouls-runtime.patch "$T/b" | grep -v '^index ' > "$T/old.cmp" || true
-    grep -v '^index ' "$T/new.patch" > "$T/new.cmp" || true
+    # ... and without the function name after a hunk's "@@" (each git picks its own: Windows and macOS differ for .m files)
+    "$py" "$ROOT/tools/patch_eol.py" patches/darksouls-runtime.patch "$T/b" | grep -v '^index ' | sed -E 's/^(@@ [^@]* @@).*/\1/' > "$T/old.cmp" || true
+    grep -v '^index ' "$T/new.patch" | sed -E 's/^(@@ [^@]* @@).*/\1/' > "$T/new.cmp" || true
     if cmp -s "$T/old.cmp" "$T/new.cmp"; then echo "deps/ps3recomp matches patches/darksouls-runtime.patch"; exit 0; fi
     echo "deps/ps3recomp has edits of its own (not in patches/darksouls-runtime.patch):"
     "$py" - "$T/old.cmp" "$T/new.cmp" <<'PYEOF'
