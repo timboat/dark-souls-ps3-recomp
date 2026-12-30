@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import souls_formats as sf
 from PIL import Image, ImageDraw, ImageFilter
 
-VERSION = 1                                # bump when the art changes: the launcher then makes the files again
+VERSION = 2                                # bump when the art changes: the launcher then makes the files again
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 U = os.path.join(ROOT, 'game', 'PS3_GAME', 'USRDIR')
 SS = 8                                     # supersampling for drawn shapes
@@ -258,8 +258,18 @@ def place_label(base_ss, lab, frac=0.62, dy=0.0):
     return base_ss
 
 
+def prompt_fit(w, h, draw):
+    """A 26 px prompt cell: the game draws it 26 wide but moves on only 24, so a square plate that fills the cell
+    runs into the ":" after it (the PS3 circles left room by themselves). Draw 22 x 22, one in from the left."""
+    if (w, h) != (26, 26):
+        return draw(w, h)
+    im = Image.new('RGBA', (w, h), (0, 0, 0, 0))
+    im.alpha_composite(draw(22, 22), (1, 2))
+    return im
+
+
 def key_icon(w, h, s, frac=0.62):
-    return down(place_label(plate(w, h), text_img(s), frac), w, h)
+    return prompt_fit(w, h, lambda w, h: down(place_label(plate(w, h), text_img(s), frac), w, h))
 
 
 def arrow(d, cx, cy, size, direction, col=GOLD):
@@ -337,6 +347,10 @@ def wasd_icon(w, h):
 
 
 def symbol_key(w, h, kind):
+    return prompt_fit(w, h, lambda w, h: symbol_plate(w, h, kind))
+
+
+def symbol_plate(w, h, kind):
     p = plate(w, h)
     d = ImageDraw.Draw(p)
     W, H = p.size
@@ -426,7 +440,7 @@ def cells():
 
 # ---- Xbox controller icons (docs/NOTES.md fix 163): the same cells drawn as the Xbox pad's buttons. The runtime shows
 # them from textures/xbox while an Xbox-style pad (on Windows every XInput pad) is what was used last.
-XBOX_VERSION = 1
+XBOX_VERSION = 2
 XBOX_FACE = {'A': (96, 176, 72), 'B': (210, 64, 52), 'X': (66, 122, 214), 'Y': (232, 190, 52)}
 
 
