@@ -9463,7 +9463,7 @@ index 00000000..bf533487
 +int main(void) { printf("test_ppu_vmx_neon: skipped (arm64 only)\n"); return 0; }
 +#endif
 diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
-index b2cb61eb..2ac87f96 100644
+index b2cb61eb..fcdde3bf 100644
 --- a/runtime/spu/spu_channels.c
 +++ b/runtime/spu/spu_channels.c
 @@ -22,6 +22,10 @@
@@ -9701,6 +9701,15 @@ index b2cb61eb..2ac87f96 100644
          /* Unconditional, so it invalidates EVERY reservation on the line --
           * this SPU's included, which is why the notify runs before the
           * bookkeeping below rather than after it. A peer left holding a
+@@ -1347,7 +1465,7 @@ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+          * polling the MMIO window, whereas SPURS-thread mailboxes are drained
+          * by paths that do not wake a stalled writer. A raw SPU's local store
+          * is the guest window, not its own buffer. */
+-        if (ctx->ls != ctx->ls_store)
++        if (ctx->ls != ctx->ls_store && !ctx->ls_borrowed)
+             while (ctx->ch_out_mbox.count >= SPU_MBOX_DEPTH && ctx->status != SPU_STATUS_STOPPED) {
+                 spu_honour_stop_request(ctx);
+                 Sleep(0);
 @@ -1487,6 +1605,99 @@ void spu_wrch_mfc_tagupd(spu_context* ctx, uint32_t v)
      }
  }
@@ -10114,10 +10123,18 @@ index ae9ce6ac..85b548de 100644
          s_coh_bitmap[line >> 3] |= bit;
      if (!g_spu_coh_bits)
 diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
-index d2bc7bbf..ab1d1f75 100644
+index d2bc7bbf..0b3a9485 100644
 --- a/runtime/spu/spu_context.h
 +++ b/runtime/spu/spu_context.h
-@@ -442,6 +442,15 @@ typedef struct spu_context {
+@@ -14,6 +14,7 @@
+ #include "../../include/ps3emu/log_first.h"
+ #include <stdint.h>
+ #include <string.h>
++#include <stddef.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #if defined(__x86_64__) || defined(_M_X64)
+@@ -442,6 +443,18 @@ typedef struct spu_context {
      volatile int      lr_waiting;
      volatile long     lr_seq;
      volatile uint64_t lr_notify_ns;
@@ -10130,10 +10147,13 @@ index d2bc7bbf..ab1d1f75 100644
 +     * its ELF address and runs at that address + pic_delta. Set by spu_lsovl_lookup on each entry; only
 +     * --pic code reads it. At the end so no other offset moves. */
 +    uint32_t          pic_delta;
++    /* ls points at a buffer the caller lent for this run (spu_lifted_job.h, DSR_JOB_DIRECT), not at ls_store and
++     * not at a raw SPU's guest window. */
++    uint8_t           ls_borrowed;
  } spu_context;
  
  /* event_status is written from more than one host thread: the SPU's own
-@@ -497,6 +506,21 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
+@@ -497,6 +510,37 @@ static inline void spu_context_init(spu_context* ctx, uint32_t spu_id)
      ctx->status = SPU_STATUS_STOPPED;
  }
  
@@ -10152,10 +10172,26 @@ index d2bc7bbf..ab1d1f75 100644
 +    ctx->ch_wait_lock = lock;
 +}
 +
++/* spu_context_reinit that leaves the local store as it is, for a caller that then writes EVERY byte of it: what it
++ * does not fill with the job's binary and inputs it must set to zero (spurs_job.c, DSR_JOB_CLEAR). */
++static inline void spu_context_reinit_keep_ls(spu_context* ctx, uint32_t spu_id)
++{
++    void* const cv = ctx->ch_wait_cv;
++    void* const lock = ctx->ch_wait_lock;
++    const size_t head = offsetof(spu_context, ls_store), tail = head + sizeof(ctx->ls_store);
++    memset(ctx, 0, head);
++    memset((uint8_t*)ctx + tail, 0, sizeof(*ctx) - tail);
++    ctx->ls     = ctx->ls_store;
++    ctx->spu_id = spu_id;
++    ctx->status = SPU_STATUS_STOPPED;
++    ctx->ch_wait_cv = cv;
++    ctx->ch_wait_lock = lock;
++}
++
  /* ---------------------------------------------------------------------------
   * Local store access helpers
   * -----------------------------------------------------------------------*/
-@@ -549,6 +573,16 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -549,6 +593,16 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
  #endif
  #if defined(__ARM_NEON)
  #include <arm_neon.h>     /* the quadword swap is one rev32 */
@@ -10172,7 +10208,7 @@ index d2bc7bbf..ab1d1f75 100644
  #endif
  
  /* Debug probes of spu_ls_read128/write128, out of line: inlined they kept
-@@ -563,7 +597,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
+@@ -563,7 +617,12 @@ static inline void spu_ls_write32(spu_context* ctx, uint32_t lsa, uint32_t val)
   * words and ctx->image_id/policy_mode/ls cannot be kept in registers across
   * them. Three gates (probe word, image_id==2 && policy_mode, watch count) were
   * 4 loads and 3 branches per lqd in a retail title's hottest job; one is a
@@ -10186,7 +10222,7 @@ index d2bc7bbf..ab1d1f75 100644
  
  /* The diagnostic gates the inline helpers below read. Defined here rather than
   * in spu_channels.c, as one merged definition per program (selectany / weak),
-@@ -639,12 +678,16 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
+@@ -639,12 +698,16 @@ static SPU_NOINLINE_COLD void spu_ls_read_diag(const spu_context* ctx, uint32_t
  static inline u128 spu_ls_read128(const spu_context* ctx, uint32_t lsa)
  {
      u128 v;
@@ -10203,7 +10239,7 @@ index d2bc7bbf..ab1d1f75 100644
  #elif SPU_LS_FAST
      uint32_t w0, w1, w2, w3;
      memcpy(&w0, p,      4); memcpy(&w1, p + 4,  4);
-@@ -742,6 +785,8 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+@@ -742,6 +805,8 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
      uint8_t* p = &ctx->ls[lsa];
  #if defined(__ARM_NEON)
      vst1q_u8(p, vrev32q_u8(vld1q_u8(val._u8)));   /* rev32; str q */
@@ -10212,13 +10248,13 @@ index d2bc7bbf..ab1d1f75 100644
  #elif SPU_LS_FAST
      uint32_t w0 = SPU_BSWAP32(val._u32[0]), w1 = SPU_BSWAP32(val._u32[1]);
      uint32_t w2 = SPU_BSWAP32(val._u32[2]), w3 = SPU_BSWAP32(val._u32[3]);
-@@ -756,9 +801,55 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
+@@ -756,9 +821,55 @@ static inline void spu_ls_write128(spu_context* ctx, uint32_t lsa, u128 val)
          p[i*4 + 3] = (uint8_t)w;
      }
  #endif
 +#ifndef SPU_LS_NODIAG
-+    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
-+        spu_ls_write_diag(ctx, lsa, val);
+     if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
+         spu_ls_write_diag(ctx, lsa, val);
 +#endif
 +}
 +#if defined(__ARM_NEON)
@@ -10231,7 +10267,7 @@ index d2bc7bbf..ab1d1f75 100644
 +        spu_ls_read_diag(ctx, lsa);
 +#endif
 +    u128 v; vst1q_u8(v._u8, vrev32q_u8(vld1q_u8(lsb + (lsa & SPU_LS_MASK & ~0xFu)))); return v;
-+}
+ }
 +static inline void spu_ls_write128_b(spu_context* ctx, uint8_t* lsb, uint32_t lsa, u128 val)
 +{
 +    lsa &= SPU_LS_MASK & ~0xFu;
@@ -10257,10 +10293,10 @@ index d2bc7bbf..ab1d1f75 100644
 +    lsa &= SPU_LS_MASK & ~0xFu;
 +    _mm_storeu_si128((__m128i*)(lsb + lsa), spu__ls_swap(_mm_loadu_si128((const __m128i*)val._u8)));
 +#ifndef SPU_LS_NODIAG
-     if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
-         spu_ls_write_diag(ctx, lsa, val);
++    if (__builtin_expect(g_spu_ls_wdiag != 0, 0))
++        spu_ls_write_diag(ctx, lsa, val);
 +#endif
- }
++}
 +#else
 +#define spu_ls_read128_b(ctx, lsb, lsa)       spu_ls_read128((ctx), (lsa))
 +#define spu_ls_write128_b(ctx, lsb, lsa, val) spu_ls_write128((ctx), (lsa), (val))
@@ -11434,6 +11470,51 @@ index 5a808252..3194425f 100644
  #else
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
+diff --git a/runtime/spu/spu_lifted_job.h b/runtime/spu/spu_lifted_job.h
+index 499f3a65..b8796978 100644
+--- a/runtime/spu/spu_lifted_job.h
++++ b/runtime/spu/spu_lifted_job.h
+@@ -164,7 +164,21 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+ {
+     if (!entry) return -1;
+     spu_context ctx;
+-    spu_context_init(&ctx, 0);
++    /* DSR_JOB_DIRECT (1): a task or job (no opts) runs in the caller's local store itself. Before, the context's own
++     * 256 KB was cleared, the caller's 256 KB copied in and, after the run, copied back. 0 = as before. */
++    static int s_direct = -1;
++    if (s_direct < 0) { const char* e = getenv("DSR_JOB_DIRECT"); s_direct = !(e && *e == '0'); }
++    int direct = s_direct && local_store && !opts && !((uintptr_t)local_store & 15);
++    if (direct) {   /* spu_context_init without the local store */
++        const size_t head = offsetof(spu_context, ls_store), tail = head + sizeof(ctx.ls_store);
++        memset(&ctx, 0, head);
++        memset((uint8_t*)&ctx + tail, 0, sizeof(ctx) - tail);
++        ctx.ls          = local_store;
++        ctx.ls_borrowed = 1;
++        ctx.status      = SPU_STATUS_STOPPED;
++    } else {
++        spu_context_init(&ctx, 0);
++    }
+     { static int s_cl = -1;
+       if (s_cl < 0) s_cl = getenv("SPU_CTX_LOG") ? 1 : 0;
+       if (s_cl) { fprintf(stderr, "[spu-ctx] new job context %p image=%d\n",
+@@ -193,7 +207,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+      * this it is 0 from spu_context_init, so the first `r1 -= frame` wraps
+      * negative -> garbage stack -> null function pointers -> branch to LS 0. */
+     ctx.gpr[1]._u32[0] = SPU_LS_SIZE - 0x10;   /* 0x3FFF0 for a 256KB LS */
+-    if (local_store) memcpy(ctx.ls, local_store, SPU_LS_SIZE);  /* job's LS in */
++    if (local_store && !direct) memcpy(ctx.ls, local_store, SPU_LS_SIZE);  /* job's LS in */
+     /* A SpursTasksetContext at LS 0x2700 (built by spurs_pm_build_context) writes
+      * syscallAddr=0xA70 at STC_SYSCALL_ADDR (0x27C4). That sentinel means "this is
+      * a generic SPURS taskset task" (LBP's audio SPEEX/MultiStream tasks) -- flOw
+@@ -339,7 +353,7 @@ static inline int32_t spu_run_lifted_job_abi(spu_lifted_entry_fn entry,
+     spu_mfc_release(&ctx);
+     spu_coh_unregister(&ctx);
+     spu_mfc_release(&ctx);   /* or its MFC slot leaks and later SPUs share one engine */
+-    if (local_store) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
++    if (local_store && !direct) memcpy(local_store, ctx.ls, SPU_LS_SIZE);  /* LS back out */
+     return 0;
+ }
+ 
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
 index 38f2b29f..cab24746 100644
 --- a/runtime/spu/spu_workload.c
@@ -12037,7 +12118,7 @@ index 00000000..6a96572c
 +#endif
 +#endif /* SPU_X86_RZ_H */
 diff --git a/runtime/spu/spurs_job.c b/runtime/spu/spurs_job.c
-index 60a452cf..df7b6c05 100644
+index 60a452cf..c5d9c961 100644
 --- a/runtime/spu/spurs_job.c
 +++ b/runtime/spu/spurs_job.c
 @@ -38,11 +38,45 @@
@@ -12086,7 +12167,7 @@ index 60a452cf..df7b6c05 100644
  
  extern uint8_t* vm_base;
  extern uint32_t ppu_vm_size;
-@@ -161,6 +195,43 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
+@@ -161,6 +195,62 @@ SPURS_JOB_TLS int g_spurs_job_mbox_valid;
   * two jobs that both think they are SPU 0 corrupt each other's ring. */
  SPURS_JOB_TLS uint32_t g_spurs_job_spu_num;
  void spurs_job_set_spu_num(uint32_t n) { g_spurs_job_spu_num = n; }
@@ -12127,10 +12208,29 @@ index 60a452cf..df7b6c05 100644
 +static SPURS_JOB_TLS spu_context* t_job_ctx;
 +spu_context* g_spurs_job_ctx_by_spu[8];   /* each SPU number's reused context (DSR_HANGDUMP reads its LS) */
 +static SPURS_JOB_TLS int t_job_depth;
++
++/* Lay one piece of a job into local store, clearing what lies between it and the piece before. Pieces come in
++ * rising address order; the caller clears the rest after the last one. */
++static inline void job_ls_put(uint8_t* ls, uint32_t* done, uint32_t at, const void* src, uint32_t n)
++{
++    if (at > *done) memset(ls + *done, 0, at - *done);
++    memcpy(ls + at, src, n);
++    if (at + n > *done) *done = at + n;
++}
++
++/* DSR_JOB_CLEAR (1): a reused context's local store is written once per job: zero wherever the job's binary,
++ * inputs and descriptor do not go. Every byte an earlier job could have left is still overwritten.
++ * 0 = as before (clear all 256 KB, then copy). */
++static int job_clear_mode(void)
++{
++    static int m = -1;
++    if (m < 0) { const char* e = getenv("DSR_JOB_CLEAR"); m = !(e && *e == '0'); }
++    return m;
++}
  
  int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
                        uint32_t job_ea, uint32_t job_desc_size)
-@@ -223,8 +294,27 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -223,11 +313,33 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          input_used += (size + 15u) & ~15u;
      }
  
@@ -12151,16 +12251,76 @@ index 60a452cf..df7b6c05 100644
 +        own_ctx = 1;
 +    }
 +    if (!ctxp) return -1;
-+    /* The whole context is cleared, local store included. Keeping the store (as jm2 does: it never clears an
++    /* The whole context is cleared, local store included (DSR_JOB_CLEAR: in one pass with the copies). Keeping the store (as jm2 does: it never clears an
 +     * SPU between jobs) measured ~10% slower in the Asylum courtyard (44 vs 49 fps): what a previous Edge job
 +     * left in scratch sends float lanes to the exact per-lane fix-ups, where zeroes stay on the native path. */
-+    if (own_ctx) spu_context_init(ctxp, 0);
-+    else         spu_context_reinit(ctxp, 0);   /* keeps its wait objects (spu_context.h) */
++    const int once = own_ctx ? 0 : job_clear_mode();
++    if (own_ctx)   spu_context_init(ctxp, 0);
++    else if (once) spu_context_reinit_keep_ls(ctxp, 0);
++    else           spu_context_reinit(ctxp, 0);   /* keeps its wait objects (spu_context.h) */
 +    uint8_t* ls = ctxp->ls;
++    uint32_t done = once ? 0 : SPU_LS_SIZE;       /* written up to here (the old way: all of it, cleared) */
  
      /* ---- binary at LS 0 (PIC, so delta 0 keeps the lifted addresses) ---- */
-     memcpy(ls, vm_base + ea_bin, size_bin);
-@@ -321,6 +411,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+-    memcpy(ls, vm_base + ea_bin, size_bin);
++    job_ls_put(ls, &done, 0, vm_base + ea_bin, size_bin);
+ 
+     /* ---- regions, following _cellSpursCheckJob's own arithmetic --------- */
+     uint32_t p         = ALIGN1024(size_bin);
+@@ -252,20 +364,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+     uint32_t stack_top = p + ss_size;
+     p += ss_size;
+ 
+-    /* ---- cache-hinted read-only inputs ---------------------------------- */
+     uint32_t dma_base   = job_ea + JH_SIZE;          /* input list ... */
+     uint32_t cache_base = dma_base + n_dma * 8u;     /* ... then cache list */
+-    uint32_t cache_ls[4] = { 0, 0, 0, 0 };
+-    for (uint32_t i = 0; i < n_cache; i++) {
+-        uint64_t e   = g64(cache_base + i * 8u);
+-        uint32_t sz  = (uint32_t)(e >> 32);
+-        uint32_t eal = (uint32_t)e;
+-        if (!sz || !eal) continue;
+-        if (p + sz > SPU_LS_SIZE) break;
+-        cache_ls[i] = p;
+-        memcpy(ls + p, vm_base + eal, sz);
+-        p += ALIGN1024(sz);
+-    }
+ 
+     /* ---- input DMA list -> ioBuffer, each entry 16-byte aligned ---------- */
+     uint32_t io_cur = io_ls, io_used = 0;
+@@ -275,15 +375,29 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+         uint32_t eal = (uint32_t)e;
+         if (!sz || !eal) continue;
+         if (!io_ls || io_cur + sz > SPU_LS_SIZE) break;
+-        memcpy(ls + io_cur, vm_base + eal, sz);
++        job_ls_put(ls, &done, io_cur, vm_base + eal, sz);
+         io_cur  += (sz + 15u) & ~15u;
+         io_used += (sz + 15u) & ~15u;
+     }
+ 
++    /* ---- cache-hinted read-only inputs (above the I/O and scratch regions) */
++    uint32_t cache_ls[4] = { 0, 0, 0, 0 };
++    for (uint32_t i = 0; i < n_cache; i++) {
++        uint64_t e   = g64(cache_base + i * 8u);
++        uint32_t sz  = (uint32_t)(e >> 32);
++        uint32_t eal = (uint32_t)e;
++        if (!sz || !eal) continue;
++        if (p + sz > SPU_LS_SIZE) break;
++        cache_ls[i] = p;
++        job_ls_put(ls, &done, p, vm_base + eal, sz);
++        p += ALIGN1024(sz);
++    }
++
+     /* ---- context + descriptor, parked above the job's memory region ------
+      * jm2 keeps these in its own bss (outside job memory); we load the job at
+      * LS 0, so the top of LS is the equivalent free space. */
+-    memcpy(ls + desc_ls, vm_base + job_ea, dsz);
++    job_ls_put(ls, &done, desc_ls, vm_base + job_ea, dsz);
++    if (done < SPU_LS_SIZE) memset(ls + done, 0, SPU_LS_SIZE - done);
+ 
+     ls32(ls, ctx_ls + JC_IO_BUFFER, io_ls);
+     for (int i = 0; i < 4; i++)
+@@ -321,6 +435,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR,     0);
      ls32(ls, ctx_ls + JC_EA_JOB_DESCRIPTOR + 4, job_ea);
  
@@ -12169,7 +12329,7 @@ index 60a452cf..df7b6c05 100644
      { static int _n = 0;
        if (PS3_LOG_FIRST(_n, 4))
            fprintf(stderr,
-@@ -335,7 +427,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -335,7 +451,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * its DMA and atomic EAs from these words, so when a job spins on a
       * lock-line address that is not backed, this is what to read first. */
      { static int _d = 0;
@@ -12180,7 +12340,7 @@ index 60a452cf..df7b6c05 100644
            fprintf(stderr, "[spurs-job] desc @0x%08X (%u bytes):", job_ea, dsz);
            for (uint32_t o = 0; o < dsz && o < 128; o += 4) {
                if ((o & 31) == 0) fprintf(stderr, "\n    +%02X:", o);
-@@ -346,7 +440,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -346,7 +464,7 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
             * data (past JH_SIZE) and dump what they point at. The job reads its
             * parameters from there, so a wild DMA/atomic address usually
             * originates in one of these blocks. */
@@ -12189,7 +12349,7 @@ index 60a452cf..df7b6c05 100644
                for (uint32_t o = JH_SIZE; o < dsz && o < 128; o += 4) {
                    uint32_t v = g32(job_ea + o);
                    if (v < 0x10000u || v >= 0xD0000000u) continue;
-@@ -365,7 +459,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -365,7 +483,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * The header's input-DMA-list/io fields are legitimately zero for it. Dump
       * the user data + that command block so the bail path is attributable. */
      uint32_t dump_cmd = 0;
@@ -12200,7 +12360,7 @@ index 60a452cf..df7b6c05 100644
          uint64_t ud  = g64(job_ea + JH_SIZE);        /* desc+0x30 */
          uint32_t cmd = (uint32_t)ud;                 /* low word = EA */
          fprintf(stderr, "[spurs-job] job 0x%08X userdata: %016llX %016llX %016llX %016llX\n",
-@@ -400,10 +496,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -400,10 +520,8 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
      }
  
      /* ---- enter the job -------------------------------------------------- */
@@ -12213,7 +12373,7 @@ index 60a452cf..df7b6c05 100644
      /* SPU stack grows down. A function saves its link register in its
       * caller's frame, at 16($sp), so the entry's first store lands 16 bytes
       * above $sp. The cache buffers start right at stack_top: with $sp at
-@@ -411,18 +505,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -411,18 +529,18 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * cacheBuffer[0] (Twisted Metal's Edge jobs read their viewport there and
       * got width = height = 0). Leave the caller's 32-byte frame inside the
       * stack. */
@@ -12237,7 +12397,7 @@ index 60a452cf..df7b6c05 100644
                    image_id); }
      /* NOTE: after its work the job's runtime jumps to LS 0 ("return to the
       * jm2 kernel" -- real layout has the kernel at 0, jobs above; we load the
-@@ -430,7 +524,27 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -430,7 +548,27 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * and trips its parameter guard, which HALTS -- ending the run. So the
       * HALT-ASSERT heqi 0x1650 seen once per jm2 job is NORMAL COMPLETION
       * noise, not a failure: the job's real work finished before the jump. */
@@ -12266,7 +12426,7 @@ index 60a452cf..df7b6c05 100644
  
      /* Capture the job's outbound mailbox. These are LS POINTERS TO STRINGS for
       * the SPU printf service, NOT query results -- value 0x83C0 from the sound
-@@ -438,29 +552,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -438,29 +576,31 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
       * comment here claimed they carried the title's bus counts; they do not,
       * and feeding them into the completion event turned 0x40000000 into a 1 GB
       * allocation request. Kept because the printf service needs them. */
@@ -12306,7 +12466,7 @@ index 60a452cf..df7b6c05 100644
      g_spurs_job_mbox_valid = g_spurs_job_mbox || g_spurs_job_mbox_intr;
      if (dsz >= 0x50) {
          const uint32_t cb = g32(job_ea + 0x4C);
-@@ -472,9 +588,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -472,9 +612,9 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
            fprintf(stderr, "[spurs-job] job 0x%08X posted mbox=0x%08X intr=0x%08X\n",
                    job_ea, g_spurs_job_mbox, g_spurs_job_mbox_intr); }
  
@@ -12318,7 +12478,7 @@ index 60a452cf..df7b6c05 100644
          /* Post-run view of the same command block: the game polls result/status
           * fields the job writes back -- a before/after diff shows whether the
           * handler delivered its completion or the PPU waits on stale state. */
-@@ -489,9 +605,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
+@@ -489,9 +629,12 @@ int spu_run_spurs_job(spu_lifted_entry_fn entry, int image_id,
          fflush(stderr);
      }
  
