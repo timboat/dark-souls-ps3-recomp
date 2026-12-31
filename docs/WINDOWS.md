@@ -551,3 +551,13 @@ Not measured in the game yet. These figures are not comparable with the round 1 
 No kernel holds lifted statements: a kernel either leaves the last iteration to the lifted loop (4D68, 68E8, 4870), hands it to the
 first 8520 kernel (version 2), or is a template the patcher fills from the lifted function (8760). Each patcher checks a fingerprint of the
 loop and leaves the lifted code alone if it differs.
+
+## Bug reports (REPORT.bat)
+
+`REPORT.bat` runs `tools/make_report.py` (also `mac/report.command` and the app's Report a problem) and writes
+`logs\report_<date>.zip`: system.txt, `last_run_*` and `_prev` logs (first 1 MB and last 3 MB of a big one), the two
+newest `logs\crash*.dmp`, any `crash*.txt` / `hang*.txt`, the game's entries in the Application event log, and the two
+newest `perf\` recordings with perf_report.py's output. Names and home folders are replaced in text and overwritten
+in place in dumps; hex strings of 32 digits or more are removed from text. `--no-open` skips Explorer and the browser.
+Check the redaction with `python tools\test_make_report.py`.
+

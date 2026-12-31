@@ -80,7 +80,19 @@ shadows, fog gates); it has had far less play than the Mac build. Keyboard and m
 back and the wheel scrolls), and XInput controllers work. Details: [docs/WINDOWS.md](docs/WINDOWS.md).
 
 Hitches or slowdowns on Windows: every run records its frame timing to `perf\`. Press **F8** right after a
-hitch, then `python tools\perf_report.py` lists each hitch and what caused it (attach its output to an issue).
+hitch, then `python tools\perf_report.py` lists each hitch and what caused it.
+
+## Reporting a problem
+
+Right after the problem happens, make a report and attach the zip to a
+[GitHub issue](https://github.com/timboat/dark-souls-ps3-recomp/issues/new):
+
+- **Windows:** double-click **`REPORT.bat`**.
+- **macOS:** **Report a problem** in Unhollowed.app, or double-click **`mac/report.command`**.
+
+It writes `logs/report_<date>.zip`: the logs of your last two runs, crash dumps and crash reports, the two newest
+hitch recordings with their summary (Windows), and your version and hardware. No saves, game files or keys go in,
+and your user name, computer name and home folder are removed. A crash dump holds a little of the game's memory.
 
 ## Controls
 

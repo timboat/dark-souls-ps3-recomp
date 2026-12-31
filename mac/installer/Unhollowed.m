@@ -632,10 +632,23 @@ static NSString* saves_dir(void) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Report a problem: logs/report_<date>.zip with the first and last 400 lines of the game's two logs, of the install log
-// and of play.sh's output, this Mac, the version and the settings. The user's name and home folder are taken out.
+// Report a problem: tools/make_report.py (what mac/report.command runs too) once the install's Python is there. Without
+// it (an install that stopped early): logs/report_<date>.zip with the first and last 400 lines of the game's two logs, of
+// the install log and of play.sh's output, this Mac, the version and the settings. The user's and the Mac's names and the
+// home folder are taken out.
 // ---------------------------------------------------------------------------------------------
 static NSString* make_report(NSString** why) {
+    NSString* py = at(@".venv/bin/python"), *tool = at(@"tools/make_report.py");
+    if (is_exec(py) && exists(tool)) {
+        NSMutableDictionary* pe = play_env(NO);
+        pe[@"PYTHONUTF8"] = @"1";
+        pe[@"DSR_LOG_DIR"] = game_log_dir();
+        NSString* out = nil;
+        if (run_tool(py, @[tool, @"--no-open"], pe, 400, &out)) {
+            NSString* zip = [out componentsSeparatedByString:@"\n"].lastObject;   // the last line it prints
+            if ([zip hasSuffix:@".zip"] && exists(zip)) return zip;
+        }
+    }
     NSString* err = [game_log_dir() stringByAppendingPathComponent:@"last_run_err.txt"];
     if (!exists(err) && !exists(log_path())) { if (why) *why = @"There is no log yet: play once first (logs/last_run_err.txt)."; return nil; }
     NSDateFormatter* f = [NSDateFormatter new];
@@ -647,6 +660,12 @@ static NSString* make_report(NSString** why) {
     NSString* (^scrub)(NSString*) = ^NSString*(NSString* s) {
         s = [s stringByReplacingOccurrencesOfString:home withString:@"~"];
         if (full.length > 2) s = [s stringByReplacingOccurrencesOfString:full withString:@"<user>"];
+        for (NSString* host in @[NSHost.currentHost.localizedName ?: @"", NSProcessInfo.processInfo.hostName ?: @""]) {
+            NSString* h = [host hasSuffix:@".local"] ? host.stringByDeletingPathExtension : host;
+            if (h.length > 2) s = [s stringByReplacingOccurrencesOfString:h withString:@"<computer>"];
+        }
+        s = [s stringByReplacingOccurrencesOfString:@"(typed |Initial text: |username=)\"[^\n]*\""   // the character name
+                                         withString:@"$1\"<name>\"" options:NSRegularExpressionSearch range:NSMakeRange(0, s.length)];
         return user.length ? [s stringByReplacingOccurrencesOfString:user withString:@"<user>"] : s;
     };
     void (^put)(NSString*, NSString*) = ^(NSString* name, NSString* text) {
@@ -1375,8 +1394,8 @@ static const CGFloat W = 600, M = 20;
     _updateButton.toolTip = @"Asks GitHub for a newer version. A git checkout without changes of its own is updated here (git pull, "
                             @"then mac/install.sh rebuilds what changed).";
     [self button:@"Report a problem" at:NSMakeRect(M + (bw + gap), y, bw, 28) action:@selector(reportProblem:) in:v].toolTip =
-        @"Packs the logs of the last run and the install, and this Mac's model and macOS version, into a zip (your user name and home "
-        @"folder taken out) and shows it in Finder.";
+        @"Packs the logs of the last two runs and the install, crash reports and this Mac's specs into a zip (no saves or game "
+        @"files; your user name, the Mac's name and your home folder taken out) and shows it in Finder.";
     [self button:@"Controls..." at:NSMakeRect(M + 2 * (bw + gap), y, bw, 28) action:@selector(showControls:) in:v].toolTip =
         @"Change the keyboard and mouse keys.";
     [self button:@"Folders ▾" at:NSMakeRect(M + 3 * (bw + gap), y, bw, 28) action:@selector(foldersMenu:) in:v].toolTip =
@@ -2160,9 +2179,9 @@ static const double kWaitHint = 20 * 60;   // after this long without the tools 
     if (!zip) { [self message:@"Report a problem" info:why]; return; }
     [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:zip]]];
     [self message:@"The report is ready."
-             info:[NSString stringWithFormat:@"%@ is shown in Finder (in the logs folder). It holds the first and last lines of the "
-                   @"game's and the install's logs and this Mac's model and macOS version; your user name and home folder are taken "
-                   @"out. Attach it to your bug report.", zip.lastPathComponent]];
+             info:[NSString stringWithFormat:@"%@ is shown in Finder (in the logs folder). It holds the game's and the install's logs "
+                   @"and this Mac's specs, no saves or game files; your user name and home folder are taken out. Attach it to your "
+                   @"GitHub issue.", zip.lastPathComponent]];
 }
 
 // ---- Folders ----

@@ -72,3 +72,10 @@ mac/setup.sh lift build                    # lifts the new dumps at their LS add
 
 `AUDIO_RATE` lines report the share of silent audio blocks every 5 s; `unlifted-code entries` is how often
 FMOD's plugins still run in the SPU interpreter. Both should fall with each round.
+
+## Bug reports
+
+**Report a problem** in Unhollowed.app, or double-click `mac/report.command`: both run `tools/make_report.py`, which
+writes `logs/report_<date>.zip` (into `DSR_LOG_DIR` when set) with the last two runs' logs, the install log, crash
+reports from `~/Library/Logs/DiagnosticReports` and the Mac's specs. No saves, game files or keys; names removed.
+
