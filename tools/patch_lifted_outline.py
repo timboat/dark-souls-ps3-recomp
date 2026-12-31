@@ -43,10 +43,22 @@ HAND = {
                                 29, 30, 31, 33, 34, 35, 36, 38, 39, 40, 41, 42, 43, 44, 45, 51, 52, 53, 66, 67, 80, 81, 82,
                                 83, 84, 85, 87, 97, 98]),
 }
+HAND_V2 = {"edge_hand_8520.inc": "edge_hand_8520_v2.inc"}   # faster x86 version over the first one (which stays its fallback)
 HAND_PRE = ("#include <stdlib.h>\n"
             "static int g_edge_hand = 1;   /* DSR_EDGE_HAND=0: the outlined lifted loops instead (A/B) */\n"
             "__attribute__((constructor)) static void edge_hand_init(void) {\n"
             "    const char* e = getenv(\"DSR_EDGE_HAND\"); if (e && e[0] == '0') g_edge_hand = 0; }\n")
+
+
+def hand_source(here, f, kernel):
+    """the text of a kernel's include; with a second version (HAND_V2) the first one is renamed to <kernel>_v1, its fallback"""
+    src = f"/* tools/native/{f} */\n" + (here / f).read_text()
+    if f not in HAND_V2:
+        return src
+    decl = f"static void __attribute__((noinline)) {kernel}("
+    if src.count(decl) != 1:
+        raise SystemExit(f"outline: {f} does not define {kernel} as expected")
+    return src.replace(decl, f"static void __attribute__((noinline)) {kernel}_v1(") + f"/* tools/native/{HAND_V2[f]} */\n" + (here / HAND_V2[f]).read_text()
 
 
 def func_span(text, fn):
@@ -128,7 +140,7 @@ def main() -> int:
         n += did
     if n and HAND and "static int g_edge_hand" not in text:
         here = Path(__file__).resolve().parent / "native"
-        incs = "".join(f"/* tools/native/{f} */\n" + (here / f).read_text() for f, _, _ in HAND.values())
+        incs = "".join(hand_source(here, f, kernel) for f, kernel, _ in HAND.values())
         first = text.find("static void __attribute__((noinline")
         text = text[:first] + HAND_PRE + incs + text[first:]
     if n:

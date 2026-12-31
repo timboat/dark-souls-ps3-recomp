@@ -87,6 +87,10 @@ def main():
         run([py, 'tools/patch_lifted_zp.py', EDGE_JOB])
         run([py, 'tools/patch_lifted_outline.py', EDGE_JOB])
         run([py, 'tools/patch_lifted_hand75c0.py', EDGE_JOB])   # x86-only hand kernel for the 75C0 loop (guarded in the source)
+        run([py, 'tools/patch_lifted_hand4d68.py', EDGE_JOB])   # the same for the 4D68 decompression loop
+        run([py, 'tools/patch_lifted_hand8760.py', EDGE_JOB])   # the same for the 8760 skinning loop (both outlined twins)
+        run([py, 'tools/patch_lifted_hand68e8.py', EDGE_JOB])   # the same for the 68E8 bit-field loop
+        run([py, 'tools/patch_lifted_hand4870.py', EDGE_JOB])   # the same for the 4870 cull loop (DSR_EDGE_HAND_4870=0 too)
     run([py, 'tools/patch_lifted_fps.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_sjlj.py', 'port/recompiled'])
     run([py, 'tools/patch_lifted_hgq.py', 'port/recompiled'])

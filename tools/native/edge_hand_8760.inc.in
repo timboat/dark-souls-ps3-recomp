@@ -1,0 +1,298 @@
+/* edge_hand_8760.inc.in -- Edge Geometry skinning loop SPU 0x8758 / 0x8760 (outlined as edge_loop_000086A8_00008760 and, identically,
+ * edge_loop_000084B8_00008760), hand-written.  This is a TEMPLATE: tools/patch_lifted_hand8760.py fills the @@...@@ places (register
+ * table, declarations, the last iteration's statements, the write-back) from the lifted function it hooks, so no game code is kept
+ * here, and only when that function matches the fingerprint the fast path was derived from.
+ *
+ * What the loop computes: Edge Geometry skinning, four bone weights per vertex, two vertices per iteration.  Eight bone-table
+ * rows (three quadwords each, at r51/r52/r53 + an offset) are blended with the carried weight vectors by fm / fma chains, the
+ * results are normalised with selb / shufb, six quadwords go to r47+0..0x50 and two (the previous iteration's pair) to r35+0/0x10;
+ * the next iteration's eight table offsets (lane 0 of r4..r11) come from r32 = shufb(ls[r54], ls[r54+0x10], r99) * 48, and the next
+ * weights from ls[r50..] / ls[r49..].
+ *
+ * Exact by construction, as edge_hand_8520.inc and edge_hand_75C0.inc:
+ *  - the address registers (r35 r36 r47 r49 r50 r54, the counter r48, and the eight table offsets r4..r11) are integers inside
+ *    the loop, their vectors rebuilt once for the last iteration as "entry vector + n * delta" in wrapping 32-bit lanes (= n
+ *    applications of spu_ai); the offsets are lane 0 of r8 = r32*48 and its word rotations: r4 = rotl16(w0), r8 = w0, r5 = w2,
+ *    r6 = rotl16(w2), r10 = w1, r11 = rotl16(w1), r9 = w3, r7 = rotl16(w3) (spu_shlqbyi / spu_roti on whole words);
+ *  - every iteration before the last computes only what the next iteration and the stores need (all of it, here: nothing else is dead except the vector
+ *    forms of the offsets); the last iteration (r48 - 2 == 0, known up front) runs the
+ *    lifted statements whole and leaves every register as the lifted loop does; r35 / r36 are as the lifted back edge leaves
+ *    them (r35 = r36 of the previous iteration, r36 += 32 per iteration).
+ *  - LS loads all precede LS stores in an iteration (as in the lifted body), the stores keep its order, and nothing in between
+ *    touches memory: an iteration is [loads and pure compute] [stores].  The compute can therefore be checked before the
+ *    first store (below) and, if the check fails, redone with the library helpers from the same memory.
+ * Refinements (each an identity):
+ *  1. one check per iteration instead of one per fm / fma: each of the 30 float ops is the helper's lean formula
+ *     (s = x*y or fma(x,y,z); ok = |s| bits < 0x7F7FFFFF; r = s + 0 when ok).  The iteration computes them all with r = s + 0,
+ *     keeps the max of the |s| bit patterns, and commits only if that max is < the limit (every lane of every op ok: then each
+ *     helper returns exactly r).  Otherwise nothing is stored or kept and the iteration is redone with spu_fm / spu_fma /
+ *     spu_shufb themselves (fix-up included), from the same loads.  Needs MXCSR RZ+FZ+DAZ (read once; else all library calls).
+ *  2. shufb with loop-invariant controls in host byte order (the 17 shufb's here): spu_shufb is swap(select(swap(a), swap(b),
+ *     swap(c))), LS loads are swap(memory); so result byte h = f(c_host[h]) over the operands' SPU-order bytes.  If no control
+ *     byte is >= 0xC0 (checked once at entry on r80 r81 r82 r89 r90 r91 r99 r66 r67), f = "bit 7: 0, else (bit 4 ? b : a)[sel & 15]" =
+ *     blendv(pshufb(A, k), pshufb(B, k), c << 3) with k = c & 0x8F, applied to raw memory bytes (k) or to host-order registers
+ *     (k ^ 3).  Otherwise the library calls run.
+ *  3. addresses: the 6 + 2 stores and the 6 pointer loads use base + displacement, no mask, when a one-time check at entry
+ *     proves all the iterations the kernel runs itself (all but the last) stay inside the local store without wrapping ((a + off) & 0x3FFF0 == (a & 0x3FFF0) + off then); the
+ *     24 bone-table accesses always mask.  Needs r48 even (else the iteration count is ~2^31 and the masked form runs).
+ *
+ * Register array t[] layout: the outlined function's (75 registers, sorted); checked by the patcher. */
+#if !defined(__FMA__) || !defined(__AVX2__) || !defined(__SSE4_1__)
+#error "the fast forms use the same FMA3 / AVX2 lean float path as spu_x86_rz.h: build with -msse4.1 -mavx2 -mfma"
+#endif
+#ifndef SPU_LS_NODIAG
+#error "edge_hand_8760.inc needs the Edge job unit's SPU_LS_NODIAG (its raw LS accesses omit the diagnostic gate)"
+#endif
+#ifdef E87_STATS
+extern long g_e87_cnt[8];   /* [nw*2+ok] fast iterations (ok=0: speculative iteration rejected), [4+nw] library iterations; [6] calls, [7] calls with nw */
+#define E87_STAT_IT(k) (g_e87_cnt[k]++)
+#define E87_STAT_CALL(f) (g_e87_cnt[6]++)
+#define E87_STAT_NW(n) (g_e87_cnt[7] += (n))
+#else
+#define E87_STAT_IT(k) ((void)0)
+#define E87_STAT_CALL(f) ((void)0)
+#define E87_STAT_NW(n) ((void)0)
+#endif
+@@IDXTABLE@@
+#define E87_T(n) t[e87_ix[n]]
+#define E87_M(a) ((a) & (SPU_LS_MASK & ~0xFu))
+typedef __m128i e87_v;
+static inline __attribute__((always_inline)) e87_v e87_X(u128 a) { return _mm_loadu_si128((const __m128i*)a._u32); }
+static inline __attribute__((always_inline)) u128 e87_U(e87_v v) { u128 r; _mm_storeu_si128((__m128i*)r._u32, v); return r; }
+static inline __attribute__((always_inline)) e87_v e87_ld(const uint8_t* ls, uint32_t lsa)       /* spu_ls_read128_b */
+{ return spu__ls_swap(_mm_loadu_si128((const __m128i*)(ls + E87_M(lsa)))); }
+static inline __attribute__((always_inline)) e87_v e87_rawm(const uint8_t* ls, uint32_t m)       /* raw memory bytes at a masked address */
+{ return _mm_loadu_si128((const __m128i*)(ls + m)); }
+static inline __attribute__((always_inline)) e87_v e87_ldm(const uint8_t* ls, uint32_t m)        /* host order at a masked address */
+{ return spu__ls_swap(_mm_loadu_si128((const __m128i*)(ls + m))); }
+static inline __attribute__((always_inline)) void e87_stm(uint8_t* ls, uint32_t m, e87_v v)      /* spu_ls_write128_b at a masked address */
+{ _mm_storeu_si128((__m128i*)(ls + m), spu__ls_swap(v)); }
+/* the lean forms (spu__x8rz_fm / fma bodies), MXCSR RZ+FZ+DAZ; *mx collects the |s| bit patterns of all ops */
+static inline __attribute__((always_inline)) e87_v e87_fm(e87_v a, e87_v b, e87_v* mx)
+{
+    __asm__("" : "+x"(b));
+    const __m128 s = _mm_mul_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b));
+    *mx = _mm_max_epu32(*mx, _mm_and_si128(_mm_castps_si128(s), _mm_set1_epi32(0x7FFFFFFF)));
+    __asm__("" : "+x"(*mx));        /* keeps the accumulation where it is (else every s is kept live to the end of the iteration) */
+    return _mm_castps_si128(_mm_add_ps(s, _mm_setzero_ps()));
+}
+static inline __attribute__((always_inline)) e87_v e87_fma(e87_v a, e87_v b, e87_v c, e87_v* mx)
+{
+    __asm__("" : "+x"(b));
+    const __m128 s = _mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _mm_castsi128_ps(c));
+    *mx = _mm_max_epu32(*mx, _mm_and_si128(_mm_castps_si128(s), _mm_set1_epi32(0x7FFFFFFF)));
+    __asm__("" : "+x"(*mx));        /* keeps the accumulation where it is (else every s is kept live to the end of the iteration) */
+    return _mm_castps_si128(_mm_add_ps(s, _mm_setzero_ps()));
+}
+/* host-order shufb forms (refinement 2): a, b raw memory bytes (k), or host-order registers (k3 = k ^ 3) */
+#define E87_SH_RR(a, b, i) _mm_blendv_epi8(_mm_shuffle_epi8((a), iv->k[i]), _mm_shuffle_epi8((b), iv->k[i]), iv->g[i])
+#define E87_SH_RH(a, b, i) _mm_blendv_epi8(_mm_shuffle_epi8((a), iv->k[i]), _mm_shuffle_epi8((b), iv->k3[i]), iv->g[i])
+#define E87_SH_HH(a, b, i) _mm_blendv_epi8(_mm_shuffle_epi8((a), iv->k3[i]), _mm_shuffle_epi8((b), iv->k3[i]), iv->g[i])
+/* control index: 0 r80, 1 r91, 2 r90, 3 r89, 4 r82, 5 r81, 6 r99, 7 r67, 8 r66 */
+typedef struct {
+    uint32_t b51, b52, b53;
+    e87_v c[9], k[9], k3[9], g[9];
+    e87_v r83, r87;
+} e87_inv;
+typedef struct {
+    uint32_t o4, o5, o6, o7, o8, o9, o10, o11, a54, a50, a49, a47, a35, a36;
+    e87_v v37, v38, v39, v40, v41, v42, v43, v44, v45, v46, v55, v56, v57, v58;
+} e87_st;
+
+/* One lean iteration.  MODE 1: fast forms (all float ops lean, shufb host-order) -- returns 0, leaving *s and the LS untouched,
+ * if some lane of some op is out of the fast range; MODE 0: the library helpers (always commits).  NW: no-wrap addressing for
+ * the pointer-based accesses.  Commits: the stores and the next state. */
+static inline __attribute__((always_inline)) int e87_iter(spu_context* ctx, uint8_t* const ls, const int MODE, const int NW,
+                                                          e87_st* s, const e87_inv* iv)
+{
+#define BL(base, off) e87_ld(ls, (base) + (off))
+#define FM(a, b)       (MODE ? e87_fm((a), (b), &mx) : e87_X(spu_fm(e87_U(a), e87_U(b))))
+#define FMA(a, b, c)   (MODE ? e87_fma((a), (b), (c), &mx) : e87_X(spu_fma(e87_U(a), e87_U(b), e87_U(c))))
+#define SELB(a, b, c)  e87_X(spu_selb(e87_U(a), e87_U(b), e87_U(c)))
+#define LIB_SH(a, b, i) e87_X(spu_shufb(e87_U(a), e87_U(b), e87_U(iv->c[i])))
+    const uint32_t b51 = iv->b51, b52 = iv->b52, b53 = iv->b53;
+    const uint32_t o4 = s->o4, o5 = s->o5, o6 = s->o6, o7 = s->o7, o8 = s->o8, o9 = s->o9, o10 = s->o10, o11 = s->o11;
+    const uint32_t m54 = E87_M(s->a54), m50 = E87_M(s->a50), m49 = E87_M(s->a49);
+    const e87_v r80 = iv->c[0], r83 = iv->r83, r87 = iv->r87;
+    e87_v mx = _mm_setzero_si128();
+    /* ---- loads and compute ---- */
+    const e87_v L23 = BL(b51, o4), L12 = BL(b52, o4), L24 = BL(b51, o6), L16 = BL(b52, o6), L17 = BL(b53, o4), L18 = BL(b53, o6);
+    const e87_v L19 = BL(b51, o8), L26 = BL(b52, o8), L28 = BL(b53, o8), L62 = BL(b51, o5), L84 = BL(b52, o5), L30 = BL(b53, o5);
+    const e87_v L25 = BL(b51, o11), L98 = BL(b52, o11), L85 = BL(b53, o11), L3 = BL(b51, o7), L97 = BL(b52, o7), L79 = BL(b53, o7);
+    const e87_v L6 = BL(b51, o10), L5 = BL(b52, o10), L11 = BL(b53, o10), L7 = BL(b51, o9), L60 = BL(b53, o9), L10 = BL(b52, o9);
+    e87_v L4, L8, L94, L61;                         /* r4, r8 (index list), r94, r61 (next weights): raw memory bytes in MODE 1, host order in MODE 0 */
+    if (MODE) {
+        if (NW) { L4 = e87_rawm(ls, m54 + 0x10); L8 = e87_rawm(ls, m54); L94 = e87_rawm(ls, m50 + 0x10); L61 = e87_rawm(ls, m50); }
+        else { L4 = e87_rawm(ls, E87_M(s->a54 + 0x10)); L8 = e87_rawm(ls, m54); L94 = e87_rawm(ls, E87_M(s->a50 + 0x10)); L61 = e87_rawm(ls, m50); }
+    } else {
+        L4 = e87_ld(ls, s->a54 + 0x10); L8 = e87_ld(ls, s->a54); L94 = e87_ld(ls, s->a50 + 0x10); L61 = e87_ld(ls, s->a50);
+    }
+    e87_v N42, N44;                                  /* r42, r44 = ls[r49+0x10], ls[r49]: host order (carried as float operands) */
+    if (NW) { N42 = e87_ldm(ls, m49 + 0x10); N44 = e87_ldm(ls, m49); }
+    else    { N42 = e87_ld(ls, s->a49 + 0x10); N44 = e87_ld(ls, s->a49); }
+
+    const e87_v F13 = FM(s->v45, L23), F15 = FM(s->v45, L12), F14 = FM(s->v38, L24), F33 = FM(s->v38, L16);
+    const e87_v F29 = FM(s->v45, L17), F27 = FM(s->v38, L18);
+    const e87_v F2 = FMA(s->v41, L19, F13), F21 = FMA(s->v41, L26, F15), F20 = FMA(s->v39, L62, F14), F22 = FMA(s->v39, L84, F33);
+    const e87_v F23 = FMA(s->v41, L28, F29), F24 = FMA(s->v39, L30, F27);
+    const e87_v F12 = FMA(s->v40, L25, F2);
+    const e87_v F62 = FMA(s->v37, L3, F20), F19 = FMA(s->v37, L97, F22);
+    const e87_v F18 = FMA(s->v40, L85, F23), F17 = FMA(s->v37, L79, F24);
+    const e87_v F13b = FMA(s->v43, L6, F12);
+    const e87_v F9 = FMA(s->v40, L98, F21);
+    const e87_v F97 = FMA(s->v46, L7, F62), F33b = FMA(s->v46, L60, F17), F84 = FMA(s->v46, L10, F19);
+    const e87_v S21 = SELB(r83, F13b, r83);
+    e87_v R32;
+    if (MODE) R32 = E87_SH_RR(L8, L4, 6); else R32 = LIB_SH(L8, L4, 6);
+    const e87_v F4 = FMA(s->v43, L5, F9), F16 = FMA(s->v43, L11, F18);
+    const e87_v S15 = SELB(r87, F33b, r83);
+    const e87_v S98 = SELB(r83, F84, r83);
+    e87_v R29, R26, R27, R28;
+    if (MODE) { R29 = E87_SH_HH(F84, F97, 7); } else { R29 = LIB_SH(F84, F97, 7); }
+    const e87_v S14 = SELB(r83, F4, r83);
+    if (MODE) { R26 = E87_SH_HH(F4, F13b, 7); } else { R26 = LIB_SH(F4, F13b, 7); }
+    const e87_v S30 = SELB(r87, F16, r83);
+    if (MODE) { R27 = E87_SH_HH(R29, F33b, 8); } else { R27 = LIB_SH(R29, F33b, 8); }
+    const e87_v S25 = SELB(r83, F97, r83);
+    if (MODE) { R28 = E87_SH_HH(R26, F16, 8); } else { R28 = LIB_SH(R26, F16, 8); }
+    const e87_v F3 = FMA(s->v42, S15, R27);
+    const e87_v F2b = FMA(s->v44, S30, R28);
+    const e87_v F79 = FMA(s->v56, S98, F3);
+    const e87_v F85 = FMA(s->v58, S14, F2b);
+    const e87_v F62b = FMA(s->v55, S25, F79);
+    const e87_v F12b = FMA(s->v57, S21, F85);
+    /* next weights (carried vectors) */
+    e87_v n38, n45, n41, n39, n40, n37, n43, n46, n58, n55, n56, n57;
+    if (MODE) {
+        n38 = E87_SH_RH(L94, r80, 0); n45 = E87_SH_RH(L61, r80, 0); n41 = E87_SH_RH(L61, r80, 1); n39 = E87_SH_RH(L94, r80, 1);
+        n40 = E87_SH_RH(L61, r80, 2); n37 = E87_SH_RH(L94, r80, 2); n43 = E87_SH_RH(L61, r80, 3); n46 = E87_SH_RH(L94, r80, 3);
+        n58 = E87_SH_HH(N44, r80, 4); n55 = E87_SH_HH(N42, r80, 5); n56 = E87_SH_HH(N42, r80, 4); n57 = E87_SH_HH(N44, r80, 5);
+    } else {
+        n38 = LIB_SH(L94, r80, 0); n45 = LIB_SH(L61, r80, 0); n41 = LIB_SH(L61, r80, 1); n39 = LIB_SH(L94, r80, 1);
+        n40 = LIB_SH(L61, r80, 2); n37 = LIB_SH(L94, r80, 2); n43 = LIB_SH(L61, r80, 3); n46 = LIB_SH(L94, r80, 3);
+        n58 = LIB_SH(N44, r80, 4); n55 = LIB_SH(N42, r80, 5); n56 = LIB_SH(N42, r80, 4); n57 = LIB_SH(N44, r80, 5);
+    }
+    /* next table offsets: r8 = r32 * 48 (spu_shli 5 + spu_shli 4 through spu_a), lane 0 of r4..r11 are its words / rotations */
+    const u128 w = spu_a(spu_shli(e87_U(R32), 5), spu_shli(e87_U(R32), 4));
+    if (MODE && __builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(_mm_cmplt_epi32(mx, _mm_set1_epi32(0x7F7FFFFF)))) != 0xF, 0)) {
+        E87_STAT_IT(NW * 2);
+        return 0;                                    /* some lane of some op out of range: nothing committed */
+    }
+    E87_STAT_IT(MODE ? NW * 2 + 1 : 4 + NW);
+    /* ---- stores, in the lifted order ---- */
+    if (NW) {
+        const uint32_t m47 = E87_M(s->a47), m35 = E87_M(s->a35);
+        e87_stm(ls, m47 + 0x0, S30); e87_stm(ls, m47 + 0x10, S14); e87_stm(ls, m47 + 0x30, S15); e87_stm(ls, m47 + 0x40, S98);
+        e87_stm(ls, m47 + 0x20, S21); e87_stm(ls, m47 + 0x50, S25);
+        e87_stm(ls, m35 + 0x10, F62b); e87_stm(ls, m35 + 0x0, F12b);
+    } else {
+        spu_ls_write128_b(ctx, ls, s->a47 + 0x0, e87_U(S30)); spu_ls_write128_b(ctx, ls, s->a47 + 0x10, e87_U(S14));
+        spu_ls_write128_b(ctx, ls, s->a47 + 0x30, e87_U(S15)); spu_ls_write128_b(ctx, ls, s->a47 + 0x40, e87_U(S98));
+        spu_ls_write128_b(ctx, ls, s->a47 + 0x20, e87_U(S21)); spu_ls_write128_b(ctx, ls, s->a47 + 0x50, e87_U(S25));
+        spu_ls_write128_b(ctx, ls, s->a35 + 0x10, e87_U(F62b)); spu_ls_write128_b(ctx, ls, s->a35 + 0x0, e87_U(F12b));
+    }
+    /* ---- the next state ---- */
+    s->o8 = w._u32[0]; s->o4 = (w._u32[0] << 16) | (w._u32[0] >> 16);
+    s->o10 = w._u32[1]; s->o11 = (w._u32[1] << 16) | (w._u32[1] >> 16);
+    s->o5 = w._u32[2]; s->o6 = (w._u32[2] << 16) | (w._u32[2] >> 16);
+    s->o9 = w._u32[3]; s->o7 = (w._u32[3] << 16) | (w._u32[3] >> 16);
+    s->a54 += 32; s->a50 += 32; s->a49 += 32; s->a47 += 96;
+    s->a35 = s->a36; s->a36 += 32;
+    s->v37 = n37; s->v38 = n38; s->v39 = n39; s->v40 = n40; s->v41 = n41; s->v42 = N42; s->v43 = n43; s->v44 = N44; s->v45 = n45;
+    s->v46 = n46; s->v55 = n55; s->v56 = n56; s->v57 = n57; s->v58 = n58;
+    return 1;
+#undef BL
+#undef FM
+#undef FMA
+#undef SELB
+#undef LIB_SH
+}
+
+/* the redo of an iteration with the library helpers: out of line, so its loads are not merged with the fast path's (that kept every
+ * address and loaded vector of the fast path live across it) */
+static e87_st __attribute__((noinline, cold)) e87_redo(spu_context* ctx, uint8_t* const ls, const int NW, e87_st s, const e87_inv* iv)
+{
+    e87_iter(ctx, ls, 0, NW, &s, iv);
+    return s;
+}
+
+static inline __attribute__((always_inline)) u128 e87_add_lanes(u128 a, uint32_t d)
+{
+    u128 r; for (int i = 0; i < 4; i++) r._u32[i] = a._u32[i] + d; return r;
+}
+
+static void __attribute__((noinline)) edge_hand_8760(spu_context* ctx, uint8_t* const rg_ls, u128* t)
+{
+#define T_(n) E87_T(n)
+    e87_inv iv;
+    e87_st st;
+    iv.b51 = T_(51)._u32[0]; iv.b52 = T_(52)._u32[0]; iv.b53 = T_(53)._u32[0];
+    iv.r83 = e87_X(T_(83)); iv.r87 = e87_X(T_(87));
+    {
+        const u128 cs[9] = { T_(80), T_(91), T_(90), T_(89), T_(82), T_(81), T_(99), T_(67), T_(66) };
+        for (int i = 0; i < 9; i++) iv.c[i] = e87_X(cs[i]);
+    }
+    st.o4 = T_(4)._u32[0]; st.o5 = T_(5)._u32[0]; st.o6 = T_(6)._u32[0]; st.o7 = T_(7)._u32[0];
+    st.o8 = T_(8)._u32[0]; st.o9 = T_(9)._u32[0]; st.o10 = T_(10)._u32[0]; st.o11 = T_(11)._u32[0];
+    st.a54 = T_(54)._u32[0]; st.a50 = T_(50)._u32[0]; st.a49 = T_(49)._u32[0]; st.a47 = T_(47)._u32[0];
+    st.a35 = T_(35)._u32[0]; st.a36 = T_(36)._u32[0];
+    st.v37 = e87_X(T_(37)); st.v38 = e87_X(T_(38)); st.v39 = e87_X(T_(39)); st.v40 = e87_X(T_(40)); st.v41 = e87_X(T_(41));
+    st.v42 = e87_X(T_(42)); st.v43 = e87_X(T_(43)); st.v44 = e87_X(T_(44)); st.v45 = e87_X(T_(45)); st.v46 = e87_X(T_(46));
+    st.v55 = e87_X(T_(55)); st.v56 = e87_X(T_(56)); st.v57 = e87_X(T_(57)); st.v58 = e87_X(T_(58));
+    const u128 e35 = T_(35), e36 = T_(36), e47 = T_(47), e48 = T_(48), e49 = T_(49), e50 = T_(50), e54 = T_(54);
+    uint32_t c48 = e48._u32[0], n = 0;
+    /* mode: fast forms need MXCSR RZ+FZ+DAZ and no control byte >= 0xC0 */
+    int fast = (_mm_getcsr() & 0xE040u) == 0xE040u;
+    {
+        const __m128i m0 = _mm_set1_epi8((char)0xC0), m8f = _mm_set1_epi8((char)0x8F), x3 = _mm_set1_epi8(3);
+        for (int i = 0; i < 9; i++) {
+            fast &= _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(iv.c[i], m0), m0)) == 0;
+            iv.k[i] = _mm_and_si128(iv.c[i], m8f);
+            iv.k3[i] = _mm_xor_si128(iv.k[i], x3);
+            iv.g[i] = _mm_slli_epi16(iv.c[i], 3);
+        }
+    }
+    /* no-wrap addressing for the whole loop (refinement 3).  F = N - 1 iterations run here (k = 0 .. F-1; the last of the N is
+     * the lifted statements, which mask).  Iteration k touches a54 / a50 / a49 + 32k (+0, +0x10), a47 + 96k (+0 .. +0x50), a35 + 0x10
+     * for k = 0 and a36 + 32(k-1) (+0, +0x10) for k >= 1: every access must end at or below LIM = 0x3FFF0 + 15 without wrapping. */
+    int nw = 0;
+    E87_STAT_CALL(fast);
+    if (fast && !(c48 & 1) && c48 >= 4 && c48 <= (1u << 20)) {
+        const uint64_t F = c48 / 2 - 1, LIM = 0x3FFF0;
+        nw = (uint64_t)E87_M(st.a54) + 32 * (F - 1) + 0x10 <= LIM && (uint64_t)E87_M(st.a50) + 32 * (F - 1) + 0x10 <= LIM &&
+             (uint64_t)E87_M(st.a49) + 32 * (F - 1) + 0x10 <= LIM && (uint64_t)E87_M(st.a47) + 96 * (F - 1) + 0x50 <= LIM &&
+             (uint64_t)E87_M(st.a35) + 0x10 <= LIM && (F < 2 || (uint64_t)E87_M(st.a36) + 32 * (F - 2) + 0x10 <= LIM);
+    }
+    E87_STAT_NW(nw);
+    for (;;) {
+        if (__builtin_expect((uint32_t)(c48 - 2u) == 0, 0)) break;
+        if (__builtin_expect(fast, 1)) {
+            if (__builtin_expect(nw, 1)) { if (!e87_iter(ctx, rg_ls, 1, 1, &st, &iv)) st = e87_redo(ctx, rg_ls, 1, st, &iv); }
+            else                         { if (!e87_iter(ctx, rg_ls, 1, 0, &st, &iv)) st = e87_redo(ctx, rg_ls, 0, st, &iv); }
+        } else {
+            st = e87_redo(ctx, rg_ls, 0, st, &iv);
+        }
+        c48 -= 2u; n++;
+    }
+    /* ---- the last iteration, whole, as the lifted body runs it (statements copied from the lifted loop) ---- */
+    {
+@@DECLS@@
+        /* registers entering the last iteration: the integer-tracked ones as vectors again, the weights as carried */
+        r4 = e87_U(_mm_cvtsi32_si128((int)st.o4)); r5 = e87_U(_mm_cvtsi32_si128((int)st.o5)); r6 = e87_U(_mm_cvtsi32_si128((int)st.o6));
+        r7 = e87_U(_mm_cvtsi32_si128((int)st.o7)); r8 = e87_U(_mm_cvtsi32_si128((int)st.o8)); r9 = e87_U(_mm_cvtsi32_si128((int)st.o9));
+        r10 = e87_U(_mm_cvtsi32_si128((int)st.o10)); r11 = e87_U(_mm_cvtsi32_si128((int)st.o11));
+        r48 = e87_add_lanes(e48, 0u - 2u * n); r50 = e87_add_lanes(e50, 32u * n); r54 = e87_add_lanes(e54, 32u * n);
+        r49 = e87_add_lanes(e49, 32u * n); r47 = e87_add_lanes(e47, 96u * n);
+        r36 = e87_add_lanes(e36, 32u * n);
+        r35 = n ? e87_add_lanes(e36, 32u * (n - 1u)) : e35;
+        r37 = e87_U(st.v37); r38 = e87_U(st.v38); r39 = e87_U(st.v39); r40 = e87_U(st.v40); r41 = e87_U(st.v41); r42 = e87_U(st.v42);
+        r43 = e87_U(st.v43); r44 = e87_U(st.v44); r45 = e87_U(st.v45); r46 = e87_U(st.v46);
+        r55 = e87_U(st.v55); r56 = e87_U(st.v56); r57 = e87_U(st.v57); r58 = e87_U(st.v58);
+        r51 = T_(51); r52 = T_(52); r53 = T_(53); r66 = T_(66); r67 = T_(67); r80 = T_(80); r81 = T_(81); r82 = T_(82);
+        r83 = T_(83); r87 = T_(87); r89 = T_(89); r90 = T_(90); r91 = T_(91); r99 = T_(99);
+@@LAST@@
+        @@WRITEBACK@@
+    }
+    if (n) ctx->pc = 0x8758;
+#undef T_
+}

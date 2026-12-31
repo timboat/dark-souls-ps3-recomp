@@ -527,3 +527,27 @@ them. To work on that without a game running, the runtime's own job capture is u
   runtime code every platform shares; stale bytes outside the layout would be harmless on real hardware (the store is not zeroed there either), but
   that is an assumption about the jobs rather than something tested. Another round for: domain tracking so lqd -> shufb -> stqd needs no swaps (the swap shuffle is ~2.6% of
   samples), the straight-line 84B8 / 86A8 regions, captures from other worlds (this one is Izalith only), and a measurement on a real Intel low-end CPU.
+
+### Cheaper Edge jobs, round 2: more hand kernels (2026-12-30)
+
+Five more loops of the Edge job got exact hand kernels (x86 AVX2 builds only; `DSR_EDGE_HAND=0` runs every lifted loop again,
+`DSR_EDGE_HAND_4870=0` only that one). Each was added on top of the accepted ones and measured on the five corpora (logs/edgecap_iz,
+_blight, _burg, _anor, _kiln; 400 jobs each, every byte exact on both instruction sets), medians of 7-9 alternating runs, mean of the five:
+
+| kernel (in the order added) | AVX2 us/job, gain | AVX-512 us/job, gain | |
+|---|---|---|---|
+| 0CF8 normalise loop | +0.2% (two runs, -0.7 / +1.1) | -0.8% | dropped: under 1.5% |
+| 4D68 decompression | 50.69 -> 48.46, 4.4% | 45.08 -> 43.93, 2.5% | kept |
+| 8520 skinning, version 2 | 48.18 -> 46.65, 3.2% | 43.84 -> 42.11, 3.9% | kept |
+| 8760 skinning (both twins) | 45.98 -> 44.72, 2.7% | 42.05 -> 41.53, 1.2% | kept |
+| 68E8 bit-field extract | 44.17 -> 43.54, 1.4% | 41.38 -> 40.69, 1.7% | kept |
+| 4870 cull / classify | 43.20 -> 42.68, 1.2% (second run 1.6%) | 40.79 -> 40.32, 1.2% | kept |
+
+**All together, mean us per job: AVX2 51.74 -> 42.56 (-17.7%), AVX-512 44.80 -> 40.49 (-9.6%).** Per corpus (iz, blight, burg, anor, kiln):
+AVX2 55.81 54.97 38.41 48.60 60.90 -> 45.92 44.48 32.48 39.60 50.33; AVX-512 47.75 48.58 33.44 42.24 51.98 -> 43.18 43.19 29.65 38.47 47.95.
+Run-to-run spread is 2-4% and the order of the two exes in a round shifts a result by about 1%, so the small steps are the least certain.
+Not measured in the game yet. These figures are not comparable with the round 1 figures above (this PC's memory speed changed).
+
+No kernel holds lifted statements: a kernel either leaves the last iteration to the lifted loop (4D68, 68E8, 4870), hands it to the
+first 8520 kernel (version 2), or is a template the patcher fills from the lifted function (8760). Each patcher checks a fingerprint of the
+loop and leaves the lifted code alone if it differs.
