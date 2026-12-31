@@ -657,7 +657,9 @@ static NSString* make_report(NSString** why) {
     NSString* dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[@"unhollowed_report_" stringByAppendingString:stamp]];
     [fm() createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     NSString* home = NSHomeDirectory(), *user = NSUserName(), *full = NSFullUserName();
+    NSString* charName = [g_set[@"name"] isKindOfClass:NSString.class] ? g_set[@"name"] : @"";   // the launcher's character name
     NSString* (^scrub)(NSString*) = ^NSString*(NSString* s) {
+        if (charName.length > 1) s = [s stringByReplacingOccurrencesOfString:charName withString:@"<name>"];
         s = [s stringByReplacingOccurrencesOfString:home withString:@"~"];
         if (full.length > 2) s = [s stringByReplacingOccurrencesOfString:full withString:@"<user>"];
         for (NSString* host in @[NSHost.currentHost.localizedName ?: @"", NSProcessInfo.processInfo.hostName ?: @""]) {
@@ -698,6 +700,7 @@ static NSString* make_report(NSString** why) {
     [sys appendFormat:@"Unhollowed: %@\nFolder: %@\nFFmpeg: %@\n", port_version(), g_root, have_ffmpeg() ? @"found" : @"not found"];
     NSMutableDictionary* s = [g_set mutableCopy];
     [s removeObjectForKey:@"key"];   // the disc key stays private
+    if ([s[@"name"] length]) s[@"name"] = @"<name>";   // and so does the character name (people use their own)
     if (s[@"image"]) s[@"image"] = [s[@"image"] lastPathComponent];
     [sys appendFormat:@"\nSettings:\n%@\n", s];
     NSMutableArray* envLines = [NSMutableArray array];
