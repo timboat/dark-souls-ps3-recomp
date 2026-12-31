@@ -11435,7 +11435,7 @@ index 5a808252..3194425f 100644
  static inline u128 spu_fi(u128 a, u128 b)      { return spu_fi_ref(a, b); }
  static inline u128 spu_frest(u128 a)           { return spu_frest_ref(a); }
 diff --git a/runtime/spu/spu_workload.c b/runtime/spu/spu_workload.c
-index 38f2b29f..7e98ce85 100644
+index 38f2b29f..cab24746 100644
 --- a/runtime/spu/spu_workload.c
 +++ b/runtime/spu/spu_workload.c
 @@ -283,16 +283,30 @@ static uint64_t spu_workload_fingerprint_cached(const uint8_t* image, size_t n)
@@ -11477,7 +11477,7 @@ index 38f2b29f..7e98ce85 100644
      for (size_t i = 0; i < s_ts_run_cap; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
      const size_t slot = s_ts_run_cap;
      s_ts_run = (spu_ts_running*)ts_grow_table(s_ts_run, &s_ts_run_cap, sizeof(*s_ts_run));
-@@ -594,6 +609,31 @@ static int spu_taskset_is_v2(uint32_t ea)
+@@ -594,21 +609,125 @@ static int spu_taskset_is_v2(uint32_t ea)
          (ppu_vm_size && end > ppu_vm_size)) return 0;
      return vm_read32(ea + CSTS_SIZE_FIELD) == 0x2900u;
  }
@@ -11506,13 +11506,31 @@ index 38f2b29f..7e98ce85 100644
 +    }
 +}
 +
++static int spu_taskset2_run_state_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* ev = getenv("TS_RUN_STATE"); on = !(ev && ev[0] == '0'); }
++    return on;
++}
++static void spu_taskset2_set_exit_locked(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code);
  void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
  {
-     extern uint8_t* vm_base;
-@@ -603,15 +643,55 @@ void spu_taskset2_set_exit(uint32_t taskset_ea, uint32_t task, int exited, uint3
+-    extern uint8_t* vm_base;
+-    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
+     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
++    if (task >= 128 || !spu_taskset_is_v2(taskset_ea)) return;
++    spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
++    spu_taskset2_set_exit_locked(taskset_ea, task, exited, code);
++    spu_lockline_unlock();
++}
++/* The lock-line lock is held, the taskset is a Taskset2, task < 128. */
++static void spu_taskset2_set_exit_locked(uint32_t taskset_ea, uint32_t task, int exited, uint32_t code)
++{
++    extern uint8_t* vm_base;
+     extern void spu_coh_notify_write(uint32_t);
      const uint32_t ea = taskset_ea + 0x1980 + 16u * task;
      uint8_t* e = vm_base + ea;
-     spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
+-    spu_lockline_lock();   /* a joining SPU may hold a reservation on this line */
 +    /* A joiner that found the task running moved its state 1 -> 0x11 (0x10 = a joiner waits) and
 +     * sleeps; the exit must keep that flag (-> 0x12), which is the state the woken joiner accepts. A
 +     * plain 2 here made Havok's physics joiner hit its heqi assert (LS 0x204D0 in Dark Souls'
@@ -11539,12 +11557,38 @@ index 38f2b29f..7e98ce85 100644
 +         * a plain 2, left when a worker exited before its join started, failed its assert (run 73: worker 9
 +         * exited 45 us before the master reached it; workers it had registered on read 0x11 -> 0x12). */
 +        e[15] = (uint8_t)(0x12u | joiner);
++    } else if (spu_taskset2_run_state_on()) {
++        /* A task cellSpursCreateTask2 is making: running (1) and created (0x10) at once, the state the SPU
++         * library's CreateTask2 leaves when it returns. */
++        e[15] = 0x11u;
      }
 +    spu_ts_rec_log(task, old15, e[15], exited ? 'X' : 'R');
      spu_coh_notify_write(ea);
-     spu_lockline_unlock();
- }
- 
++}
++
++/* An SPU task creates a task in steps (the library's CreateTask2, LS 0x1FF00-0x20590 in Dark Souls' spu_0007):
++ * claim an id (enabled bit), write the TaskInfo and a fresh record (1), make it ready, and only then mark the
++ * record "created" (|= 0x10), halting unless it finds 1 or 0x12 there. Here the new task runs at once on a host
++ * thread of its own, so it can be over while its creator, preempted, has not done that last step; its id was then
++ * free again, the next creator took it and marked it, and the first one found 0x11 and halted -- Havok's physics
++ * step never ended (Dark Souls, Undead Burg on a Steam Deck: 4 busy cores, every time). So an exiting task waits
++ * for its creator's mark before its id is given back. Bounded: a creator that died must not hold the task. */
++static void spu_taskset2_wait_created(uint32_t taskset_ea, uint32_t task)
++{
++    if (task >= 128 || !spu_taskset2_run_state_on() || !spu_taskset_is_v2(taskset_ea)) return;
++    const volatile uint8_t* st = vm_base + taskset_ea + 0x1980 + 16u * task + 15;
++    if (*st != 1u) return;
++    const unsigned long long t0 = GetTickCount64();
++    for (unsigned n = 0; *st == 1u; n++) {
++        if (n < 64) Sleep(0); else Sleep(1);
++        if (GetTickCount64() - t0 > 100) {
++            static int said;
++            if (said < 8) { said++; fprintf(stderr, "[taskset] task %u of 0x%08X exits, its creator never marked it\n", task, taskset_ea); }
++            return;
++        }
++    }
++}
++
 +/* A task the taskset starts is "running" in its exit record (state 1), as the SPURS kernel leaves it:
 + * a joiner then registers on it (1 -> 0x11) and the exit turns that into 0x12 (spu_taskset2_set_exit).
 + * Records stayed 0 while their task ran, so Havok's master took a worker for not started / gone and
@@ -11560,13 +11604,14 @@ index 38f2b29f..7e98ce85 100644
 +    uint8_t* e = vm_base + ea;
 +    spu_lockline_lock();
 +    if ((e[15] & 0x0Fu) != 1u) { spu_ts_rec_log(task, e[15], 1, 'S'); memset(e, 0, 16); e[15] = 1; spu_coh_notify_write(ea); }
-+    spu_lockline_unlock();
-+}
-+
- /* Per-thread task identity for the next spu_workload_dispatch_async (see there). */
- static SPU_THREAD_LOCAL uint32_t t_dispatch_taskset, t_dispatch_taskid;
- static SPU_THREAD_LOCAL int      t_dispatch_task_set;
-@@ -629,7 +709,6 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+     spu_lockline_unlock();
+ }
+ 
+@@ -626,10 +745,10 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+     extern uint32_t g_ydkj_real_taskset_ea, g_ydkj_real_taskid;
+     extern void spu_lockline_lock(void); extern void spu_lockline_unlock(void);
+     extern void spu_coh_notify_write(uint32_t);
++    spu_taskset2_wait_created(taskset_ea, done_task);   /* before ts_lock: the creator may need it */
      ts_lock(); s_ts_held = 1;
      uint8_t* ts = vm_base + taskset_ea;
      uint8_t* run = ts_running(taskset_ea);
@@ -11574,7 +11619,18 @@ index 38f2b29f..7e98ce85 100644
      /* The ready/pending/enabled bitsets share the taskset's first line with the
       * SPU task library (GETLLAR/PUTLLC) and with cellSpursCreateTask, which
       * update them under the lock-line lock. Update them under the same lock,
-@@ -672,11 +751,22 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+@@ -646,6 +765,10 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+         ts[0x20 + done_task / 8] &= (uint8_t)~m;
+         ts[0x30 + done_task / 8] &= (uint8_t)~m;
+         if (run) run[done_task / 8] &= (uint8_t)~m;
++        /* The exit record in the same step as the bits: a joiner never sees "exited" next to an enabled task (a
++         * state assert in Havok's master), and an SPU that takes the freed id never gets its fresh record
++         * overwritten by the old task's exit. */
++        if (spu_taskset_is_v2(taskset_ea)) spu_taskset2_set_exit_locked(taskset_ea, done_task, 1, 0);
+     }
+     /* TS_SLOT_DBG=<taskset ea>: each exit and the enabled bitset it leaves. */
+     { static uint32_t dbg = 1; if (dbg == 1) { const char* e = getenv("TS_SLOT_DBG");
+@@ -672,6 +795,13 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
          if (!sz) continue;
          ts[0x20 + t / 8] &= (uint8_t)~m;                 /* pending -> started */
          run[t / 8] |= m;
@@ -11588,16 +11644,7 @@ index 38f2b29f..7e98ce85 100644
          start_t[n_start] = t; start_elf[n_start] = elf; start_ctx[n_start] = ctx;
          start_sz[n_start] = sz; n_start++;
      }
-     spu_coh_notify_write(taskset_ea);
-     spu_lockline_unlock();
-+    /* The exit record after the ready/pending/enabled bits are cleared, as the SPURS kernel orders it: a
-+     * joiner that still sees the task enabled goes on to register on the record (Havok's master task),
-+     * and an "exited" record next to a still-enabled task sent it into its state assert. */
-+    if (done_task < 128) spu_taskset2_set_exit(taskset_ea, done_task, 1, 0);
-     for (int i = 0; i < n_start; i++) {
-         if (ps3_log_hot(&s_log_hot[0])) { const uint8_t* a = vm_base + taskset_ea + 0x80 + 0x30 * start_t[i];   /* TaskInfo args */
-           fprintf(stderr, "[taskset] start task %u of taskset 0x%08X elf=0x%08X "
-@@ -690,6 +780,19 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
+@@ -690,6 +820,19 @@ static void spu_taskset_task_exited(uint32_t taskset_ea, uint32_t done_task)
      s_ts_held = 0; ts_unlock();
  }
  
@@ -11617,7 +11664,7 @@ index 38f2b29f..7e98ce85 100644
  /* Start any task that is enabled + ready/pending but not running. The scan
   * otherwise runs only when a task exits, and a task an SPU creates after the
   * last exit (Havok's master recreates its workers) was never noticed. */
-@@ -698,6 +801,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
+@@ -698,6 +841,30 @@ void spu_taskset_start_pending(uint32_t taskset_ea)
      if (taskset_ea) spu_taskset_task_exited(taskset_ea, 0xFFFFFFFFu);
  }
  
@@ -11648,7 +11695,7 @@ index 38f2b29f..7e98ce85 100644
  /* ---- Taskset shutdown ------------------------------------------------------
   * cellSpursShutdownTaskset used to be a no-op, so a taskset's tasks outlived it:
   * each one keeps a host thread running its lifted loop, and when the title frees
-@@ -884,6 +1011,41 @@ static void spu_job_stats_end(int image, LONG64 us)
+@@ -884,6 +1051,41 @@ static void spu_job_stats_end(int image, LONG64 us)
      }
  }
  #endif
@@ -11690,7 +11737,7 @@ index 38f2b29f..7e98ce85 100644
  static void spu_async_run(spu_async_job* j)
  {
      const uint32_t ts = j->taskset_ea;
-@@ -897,7 +1059,7 @@ static void spu_async_run(spu_async_job* j)
+@@ -897,7 +1099,7 @@ static void spu_async_run(spu_async_job* j)
          for (LONG m = s_job_live_max; live > m; m = s_job_live_max)
              if (InterlockedCompareExchange(&s_job_live_max, live, m) == m) break;
          LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
@@ -11699,7 +11746,7 @@ index 38f2b29f..7e98ce85 100644
          QueryPerformanceCounter(&b);
          InterlockedDecrement(&s_job_live);
          spu_job_stats_end(image, (b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
-@@ -910,12 +1072,12 @@ static void spu_async_run(spu_async_job* j)
+@@ -910,12 +1112,12 @@ static void spu_async_run(spu_async_job* j)
      if (PS3_FT_ON()) {
          const uint32_t image = (uint32_t)j->image_id, task = j->taskid;
          const uint64_t t0 = ps3_ft_now();
@@ -11714,7 +11761,7 @@ index 38f2b29f..7e98ce85 100644
      ts_live_add(ts, -1);
  }
  
-@@ -923,6 +1085,7 @@ static void spu_async_run_inner(spu_async_job* j)
+@@ -923,6 +1125,7 @@ static void spu_async_run_inner(spu_async_job* j)
  {
      g_spu_cur_taskset = j->taskset_ea;
      spu_taskset_mark(j->taskset_ea, j->taskid, 1);
@@ -11722,7 +11769,7 @@ index 38f2b29f..7e98ce85 100644
      /* Persistent per-taskset LS: acquire (+serialize) the taskset's LS, or fall
       * back to a fresh per-dispatch LS when disabled / no taskset. */
      spu_ts_ls_slot* ts_slot = NULL;
-@@ -1118,7 +1281,7 @@ static void spu_async_run_inner(spu_async_job* j)
+@@ -1118,7 +1321,7 @@ static void spu_async_run_inner(spu_async_job* j)
                   * globals, which the next CreateTask clobbers -- the race that made
                   * both audio tasks run task 1's descriptor). */
                  if (j->taskset_ea) {
@@ -11731,7 +11778,7 @@ index 38f2b29f..7e98ce85 100644
                      if (ps3_log_hot(&s_log_hot[1])) {   /* one line per task run: verbose only, capped (fix 130) */
                          fprintf(stderr, "[taskset] built SpursTasksetContext image=%d "
                                  "taskset=0x%08X task=%u\n", j->image_id,
-@@ -1264,7 +1427,7 @@ static void spu_async_run_inner(spu_async_job* j)
+@@ -1264,7 +1467,7 @@ static void spu_async_run_inner(spu_async_job* j)
                      "(job ran to completion, did not loop) taskset=0x%08X task=%u\n",
                      j->image_id, rc, j->taskset_ea, j->taskid);
              spu_serial_release();
@@ -11740,7 +11787,7 @@ index 38f2b29f..7e98ce85 100644
          }
          /* Persistent LS is retained in its taskset slot for the next task; a
           * per-dispatch LS is freed. */
-@@ -1498,7 +1661,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
+@@ -1498,7 +1701,22 @@ static __attribute__((noinline)) void spu_pool_trim_stack(uintptr_t lo, uintptr_
  #  if defined(__linux__)
      madvise((void*)bottom, top - bottom, MADV_DONTNEED);
  #  else
@@ -11764,7 +11811,7 @@ index 38f2b29f..7e98ce85 100644
  #  endif
  #else
      (void)lo; (void)hi;
-@@ -1519,7 +1697,12 @@ static void* spu_async_thread(void* p)
+@@ -1519,7 +1737,12 @@ static void* spu_async_thread(void* p)
              spu_mfc_forget_range(lo, hi);
          }
          if (!spu_task_pool_on()) break;
@@ -11778,7 +11825,7 @@ index 38f2b29f..7e98ce85 100644
          spu_async_task_tls_reset();
          j = spu_pool_park(&w);
      }
-@@ -1528,6 +1711,14 @@ static void* spu_async_thread(void* p)
+@@ -1528,6 +1751,14 @@ static void* spu_async_thread(void* p)
  }
  #endif
  
@@ -11793,7 +11840,7 @@ index 38f2b29f..7e98ce85 100644
  int spu_workload_dispatch_job(const uint8_t* image, uint32_t image_size,
                                uint32_t job_ea, uint32_t job_desc_size)
  {
-@@ -2285,3 +2476,21 @@ static void spu_async_task_tls_reset(void)
+@@ -2285,3 +2516,21 @@ static void spu_async_task_tls_reset(void)
      s_ts_held = 0;
      spu_channels_task_tls_reset();
  }
