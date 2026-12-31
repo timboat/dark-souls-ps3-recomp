@@ -258,6 +258,8 @@ for s in $steps; do
         for pic in "${DSR_DEV_FLASH:-$ROOT/dev_flash}"/sys/external/flash{MP3,ATRAC}.pic; do [ -f "$pic" ] && extra+=("$pic"); done
         "$VPY" tools/lift_ls_overlays.py deps/ps3recomp logs/lsdump port/spu/images port/spu ${extra:+--extra} "${extra[@]}" |
             tail -n 2 || fail "lift_ls_overlays.py failed"
+        # SPU decrementer delay loops wait once, as long as on a PS3 (after the overlays: two are in FMOD plugins)
+        "$VPY" tools/patch_lifted_decloop.py port/spu || fail "patch_lifted_decloop.py failed"
         print -r -- "  $(grep -o '[0-9]* functions lifted' port/lift.log | tail -n 1)" ;;
     build)
         say "build (cmake + ninja -> port/build_mac)"
